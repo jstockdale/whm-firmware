@@ -1,0 +1,82 @@
+# WHM bench protocol — 2026-09-10 ladder (run top to bottom)
+Record: serial snippets for every FAIL, photos for visual verdicts.
+Prereq: both panels flashed 0.69.3, monitors 0.10.8, viewer 20111c94.
+
+## T0 — flash + identity (5 min)
+1. Co-flash One + Two (flash.sh). Boot both.
+   PASS: banner 0.69.3; no resets; `status` shows fw 0.69.3 on both.
+2. `help ssh` → usage row. `help` lists ssh + mem.
+   PASS: no 'unknown command'.
+3. `fw` grammar spot: `fw test fast` → "nightly show armed (10x)".
+   (Let it run ~1.2 s; `fw` to disarm if needed.)
+
+## T1 — SSH verification suite ([VERIFY-HW] closure, ~15 min)
+Key already on card from your session (ed25519).
+1. `ssh` on panel → "1 authorized key(s)".
+2. From pikachu: `ssh jstockdale@192.168.1.175`.
+   PASS: MOTD (version/ip/rssi/uptime/heap), prompt `whm> `.
+   Client hostkey warning expected ONCE if newkey ever ran.
+3. Over SSH: `help`, `status`, `version`, `mem` — output arrives
+   on the channel; USB REPL stays silent for these.
+4. Log tee: on USB run `fleet chime`; over SSH watch chime logs
+   appear between keystrokes, colourised; USB keeps full feed.
+   Then over SSH: `log debug` → telemetry streams; `log info`.
+5. Editor: up-arrow history, ctrl-a/e/w/u, ctrl-l. PASS: no garbage.
+6. `exit` → "bye", clean close. Reconnect works.
+7. One-session law: hold session A open; second `ssh` attempt.
+   PASS: refused/queued, session A unharmed; panel logs it.
+8. Wrong key: `ssh -i /tmp/nokey ...` (fresh keypair) → refused,
+   panel logs pubkey REJECTED with user.
+9. Password probe: `ssh -o PubkeyAuthentication=no ...` → three
+   refusals logged, never a prompt loop crash.
+10. `ssh keys` list; `ssh rmkey <n>` on a scratch key; `ssh newkey`
+    → reboot → client warns hostkey changed → accept, login OK.
+11. ECDSA path (optional): ecdsa-sha2-nistp256 key addkey sd → login.
+12. After first successful login: `mem` — record internal min-ever
+    (the post-handshake number of record).
+
+## T2 — RAM comfort ladder + BLE (the campaign goal, ~20 min)
+1. Baseline: `mem tasks` BLE-off. Record min-ever + stacks for
+   bf_cli/bf_pump/dj_srv/whm_sync_tx/ssh (now PSRAM).
+2. Three clean boots (power-cycle, let each reach ui: alive).
+   `status` → whlink line no longer 'fuse'.
+3. `ble enable` → expect whlink up, NO chime loss, no reboot.
+4. `chime` → plays. `fleet chime` → both panels.
+5. `mem tasks` — PASS: internal min-ever ≥ 40 K (target ≥ 50 K).
+6. Soak 10 min (pattern walker running, SSH session open, BLE on).
+   `mem` again — PASS: min-ever stable (no slow leak).
+7. Record the trio: post-wifi / post-bring-up / BLE-on min-ever.
+
+## T3 — rituals + sky (fleet-dusk, eyes + camera)
+1. Campfire v2 full arc: seat +5, 4 stones, THREE logs arriving
+   one per fetch beat, flame 3-wide/3-tall, licks to -4, rare -5
+   spark, smoke leaning with wind, two embers, mallow at flame's
+   edge, douse + steam pair. PASS: all beats present, no stray px.
+2. Hammock: pick between supports 8-16 apart, lie, sway, nap-z,
+   watch phase, pack-out. PASS: anchors solid (no parallax slide).
+3. Constellations 3x: identify Orion / Dipper / Cassiopeia /
+   Cygnus with halos; one per cycle, in-sky, clears glow band.
+4. Monitor parity (AMOLED + Pro side by side) + viewer parity:
+   same beats same instants; walker + telemetry twin alive.
+
+## T4 — fireworks grammar (dark panel, ~5 min)
+`fw test fast` (~1.2 s full arc) → `fw test` (12 s) →
+`fw nye fast` → `fw` off. PASS: staging → burst → fade each time;
+'(10x)' suffix only on fast.
+
+## T5 — media + live lane re-verify (roadmap tie, ~15 min)
+1. Mode A: `fleet play <track>` → both panels in sync (walk near:
+   no phase drift audible).
+2. Bulk-fetch: drop new mp3 on One's card → `media rescan` (or
+   reboot) → Two pulls; `status` audio shows it fleet-wide.
+3. Live lane: browser → http://<One>/live → share screen 30 s.
+   PASS: both panels show the same frames at the same instant
+   (film both, frame-step the video). Note FPS + any tearing.
+4. Mode B DJ: start stream; verdict on latency/quality.
+
+## T6 — monitors (10 min)
+1. Ordered player: upd/s ≈ drawn/s on both boards during walker.
+2. Sparklines: n=/mx= sane on AMOLED and Pro; boot card correct.
+
+Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
+photos. FAILs route straight into the next working round.

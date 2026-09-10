@@ -20,6 +20,31 @@ Status: v0.69.1 - phase 0 long complete. Originals in docs/.
 - P3 DDP/ArtNet ingest: backlog - the standards route for
   computer-driven pixels at scale.
 
+## Next five working rounds (proposed 2026-09-10 - approve/reorder)
+
+- R1  P1.2 walker on-device verbs: BOOT button short/long/double ->
+      walk toggle / dir flip / jump via the type-11 spine; cosmetic
+      ack ripple on accept. Files: main/input_boot.c (new),
+      ui hook. Gate: verbs fire with panel untouched otherwise.
+- R2  P1.3 phone control: http /walk/<verb> + a thumb-sized page
+      on http_svc; latency counter (`walk lat`) proving <=25 ms
+      median. Gate: phone drives walker on LAN.
+- R3  P1.5 wh-link L0-L2 on panels (presence adv/scan -> minimal
+      ring join -> wrist verb -> type-11 bridge). GATED on T2
+      BLE verdict green. Files: components/whlink adapt per
+      docs/WH-LINK-ADAPT.md.
+- R4  LR1121 gateway smoke on the Pro monitor: SPI GetVersion,
+      then type-32 digest beacon at 1 Hz (pins/RF table banked in
+      docs/monitor-hw-pro.md). Gate: packet seen on a second radio.
+- R5  Ship-hardening: .whm container audit/finish (media tail),
+      THIRD_PARTY.md (incl wolfSSL GPLv2 note), minimal /fw token
+      auth (P4 first slice). Gate: container round-trips a clip;
+      /fw refuses tokenless.
+
+Standing scope guard unchanged: Mode A/B verdicts, walker soak,
+and the NYE rehearsal ride the bench protocol (docs/
+BENCH-PROTOCOL.md) alongside these rounds.
+
 ## Flash headroom (owner's note, banked)
 
 - The S3 module carries 32 MB; today's table uses two 3 MB OTA
