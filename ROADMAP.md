@@ -22,17 +22,21 @@ Status: v0.69.1 - phase 0 long complete. Originals in docs/.
 
 ## Next five working rounds (proposed 2026-09-10 - approve/reorder)
 
-- R1  P1.2 walker on-device verbs: BOOT button short/long/double ->
-      walk toggle / dir flip / jump via the type-11 spine; cosmetic
-      ack ripple on accept. Files: main/input_boot.c (new),
-      ui hook. Gate: verbs fire with panel untouched otherwise.
+- R1  BLE gamepad (owner's amendment - GPIO dropped: wall-mount
+      reality): whpad HOGP central - Xbox Series (current fw) /
+      8BitDo / Stadia / generic BLE pads pair to a panel and drive
+      the spine. DualSense = BT Classic; on S3 it rides R2's page
+      via the browser Gamepad API. DONE 0.70.0 pending bench
+      (T7). Cosmetic ack ripple folded into R2.
 - R2  P1.3 phone control: http /walk/<verb> + a thumb-sized page
       on http_svc; latency counter (`walk lat`) proving <=25 ms
       median. Gate: phone drives walker on LAN.
-- R3  P1.5 wh-link L0-L2 on panels (presence adv/scan -> minimal
+- R3  (process: iterate WITH the watch agent - trade specs both
+      ways so the integration shines)  P1.5 wh-link L0-L2 on panels (presence adv/scan -> minimal
       ring join -> wrist verb -> type-11 bridge). GATED on T2
       BLE verdict green. Files: components/whlink adapt per
       docs/WH-LINK-ADAPT.md.
+(R4/R5 deferred by owner until the R1-R3 push lands; reassess.)
 - R4  LR1121 gateway smoke on the Pro monitor: SPI GetVersion,
       then type-32 digest beacon at 1 Hz (pins/RF table banked in
       docs/monitor-hw-pro.md). Gate: packet seen on a second radio.

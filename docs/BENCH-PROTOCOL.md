@@ -78,5 +78,18 @@ Key already on card from your session (ed25519).
 1. Ordered player: upd/s ≈ drawn/s on both boards during walker.
 2. Sparklines: n=/mx= sane on AMOLED and Pro; boot card correct.
 
+## T7 - BLE gamepad (R1, ~10 min; needs T2 BLE-on green)
+1. `pad` -> idle. `pad pair` -> window opens.
+2. Xbox pad: hold pair button until fast-blink. Panel logs
+   connect -> encrypt -> "pad ready: Xbox Wireless Controller".
+3. Stick left/right/center -> walker obeys FLEET-WIDE (both
+   panels; it rides the same type-11 spine as `walk`).
+4. A button -> jump. Release/center -> stop on change only
+   (no inject spam: `pad` shows injected count vs rx).
+5. Power-cycle the pad -> reconnect works (bond persisted).
+6. `pad forget` -> clean; re-pair works.
+PASS: verbs land <=1 step; no BLE/whlink interference; `mem`
+min-ever unchanged vs T2.
+
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

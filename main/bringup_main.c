@@ -141,6 +141,17 @@ void app_main(void)
            (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
            (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
 
+    /* R1: BLE gamepad -> walker spine. The shim keeps whpad free of
+       main's headers: acts land as fleet-synced type-11 inputs one
+       step ahead, exactly like the console's walk verbs. */
+    {
+        extern void whpad_set_inject(void (*)(uint8_t));
+        void pad_inj(uint8_t act) {
+            whm_sync_walk_input_send(act, whm_ui_walk_step() + 1,
+                                     0.0f);
+        }
+        whpad_set_inject(pad_inj);
+    }
     whm_wifi_start();
     wh_ssh_start();   /* MBOX LESSON v2: the netif PROBE lied
                          pre-init (garbage non-NULL before

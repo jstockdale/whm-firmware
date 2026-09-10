@@ -21,6 +21,7 @@
  *   log <error|warn|info|debug> background log verbosity
  *   reboot
  */
+#include "whpad.h"
 #include "whssh.h"
 #include "console.h"
 
@@ -1635,6 +1636,28 @@ typedef struct {
 
 static int cmd_help(int argc, char **argv);
 
+static int cmd_pad(int argc, char **argv)
+{
+    char buf[128];
+    if (argc >= 2 && !strcmp(argv[1], "pair")) {
+        int secs = argc >= 3 ? atoi(argv[2]) : 60;
+        int r = whpad_pair(secs);
+        if (r < 0) printf("pad: BLE is down - 'ble enable' first\n");
+        else if (r > 0) printf("pad: already paired ('pad forget')\n");
+        else printf("pad: pairing window %ds - hold the pad's "
+                    "pair button\n", secs);
+        return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "forget")) {
+        whpad_forget();
+        printf("pad: forgotten\n");
+        return 0;
+    }
+    whpad_status(buf, sizeof buf);
+    fputs(buf, stdout);
+    return 0;
+}
+
 static int cmd_ssh_row(int argc, char **argv)
 {
     /* one help system, one dispatch: the ssh verb is a first-class
@@ -1682,6 +1705,7 @@ static const cmd_ent_t k_cmds[] = {
     { "wander",     "wander <idx> <n> [spd] | go",    "cross-panel sprite (P2b)",      cmd_wander },
     { "sync",       "sync [auto|anchor|follow|prio|lead|media|conduct|join|off]", "fleet link (WHM-LINK.md)",      cmd_sync },
     { "mem",        "mem [tasks]",                    "heap audit (+per-task stack high-water)", cmd_mem },
+    { "pad",        "pad [pair [secs]|forget]",       "BLE gamepad -> walker (Xbox/8BitDo/HOGP)", cmd_pad },
     { "ssh",        "ssh [keys|addkey [sd] <t> <b64>|rmkey <n>|newkey]",
                                                       "SSH server (pubkey-only, :22) status + keys", cmd_ssh_row },
     { "ble",        "ble [pair [secs]|off]",          "wh-link BLE (pair window/status)", cmd_ble },
