@@ -36,6 +36,12 @@ Status: v0.69.1 - phase 0 long complete. Originals in docs/.
       ring join -> wrist verb -> type-11 bridge). GATED on T2
       BLE verdict green. Files: components/whlink adapt per
       docs/WH-LINK-ADAPT.md.
+- R2.5 whbridge (owner's parts-drawer round): classic ESP32-WROOM
+      + BluePad32 -> DualSense/DS4/Switch/Wiimote land on the
+      fleet via R2's /walk API; bridge holds no fleet keys.
+      docs/BRIDGE-EXPLORATION.md is the design of record.
+      nRF52840 + micro:bit parked (BLE-only - wrong radio).
+
 (R4/R5 deferred by owner until the R1-R3 push lands; reassess.)
 - R4  LR1121 gateway smoke on the Pro monitor: SPI GetVersion,
       then type-32 digest beacon at 1 Hz (pins/RF table banked in
