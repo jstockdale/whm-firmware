@@ -70,13 +70,19 @@ static int wh_storage_write_file(const char *rel, const char *txt)
 static esp_err_t wh_task_start_(const char *name, void (*fn)(void *),
                                 uint32_t stack, unsigned prio, int core)
 {
-    /* RAM AUDIT w1: PSRAM stack for the listener+session task.
-       Safe here: S3 crypto is register-mode (no DMA touches this
-       stack), keys persist via NVS ONLY from the USB console path,
-       and the task never runs flash ops - the watch kept this
-       internal out of caution the panels cannot afford. */
-    return xTaskCreatePinnedToCoreWithCaps(fn, name, stack, NULL,
-               prio, NULL, core, MALLOC_CAP_SPIRAM)
+    /* THE BRIDGE'S TOLL (owner's first-MOTD crash): wave 1 put this
+       stack in PSRAM under the claim 'the task never runs flash
+       ops' - but the FLEET BRIDGE runs EVERY console verb on this
+       very task, and `status` reads NVS. Flash op -> cache off ->
+       PSRAM stack unreachable -> esp_task_stack_is_sane assert,
+       every backtrace frame at 0x3C1F_xxxx. Two individually
+       correct designs, jointly lethal. The watch's keep-internal
+       caution stands vindicated; a worker-task split was weighed
+       and rejected (its internal stack erases the saving). The
+       crypto half of the claim DID hold - the handshake ran fine
+       on PSRAM; only the flash half was false. */
+    return xTaskCreatePinnedToCore(fn, name, stack, NULL, prio,
+                                   NULL, core)
            == pdPASS ? ESP_OK : ESP_FAIL;
 }
 #include "esp_log.h"
