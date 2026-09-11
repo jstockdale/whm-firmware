@@ -24,6 +24,10 @@ void mon_parse_pkt(const uint8_t *b, int n)
     if (n < 8 || memcmp(b, "WHML", 4) != 0 || b[4] != 2) {
         g_mon.n_drop++; return;
     }
+    if (b[5] == 33 && n >= 8) {          /* MX beacon */
+        extern void mw_mx_set(uint8_t mode);
+        mw_mx_set(b[6]);
+    }
     switch (b[5]) {
     case 9:
         if (!len_ok(n, (int)sizeof(mon_wkb_t))) { g_mon.n_drop++; return; }

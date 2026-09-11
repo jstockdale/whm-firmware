@@ -1694,6 +1694,15 @@ void whm_ui_walk_input_rx(uint8_t act, uint32_t exec_step, float arg)
 
 void whm_ui_ota_progress(uint32_t kb) { s_otui.got_kb = kb; }
 
+void whm_ui_mx_net(uint8_t mode)
+{
+    if (mode == 1 && s_mx == MX_OFF) {
+        s_mx = MX_IN; s_mx_t0 = esp_timer_get_time();
+    } else if (mode == 3 && (s_mx == MX_IN || s_mx == MX_ON)) {
+        s_mx = MX_TXT; s_mx_t0 = esp_timer_get_time();
+    }
+}
+
 bool whm_ui_egg_line(const char *raw)
 {
     char n[40]; int j = 0;
@@ -1710,6 +1719,8 @@ bool whm_ui_egg_line(const char *raw)
     if (!strcmp(n, "knock knock neo")) {
         if (s_mx == MX_OFF) {
             s_mx = MX_IN; s_mx_t0 = esp_timer_get_time();
+            extern esp_err_t whm_sync_mx_send(uint8_t);
+            whm_sync_mx_send(1);          /* the whole theater */
         }
         printf("Follow the white rabbit.\n");
         return true;
@@ -1718,6 +1729,8 @@ bool whm_ui_egg_line(const char *raw)
         (!strcmp(n, "red pill") || !strcmp(n, "redpill") ||
          !strcmp(n, "take the red pill"))) {
         s_mx = MX_TXT; s_mx_t0 = esp_timer_get_time();
+        { extern esp_err_t whm_sync_mx_send(uint8_t);
+          whm_sync_mx_send(3); }
         printf("Welcome to the real world.\n");
         return true;
     }

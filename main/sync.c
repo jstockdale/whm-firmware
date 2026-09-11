@@ -841,6 +841,10 @@ static void recv_task(void *arg)
                                               authoritative snap) */
             whm_ui_cam_set(c10);
         }
+        if (rbuf[5] == 33 && n >= 8) {
+            extern void whm_ui_mx_net(uint8_t);
+            whm_ui_mx_net(rbuf[6]);       /* no re-emit: net path */
+        }
         if (rbuf[5] == 11 && (n == (int)sizeof(whm_wki_t) || n == (int)sizeof(whm_wki_t) + 16)) {
             if (!seal_rx(rbuf, n, (int)sizeof(whm_wki_t), "wkinput")) continue;
             whm_wki_t ki;
@@ -1538,6 +1542,24 @@ void whm_sync_lat_stats(uint16_t *med, uint16_t *p95,
     *med = m ? v[m / 2] : 0;
     *p95 = m ? v[(m * 95) / 100] : 0;
     *mx  = m ? v[m - 1] : 0;
+}
+
+/* type-33 MX beacon: the Matrix takes the whole theater. Panels
+   emit on the two command events; every surface starts its OWN
+   local t0 on receipt - identical durations keep lockstep. */
+esp_err_t whm_sync_mx_send(uint8_t mode)
+{
+    if (s_sock < 0) return ESP_ERR_INVALID_STATE;
+    static uint8_t mseq;
+    uint8_t p[8] = { 'W','H','M','L', 2, 33, mode, ++mseq };
+    struct sockaddr_in dst = { 0 };
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(7777);
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    for (int i = 0; i < 3; i++)
+        sendto(s_sock, p, sizeof p, 0,
+               (struct sockaddr *)&dst, sizeof dst);
+    return ESP_OK;
 }
 
 esp_err_t whm_sync_walk_input_send(uint8_t act, uint32_t exec_step,

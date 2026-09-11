@@ -114,7 +114,8 @@ Speak the words at any door (USB, ssh, or fleet-wide).
 Watch: gentle rain -> the world in glimmering green (~5 s) ->
 shades + coat on the little guy. The other phrase brings the
 message on screen, then colour falls back into place column by
-ragged column. Serial answers in kind. Nothing of this in
+ragged column. All three surfaces answer together (the beacon
+takes the theater). Serial answers in kind. Nothing of this in
 README or help - and the gates prove that absence.
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +

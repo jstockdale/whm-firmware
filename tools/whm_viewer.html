@@ -854,10 +854,87 @@ function drawWorld(now){
   cx.font="bold 13px monospace";
   cx.fillText(`INSPECT  ${fmtT(INS.t)}  @${INS.step}  `+
    `${STN[INS.st]}  -  LIVE to resume`,10,18)}
+ mxFrame();
  drawScope(P9)}
+let MXm=0,MXt0=0,MXlast=-9;   /* Matrix: 0 off,1 in,2 on,3 txt,4 back */
+function mxh(x){x^=x>>>16;x=Math.imul(x,0x7feb352d)>>>0;x^=x>>>15;
+ x=Math.imul(x,0x846ca68b)>>>0;x^=x>>>16;return x>>>0}
+function mxFrame(){
+ if(!MXm)return;
+ const nw=performance.now();
+ if(nw-MXlast<4)return; MXlast=nw;      /* once per frame, any strips */
+ const mt=(nw-MXt0)*1000, sh9=Math.floor(nw/90);
+ if(MXm===1&&mt>4600000)MXm=2;
+ if(MXm===3&&mt>2600000){MXm=4;MXt0=nw}
+ if(MXm===4&&mt>4200000){MXm=0;return}
+ const W9=cv.width,H9=64*S,ST=W9>=(128*S)?[0,64]:[0];
+ const id=cx.getImageData(0,0,W9,H9),dta=id.data;
+ for(let gy=0;gy<64;gy++)for(let gx=0;gx<W9/S;gx++){
+  const lx=gx%64;
+  let green=true;
+  if(MXm===1){const ad=Math.min(255,mt/18000);
+   green=(mxh(lx*131+gy*917)&255)<ad}
+  else if(MXm===4){const d0=(mxh(lx*7+13)%900)*1000;
+   green=gy>=Math.floor((mt-d0)/45000)}
+  if(!green)continue;
+  const p0=((gy*S+(S>>1))*W9+gx*S+(S>>1))*4;
+  const lum=(77*dta[p0]+150*dta[p0+1]+29*dta[p0+2])>>8;
+  const shv=168+(mxh(lx*73+gy*911+sh9)%96);
+  let gg=(lum*shv)>>7; if(gg>255)gg=255;
+  for(let yy=0;yy<S;yy++){let q=((gy*S+yy)*W9+gx*S)*4;
+   for(let xx=0;xx<S;xx++){dta[q]=0;dta[q+1]=gg;
+    dta[q+2]=(gg/5)|0;q+=4}}}
+ cx.putImageData(id,0,0);
+ const qp=(x,y,c)=>{cx.fillStyle=c;cx.fillRect(x*S,y*S,S,S)};
+ for(const so of ST){
+  if(MXm===1||MXm===2){
+   const ncol=MXm===2?12:Math.min(12,Math.floor(mt/380000)+1);
+   for(let k=0;k<ncol;k++){
+    const hx=mxh(0xC0DE+Math.imul(k,2654435761)>>>0);
+    const cxl=hx%64,spd=60000+((hx>>>8)%70000);
+    const hy=(Math.floor(nw*1000/spd)+(hx>>>16))%76;
+    for(let tr=0;tr<10;tr++){const yy=hy-tr;
+     if(yy<0||yy>63)continue;
+     if(tr===0)qp(so+cxl,yy,'rgb(185,255,185)');
+     else{const g9=210-tr*20;
+      qp(so+cxl,yy,`rgb(0,${g9},${(g9/5)|0})`)}}}
+   const P8=INS?INS:playPose(Date.now());
+   const wx9=Math.round(P8.x)-((so===64)?64:0)-0;
+   /* costume rides the sprite's own strip math via ox=so */
+   const sxl=Math.round(P8.x)- (typeof ox!=='undefined'?0:0);
+   const cwx=Math.round(P8.x), cwy=Math.round(P8.y);
+   const sx9=cwx-so;
+   if(P8.st!==22&&sx9>=-2&&sx9<=66){
+    qp(so+sx9,cwy-4,'rgb(0,0,0)');
+    qp(so+sx9-1,cwy-4,'rgb(8,14,9)');
+    qp(so+sx9+1,cwy-4,'rgb(8,14,9)');
+    qp(so+sx9-1,cwy-1,'rgb(12,20,14)');
+    qp(so+sx9+1,cwy-1,'rgb(12,20,14)')}}
+  if(MXm===3){
+   const L=['WELCOME TO','THE REAL','WORLD'];
+   const F={'W':[5,5,5,7,5],'E':[7,4,6,4,7],'L':[4,4,4,4,7],
+    'C':[7,4,4,4,7],'O':[7,5,5,5,7],'M':[5,7,7,5,5],
+    'T':[7,2,2,2,2],'H':[5,5,7,5,5],'R':[6,5,6,5,5],
+    'A':[2,5,7,5,5],'D':[6,5,5,5,6]};
+   for(let li=0;li<3;li++){const s9=L[li];
+    const x0=((64-s9.length*4+1)/2)|0,y0=21+li*8;
+    for(let ci=0;ci<s9.length;ci++){const ch=s9[ci];
+     if(ch===' ')continue;const gl=F[ch];
+     for(let ry=0;ry<5;ry++)for(let rx=0;rx<3;rx++)
+      if(gl[ry]&(4>>rx))
+       qp(so+x0+ci*4+rx,y0+ry,'rgb(120,255,140)')}}}
+  if(MXm===4){
+   for(let c9=0;c9<64;c9++){
+    const d0=(mxh(c9*7+13)%900)*1000;
+    const hd=Math.floor((mt-d0)/45000);
+    if(hd>=0&&hd<=63)qp(so+c9,hd,'rgb(200,255,205)')}}}}
 function onPkt(m){const u=hex2u8(m.hex);if(u.length<8)return;
  if(u[0]!==0x57||u[1]!==0x48||u[2]!==0x4d||u[3]!==0x4c)return;
  const ty=u[5],d=dv(u); if(u[4]!==2&&(ty===9||ty===10||ty===16||ty===17))return;
+ if(ty===33){const md=u[6];
+  if(md===1&&MXm===0){MXm=1;MXt0=performance.now()}
+  else if(md===3&&(MXm===1||MXm===2)){MXm=3;MXt0=performance.now()}
+  return}
  if(ty===9&&u.length>=64){
   const K={owner:u[6],st:u[7],dir:d.getInt8(8),y:d.getInt8(9)*0.5,
      timer:d.getUint16(10,true),step:d.getUint32(12,true),

@@ -28,13 +28,121 @@ void mw_fill(uint8_t r, uint8_t g, uint8_t b)
     whm_display_fill_rect(mw_x0, mw_y0, WCOLS * mw_sc,
                           mw_rows * mw_sc, r, g, b);
 }
+/* ---- MATRIX MODE, monitor twin: same enum, same constants,
+   same formulas; t0 is local (set on beacon receipt). ---- */
+enum { MX_OFF, MX_IN, MX_ON, MX_TXT, MX_BACK };
+static uint8_t s_mx; static int64_t s_mx_t0;
+static uint32_t mx_h(uint32_t x)
+{ x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;
+  x *= 0x846ca68bu; x ^= x >> 16; return x; }
+void mw_mx_set(uint8_t mode)
+{
+    if (mode == 1 && s_mx == MX_OFF) {
+        s_mx = MX_IN; s_mx_t0 = esp_timer_get_time();
+    } else if (mode == 3 && (s_mx == MX_IN || s_mx == MX_ON)) {
+        s_mx = MX_TXT; s_mx_t0 = esp_timer_get_time();
+    }
+}
+
 void mw_px(int sx, int sy, uint8_t r, uint8_t g, uint8_t b)
 {
+    if (s_mx) {
+        int64_t mt = esp_timer_get_time() - s_mx_t0;
+        bool green;
+        if (s_mx == MX_IN) {
+            uint32_t ad = (uint32_t)(mt / 18000);
+            if (ad > 255) ad = 255;
+            green = (mx_h((uint32_t)(sx * 131 + sy * 917)) & 255)
+                    < ad;
+        } else if (s_mx == MX_BACK) {
+            int64_t d0 = (int64_t)(mx_h((uint32_t)(sx * 7 + 13))
+                                   % 900) * 1000;
+            green = (sy >= (int)((mt - d0) / 45000));
+        } else green = true;
+        if (green) {
+            uint32_t lum = (77u * r + 150u * g + 29u * b) >> 8;
+            uint32_t sh = 168u + (mx_h((uint32_t)(sx * 73 + sy * 911)
+                          + (uint32_t)(esp_timer_get_time()
+                                       / 90000)) % 96u);
+            uint32_t gg = (lum * sh) >> 7;
+            if (gg > 255) gg = 255;
+            r = 0; g = (uint8_t)gg; b = (uint8_t)(gg / 5);
+        }
+    }
     int y2 = sy - mw_rowcrop;
     if (sx < 0 || sx >= WCOLS || y2 < 0 || y2 >= mw_rows) return;
     whm_display_fill_rect(mw_x0 + sx * mw_sc, mw_y0 + y2 * mw_sc,
                           mw_sc, mw_sc, r, g, b);
 }
+/* 3x5 glyphs for the exit words (fleet-look parity) */
+static const uint8_t mxf[][5] = {
+ /*W*/{5,5,5,7,5},/*E*/{7,4,6,4,7},/*L*/{4,4,4,4,7},
+ /*C*/{7,4,4,4,7},/*O*/{7,5,5,5,7},/*M*/{5,7,7,5,5},
+ /*T*/{7,2,2,2,2},/*H*/{5,5,7,5,5},/*R*/{6,5,6,5,5},
+ /*A*/{2,5,7,5,5},/*D*/{6,5,5,5,6} };
+static int mxg(char c){const char *k="WELCOMTHRAD";
+    for(int i=0;k[i];i++){ if(k[i]==c) return i; }
+    return 0;}
+static void mw_matrix_overlay(int64_t t, int wlx, int wy)
+{
+    if (!s_mx) return;
+    int64_t mt = t - s_mx_t0;
+    if (s_mx == MX_IN || s_mx == MX_ON) {
+        int ncol = (s_mx == MX_ON) ? 12 : (int)(mt / 380000) + 1;
+        if (ncol > 12) ncol = 12;
+        for (int k = 0; k < ncol; k++) {
+            uint32_t hx = mx_h(0xC0DEu + (uint32_t)k * 2654435761u);
+            int cx9 = (int)(hx % 64u);
+            int spd = 60000 + (int)((hx >> 8) % 70000u);
+            int hy = (int)(((t / spd) + (hx >> 16)) % 76u);
+            for (int tr = 0; tr < 10; tr++) {
+                int yy = hy - tr;
+                if (yy < 0 || yy > 63) continue;
+                if (tr == 0) mw_px(cx9, yy, 185, 255, 185);
+                else mw_px(cx9, yy, 0,
+                           (uint8_t)(210 - tr * 20),
+                           (uint8_t)((210 - tr * 20) / 5));
+            }
+        }
+        if (s_mx == MX_IN && mt > 4600000) s_mx = MX_ON;
+        mw_px(wlx, wy - 4, 0, 0, 0);          /* shades + coat */
+        mw_px(wlx - 1, wy - 4, 8, 14, 9);
+        mw_px(wlx + 1, wy - 4, 8, 14, 9);
+        mw_px(wlx - 1, wy - 1, 12, 20, 14);
+        mw_px(wlx + 1, wy - 1, 12, 20, 14);
+    }
+    if (s_mx == MX_TXT) {
+        static const char *L[3] = { "WELCOME TO", "THE REAL",
+                                    "WORLD" };
+        for (int li = 0; li < 3; li++) {
+            int len = (int)strlen(L[li]);
+            int x0 = (64 - len * 4 + 1) / 2;
+            int y0 = 21 + li * 8;
+            for (int ci = 0; ci < len; ci++) {
+                char ch = L[li][ci];
+                if (ch == ' ') continue;
+                const uint8_t *gl = mxf[mxg(ch)];
+                for (int ry = 0; ry < 5; ry++)
+                    for (int rx = 0; rx < 3; rx++)
+                        if (gl[ry] & (uint8_t)(4 >> rx))
+                            mw_px(x0 + ci * 4 + rx, y0 + ry,
+                                  120, 255, 140);
+            }
+        }
+        if (mt > 2600000) { s_mx = MX_BACK; s_mx_t0 = t; }
+    }
+    if (s_mx == MX_BACK) {
+        for (int cx9 = 0; cx9 < 64; cx9++) {
+            int64_t d0 = (int64_t)(mx_h((uint32_t)(cx9 * 7 + 13))
+                                   % 900) * 1000;
+            int head = (int)((mt - d0) / 45000);
+            if (head >= 0 && head <= 63)
+                mw_px(cx9, head, 200, 255, 205);
+        }
+        if (mt > 4200000) s_mx = MX_OFF;
+    }
+}
+
 static void sprite(int lx, int y, int64_t t)
 {
     bool a = (g_mon.phase >> 2) & 1;
@@ -516,7 +624,10 @@ static void world_compose(int64_t t, float cam, int32_t ox)
         }
     }
     if (M.st != WK_HAMI && wlx >= -6 && wlx <= WCOLS + 6)
+    {
         sprite(wlx, wy, t);
+        mw_matrix_overlay(t, wlx, wy);
+    }
 #undef g_mon
 }
 void mon_render(uint32_t kfs)
