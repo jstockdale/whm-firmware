@@ -1,0 +1,58 @@
+Command: ninja all
+[1/17] Performing build step for 'bootloader'
+[1/1] cd /home/claude/whm-firmware/monitor/build_pro/bootloader/esp-idf/esptool_py && /root/.espressif/python_env/idf5.5_py3.12_env/bin/python /home/claude/esp-idf-v5.5.2/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /home/claude/whm-firmware/monitor/build_pro/bootloader/bootloader.bin
+Bootloader binary size 0x5240 bytes. 0x2dc0 bytes (36%) free.
+[2/17] No install step for 'bootloader'
+[3/17] Completed 'bootloader'
+[4/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_net.c.obj
+[5/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_parse.c.obj
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:5: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |     ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:5: note: (near initialization for 'STN')
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:12: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |            ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:12: note: (near initialization for 'STN')
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:19: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |                   ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:19: note: (near initialization for 'STN')
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:26: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |                          ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:26: note: (near initialization for 'STN')
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:33: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |                                 ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:33: note: (near initialization for 'STN')
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:40: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |                                        ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:40: note: (near initialization for 'STN')
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:47: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |                                               ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:47: note: (near initialization for 'STN')
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:54: warning: excess elements in array initializer
+   13 |     "GOFR","FIRB","FIRS","FIRD","GOHM","HAMS","HAMI","HAMD" };
+      |                                                      ^~~~~~
+/home/claude/whm-firmware/monitor/main/mon_parse.c:13:54: note: (near initialization for 'STN')
+[6/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_ui.c.obj
+[7/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_con.c.obj
+[8/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_world.c.obj
+[9/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_pages.c.obj
+[10/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_render.c.obj
+[11/17] Building ASM object esp-idf/main/CMakeFiles/__idf_main.dir/__/__/whm_viewer.html.S.obj
+[12/17] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/mon_sky.c.obj
+[13/17] Linking C static library esp-idf/main/libmain.a
+[14/17] Generating esp-idf/esp_system/ld/sections.ld
+[15/17] Linking CXX executable whm_monitor.elf
+[16/17] Generating binary image from built executable
+esptool.py v4.12.0
+Creating esp32s3 image...
+Merged 2 ELF sections
+Successfully created esp32s3 image.
+Generated /home/claude/whm-firmware/monitor/build_pro/whm_monitor.bin
+[17/17] cd /home/claude/whm-firmware/monitor/build_pro/esp-idf/esptool_py && /root/.espressif/python_env/idf5.5_py3.12_env/bin/python /home/claude/esp-idf-v5.5.2/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /home/claude/whm-firmware/monitor/build_pro/partition_table/partition-table.bin /home/claude/whm-firmware/monitor/build_pro/whm_monitor.bin
+whm_monitor.bin binary size 0xed460 bytes. Smallest app partition is 0x100000 bytes. 0x12ba0 bytes (7%) free.

@@ -95,6 +95,13 @@ void mon_parse_pkt(const uint8_t *b, int n)
         if (!len_ok(n, (int)sizeof(mon_wkp_t))) { g_mon.n_drop++; return; }
         {
             mon_wkp_t p; memcpy(&p, b, sizeof(p));
+            /* THE TIMELINE LAW, extended to cam (owner's call):
+               drop-late by step, exactly the pose stream's law -
+               a reordered snap can no longer strobe the level. */
+            if (g_mon.wkp_step && p.step &&
+                p.step < g_mon.wkp_step &&
+                g_mon.wkp_step - p.step < 1000) break;
+            g_mon.wkp_step = p.step;
             g_mon.cam = p.cam; g_mon.strips = p.strips;
             g_mon.anchor = p.anchor; g_mon.n_wkp++;
         }

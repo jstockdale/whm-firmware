@@ -118,5 +118,14 @@ ragged column. All three surfaces answer together (the beacon
 takes the theater). Serial answers in kind. Nothing of this in
 README or help - and the gates prove that absence.
 
+## T10 - cam torture (the timeline verdict, ~5 min)
+1. Long walks BOTH directions on the panels; watch monitors +
+   viewer: platforms/clouds must TRACK smoothly - no lurch at
+   the ~5 s param cadence, no leftward sawtooth.
+2. Reboot the owner mid-walk: level PARKS (never sails), then
+   GLIDES home <=4 px/frame on resync - no teleport.
+3. Force an election flap: one glide, no strobe between cams.
+PASS on all three surfaces or the round reopens.
+
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

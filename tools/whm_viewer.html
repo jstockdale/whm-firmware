@@ -783,8 +783,14 @@ function sceneBirds(t,f,c){
 function drawWorld(now){
  const f=daylight();
  let c; if(INS)c=INS.cam;
- else{c=CAM.p; if(c!==null)c+=CAM.v*(now-CAM.t)/1000;
+ else{c=CAM.p;
+  if(c!==null){let dt=(now-CAM.t)/1000;
+   if(dt>1.6){CAM.v*=0.98;dt=1.6}    /* stale: park, never sail */
+   c+=CAM.v*dt}
   if(c===null)c=(BUF.length?BUF[BUF.length-1].x:W.x)-strips*32;}
+ if(!INS){if(RC===null)RC=c;
+  let dd=c-RC; if(dd>4)dd=4; else if(dd<-4)dd=-4;
+  RC+=dd; c=RC}                      /* slew-glide, no teleports */
  ox=Math.round(c);
  cx.fillStyle="#05070b";cx.fillRect(0,0,cv.width,cv.height);
  if(SCN){const tS=(now+(tsfOff===null?0:tsfOff/1000))*1000;
@@ -860,6 +866,7 @@ function drawWorld(now){
    `${STN[INS.st]}  -  LIVE to resume`,10,18)}
  mxFrame();
  drawScope(P9)}
+let RC=null;
 let MXm=0,MXt0=0,MXlast=-9;   /* Matrix: 0 off,1 in,2 on,3 txt,4 back */
 function mxh(x){x^=x>>>16;x=Math.imul(x,0x7feb352d)>>>0;x^=x>>>15;
  x=Math.imul(x,0x846ca68b)>>>0;x^=x>>>16;return x>>>0}
@@ -990,8 +997,15 @@ function onPkt(m){const u=hex2u8(m.hex);if(u.length<8)return;
   $("name").textContent="sender: "+nm+"  ("+m.ip+")";
  }else if(ty===10&&u.length>=24){
   const c=d.getFloat32(16,true),now=performance.now();
-  if(CAM.p!==null&&CAM.t){const v=(c-CAM.p)/((now-CAM.t)/1000);
-   if(isFinite(v)&&Math.abs(v)<20)CAM.v=CAM.v*0.5+v*0.5}
+  const st9=u.length>=28?d.getUint32(24,true):0;
+  /* timeline law for cam: drop-late by step (owner's call) */
+  if(st9&&CAM.step&&st9<CAM.step&&CAM.step-st9<1000)return;
+  CAM.step=st9;
+  const gap=CAM.t?now-CAM.t:0;
+  if(CAM.p!==null&&CAM.t&&gap<1600){
+   const v=(c-CAM.p)/(gap/1000);
+   if(isFinite(v)&&Math.abs(v)<120)CAM.v=CAM.v*0.5+v*0.5}
+  else CAM.v=0;                       /* hard resync, no gap slope */
   CAM.p=c;CAM.t=now;strips=u[21]||strips;
   $("cm").textContent=c.toFixed(1);
  }else if(ty===17&&u.length>=12){

@@ -14,6 +14,7 @@ typedef struct __attribute__((packed)) {
     char magic[4]; uint8_t ver; uint8_t type;      /* 10 */
     uint16_t rsv; int64_t anchor; float cam;
     uint8_t wver; uint8_t strips; uint16_t scroll_q8;
+    uint32_t step;
 } mon_wkp_t;
 typedef struct __attribute__((packed)) {
     char magic[4]; uint8_t ver; uint8_t type;      /* 17 */
@@ -26,7 +27,7 @@ typedef struct __attribute__((packed)) {
     uint64_t h; uint16_t hs; uint16_t rsv2;
 } mon_org_t;
 _Static_assert(sizeof(mon_wkb_t) == 64, "wkb wire size");
-_Static_assert(sizeof(mon_wkp_t) == 24, "wkp wire size");
+_Static_assert(sizeof(mon_wkp_t) == 28, "wkp wire size");
 _Static_assert(sizeof(mon_org_t) == 24, "org wire size");
 typedef struct {
     /* latest pose */
@@ -49,6 +50,7 @@ typedef struct {
     /* counters */
     int64_t tsf_off; uint8_t tsf_ok;    /* passive fleet clock */
     uint32_t n_kf, n_wkp, n_org, n_drop;
+    uint32_t wkp_step;   /* timeline gate for type-10 */
     struct { uint32_t step; uint8_t st, owner; } tr[5];
     uint8_t tr_n, last_st;
     struct { uint32_t step; uint16_t h16; } rung[8];

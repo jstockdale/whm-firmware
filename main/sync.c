@@ -612,6 +612,7 @@ typedef struct __attribute__((packed)) {
     uint8_t wver;           /* walker/world version = 2 */
     uint8_t strips;         /* fleet strip count (parallax hint) */
     uint16_t rsv2;
+    uint32_t step;          /* TIMELINE: cam joins the ordered world */
 } whm_wkp_t;
 typedef struct __attribute__((packed)) {
     char magic[4]; uint8_t ver; uint8_t type;   /* 16 */
@@ -1590,7 +1591,7 @@ esp_err_t whm_sync_walk_input_send(uint8_t act, uint32_t exec_step,
  * world seed a Tier-1 viewer cannot derive. anchor is the universe;
  * same step under a different anchor is different terrain. Low-rate
  * (every ~5 s from the owner + poked on a new subscriber), never
- * baked into keyframes. 24 bytes packed LE. */_Static_assert(sizeof(whm_wkp_t) == 24, "wkp wire");
+ * baked into keyframes. 24 bytes packed LE. */_Static_assert(sizeof(whm_wkp_t) == 28, "wkp wire");
 
 esp_err_t whm_sync_wkparams_send(int64_t anchor, float cam_speed,
                                  uint8_t strips)
@@ -1598,6 +1599,7 @@ esp_err_t whm_sync_wkparams_send(int64_t anchor, float cam_speed,
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     whm_wkp_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                     .type = 10, .anchor = anchor,
+                    .step = whm_ui_walk_step(),
                     .cam_speed = cam_speed, .wver = 2,
                     .strips = strips };
     {   /* rsv2 -> SCROLL Q8 (additive, letter 9): now | tgt<<8.

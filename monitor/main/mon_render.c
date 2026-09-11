@@ -311,18 +311,40 @@ static float mon_cam_est(int64_t now)
     /* cam: type-10 snaps + slope EMA between them - ONE
        estimator now serves both pages (the FULL duplicate
        kept its own statics and could drift). */
-    static float cam = 0, camv = 30.0f, lastc = -1;
+    /* v2 (the owner's timeline verdict): the old law rejected
+       every NEGATIVE slope (v>0) - walking left starved camv and
+       the level sawtoothed at the 0.66 s snap cadence, the exact
+       'hysteresis' the owner filmed. New law: bidirectional
+       |v|<120; stale >1.6 s freezes (camv decays, no sailing);
+       the first snap after a long gap HARD-resyncs with no
+       cross-gap slope; and the returned camera SLEW-GLIDES
+       toward the estimate (<=4 px/frame) so even a resync never
+       teleports the world. */
+    static float lastc = -1, camv = 0, rcam = 0;
     static int64_t camt = 0; static uint32_t lastn = 0;
+    static bool rinit = false;
     if (g_mon.n_wkp != lastn) {
-        if (camt) {
-            float v = (g_mon.cam - lastc) /
-                      ((float)(now - camt) / 1e6f);
-            if (v > 0 && v < 200) camv = camv * 0.5f + v * 0.5f;
+        int64_t gap = camt ? now - camt : 0;
+        if (camt && gap < 1600000) {
+            float v = (g_mon.cam - lastc) / ((float)gap / 1e6f);
+            if (fabsf(v) < 120.0f)
+                camv = camv * 0.5f + v * 0.5f;
+        } else {
+            camv = 0;                      /* hard resync */
         }
         lastc = g_mon.cam; camt = now; lastn = g_mon.n_wkp;
     }
-    if (camt) return lastc + camv * (float)(now - camt) / 1e6f;
-    return g_mon.x - 64.0f;
+    float est;
+    if (camt) {
+        float dt = (float)(now - camt) / 1e6f;
+        if (dt > 1.6f) { camv *= 0.98f; dt = 1.6f; }
+        est = lastc + camv * dt;
+    } else est = g_mon.x - 64.0f;
+    if (!rinit) { rcam = est; rinit = true; }
+    float d = est - rcam;
+    if (d > 4.0f) d = 4.0f; else if (d < -4.0f) d = -4.0f;
+    rcam += d;
+    return rcam;
 }
 static void world_compose(int64_t t, float cam, int32_t ox)
 {
