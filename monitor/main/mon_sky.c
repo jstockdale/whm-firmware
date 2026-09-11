@@ -114,18 +114,32 @@ void mw_sky(int64_t t, float cam, float f)
                                % 512 + 512) % 512;
                     if (sx2 >= WCOLS) continue;
                     int sy2 = cy0 + CPAT[ci][s9][1] * 3;
-                    float tw2 = 0.55f + 0.45f *
+                    /* Owner's twinkle law: the centre breathes
+                       50..100%, the arms clamp 25..75% - anchors
+                       that never vanish. And ADDITIVE over the
+                       night base (stars live above the glow band,
+                       so base = sr/sg/sb here): no more black
+                       diamonds stamped on a dusk-blue sky. */
+                    float twf = 0.5f + 0.5f *
                         sinf((float)t / 2.2e5f +
                              (float)((hc >> (s9 * 3)) & 31));
-                    uint8_t v2 = (uint8_t)(dim * tw2 * 235.0f);
-                    mw_px(sx2, sy2, v2, v2, v2);
-                    {   /* 3x anchors: a soft 4-neighbour halo */
-                        uint8_t hv = (uint8_t)(v2 / 3);
-                        mw_px(sx2 - 1, sy2, hv, hv, hv);
-                        mw_px(sx2 + 1, sy2, hv, hv, hv);
-                        mw_px(sx2, sy2 - 1, hv, hv, hv);
-                        mw_px(sx2, sy2 + 1, hv, hv, hv);
-                    }
+                    int vc = (int)(dim * 235.0f *
+                                   (0.50f + 0.50f * twf));
+                    int vh = (int)(dim * 235.0f *
+                                   (0.25f + 0.50f * twf));
+                    #define SAT8(a,b) \
+                        ((uint8_t)(((a)+(b))>255?255:((a)+(b))))
+                    mw_px(sx2, sy2, SAT8(sr, vc), SAT8(sg, vc),
+                         SAT8(sb, vc));
+                    mw_px(sx2 - 1, sy2, SAT8(sr, vh), SAT8(sg, vh),
+                         SAT8(sb, vh));
+                    mw_px(sx2 + 1, sy2, SAT8(sr, vh), SAT8(sg, vh),
+                         SAT8(sb, vh));
+                    mw_px(sx2, sy2 - 1, SAT8(sr, vh), SAT8(sg, vh),
+                         SAT8(sb, vh));
+                    mw_px(sx2, sy2 + 1, SAT8(sr, vh), SAT8(sg, vh),
+                         SAT8(sb, vh));
+                    #undef SAT8
                 }
             }
         }
