@@ -91,5 +91,23 @@ Key already on card from your session (ed25519).
 PASS: verbs land <=1 step; no BLE/whlink interference; `mem`
 min-ever unchanged vs T2.
 
+## T8 - web control + Gamepad lane + ack + latency (R2, ~10 min)
+1. Phone/laptop on Manor -> http://192.168.1.175/walk
+   PASS: dark page, five thumb buttons.
+2. Tap left/right/stop/jump/auto -> walker obeys FLEET-WIDE;
+   'rt Nms' shows round-trip (expect < 30 ms LAN).
+3. ACK RIPPLE: every applied input (button, console `walk`,
+   pad) fires a 240 ms cyan ring at the walker on the PANEL.
+   (Monitor/viewer parity deferred by choice - panel is the ack.)
+4. DualSense lane: pair the DS to the phone (Bluetooth settings)
+   -> reopen /walk -> page names the pad. Stick left/right ->
+   walker; Cross -> jump; Options -> auto. THE PS5 PAD DRIVES
+   THE FLEET - no bridge, browser does the Classic radio.
+5. API sanity: curl http://<ip>/walk/jump -> {"ok":1,...};
+   curl /walk/sideways -> 400 "verb?".
+6. Law check: burst ~10 inputs, then on USB: `walk lat`
+   PASS: median <= 25 ms (measured send -> TRUE apply frame).
+7. `mem` - min-ever unmoved vs T2 baseline.
+
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

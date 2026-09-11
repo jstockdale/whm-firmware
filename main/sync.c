@@ -1508,10 +1508,40 @@ void whm_sync_set_lead_ms(uint32_t ms)
  * late or missed events self-heal through snap-storm -> replay.
  * 36 bytes packed LE; x3 burst; (from,seq) dedupe. */
 
+/* ---- R2: the 25 ms law, measured at the true apply frame ---- */
+static int64_t s_lat_t0;
+static uint16_t s_lat_ring[16];
+static uint8_t s_lat_i, s_lat_n;
+void whm_sync_lat_apply(void)
+{
+    if (!s_lat_t0) return;
+    int64_t d = (esp_timer_get_time() - s_lat_t0) / 1000;
+    s_lat_t0 = 0;
+    if (d < 0 || d > 60000) return;
+    s_lat_ring[s_lat_i] = (uint16_t)d;
+    s_lat_i = (s_lat_i + 1) & 15;
+    if (s_lat_n < 16) s_lat_n++;
+}
+void whm_sync_lat_stats(uint16_t *med, uint16_t *p95,
+                        uint16_t *mx, uint8_t *n)
+{
+    uint16_t v[16];
+    uint8_t m = s_lat_n;
+    memcpy(v, s_lat_ring, sizeof v);
+    for (int i = 1; i < m; i++)
+        for (int j = i; j > 0 && v[j] < v[j-1]; j--)
+            { uint16_t t9 = v[j]; v[j] = v[j-1]; v[j-1] = t9; }
+    *n = m;
+    *med = m ? v[m / 2] : 0;
+    *p95 = m ? v[(m * 95) / 100] : 0;
+    *mx  = m ? v[m - 1] : 0;
+}
+
 esp_err_t whm_sync_walk_input_send(uint8_t act, uint32_t exec_step,
                                    float arg)
 {
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
+    s_lat_t0 = esp_timer_get_time();      /* 25ms-law: local origin */
     whm_wki_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                     .type = 11, .act = act, .exec_step = exec_step,
                     .seq = ++s_wki_seq, .arg = arg };

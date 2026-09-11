@@ -36,6 +36,9 @@ void whm_sync_discover_print(void);
 esp_err_t whm_sync_fleet_send(const char *line);
 esp_err_t whm_sync_play_send(const char *name, const char *sha,
                              int64_t start_tsf, bool stop);
+void whm_sync_lat_apply(void);
+void whm_sync_lat_stats(uint16_t *med, uint16_t *p95,
+                        uint16_t *mx, uint8_t *n);
 esp_err_t whm_sync_walk_input_send(uint8_t act, uint32_t exec_step,
                                    float arg);
 esp_err_t whm_sync_wkparams_send(int64_t anchor, float cam_speed,

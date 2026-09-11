@@ -309,6 +309,75 @@ static esp_err_t h_root(httpd_req_t *r)
     return httpd_resp_send(r, out, HTTPD_RESP_USE_STRLEN);
 }
 
+/* ---- R2: walker control - page + API. The page carries the
+   Gamepad API lane: a DualSense paired to ANY phone/laptop drives
+   the fleet through this very endpoint (the S3 has no BT Classic;
+   the browser does the pairing for us). ---- */
+static const char WALK_PAGE[] =
+"<!doctype html><meta name=viewport content='width=device-width,"
+"initial-scale=1'><title>WHM walk</title><body style='margin:0;"
+"background:#0b0f14;color:#cfe;font:16px monospace;text-align:"
+"center'><h3 style='color:#7fd'>WHM walker</h3>"
+"<div id=g style='color:#8ab'>no gamepad - buttons work</div>"
+"<div id=lt style='color:#586'></div>"
+"<div style='display:grid;grid-template-columns:1fr 1fr 1fr;"
+"gap:10px;max-width:420px;margin:16px auto'>"
+"<button onclick=go('left')>&#9664; left</button>"
+"<button onclick=go('stop')>stop</button>"
+"<button onclick=go('right')>right &#9654;</button>"
+"<button onclick=go('jump')>jump</button>"
+"<button onclick=go('auto')>auto</button>"
+"<button onclick=go('stop')>halt</button></div>"
+"<style>button{padding:22px 8px;font:18px monospace;background:"
+"#12202c;color:#7fd;border:1px solid #2a4;border-radius:10px}"
+"button:active{background:#2a4;color:#012}</style>"
+"<script>"
+"async function go(v){const t0=performance.now();"
+"try{await fetch('/walk/'+v);"
+"document.getElementById('lt').textContent="
+"'rt '+Math.round(performance.now()-t0)+'ms'}catch(e){}}"
+"let dir=0,b0=0,b9=0;"
+"function poll(){const p=(navigator.getGamepads&&"
+"navigator.getGamepads()[0]);"
+"if(p){document.getElementById('g').textContent=p.id.slice(0,40);"
+"const x=p.axes[0]||0,h=(p.axes[9]!==undefined?p.axes[9]:9);"
+"let d=0;if(x<-0.35)d=1;else if(x>0.35)d=2;"
+"if(d!=dir){go(d==1?'left':d==2?'right':'stop');dir=d}"
+"const a=p.buttons[0]&&p.buttons[0].pressed?1:0;"
+"if(a&&!b0)go('jump');b0=a;"
+"const m=p.buttons[9]&&p.buttons[9].pressed?1:0;"
+"if(m&&!b9)go('auto');b9=m}"
+"requestAnimationFrame(poll)}poll()"
+"</script>";
+
+static esp_err_t h_walk_page(httpd_req_t *r)
+{
+    httpd_resp_set_type(r, "text/html");
+    return httpd_resp_send(r, WALK_PAGE, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_walk_api(httpd_req_t *r)
+{
+    const char *v = r->uri + 6;           /* past "/walk/" */
+    uint8_t act = 255;
+    if      (!strcmp(v, "auto"))  act = 0;
+    else if (!strcmp(v, "left"))  act = 1;
+    else if (!strcmp(v, "right")) act = 2;
+    else if (!strcmp(v, "stop"))  act = 3;
+    else if (!strcmp(v, "jump"))  act = 4;
+    if (act == 255) {
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "verb?");
+        return ESP_FAIL;
+    }
+    uint32_t ex = whm_ui_walk_step() + 1;
+    whm_sync_walk_input_send(act, ex, 0.0f);
+    char js[64];
+    snprintf(js, sizeof js, "{\"ok\":1,\"act\":%u,\"step\":%lu}",
+             act, (unsigned long)ex);
+    httpd_resp_set_type(r, "application/json");
+    return httpd_resp_send(r, js, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t h_manifest(httpd_req_t *r)
 {
     manifest_build();
@@ -438,6 +507,7 @@ esp_err_t whm_http_start(void)
     if (s_srv) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
+    cfg.max_uri_handlers = 12;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.stack_size = 4096;
     ESP_RETURN_ON_ERROR(httpd_start(&s_srv, &cfg), TAG, "httpd");
@@ -458,6 +528,12 @@ esp_err_t whm_http_start(void)
     httpd_register_uri_handler(s_srv, &u1);
     httpd_register_uri_handler(s_srv, &u2);
     httpd_register_uri_handler(s_srv, &u3);
+    httpd_uri_t u7 = { .uri = "/walk", .method = HTTP_GET,
+                       .handler = h_walk_page };
+    httpd_uri_t u8 = { .uri = "/walk/*", .method = HTTP_GET,
+                       .handler = h_walk_api };
+    httpd_register_uri_handler(s_srv, &u7);
+    httpd_register_uri_handler(s_srv, &u8);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }

@@ -1112,6 +1112,13 @@ static int cmd_walk(int argc, char **argv)
     }
     if (argc >= 2) {
         uint8_t act = 255;
+        if (!strcmp(argv[1], "lat")) {
+            uint16_t med, p95, mx; uint8_t n2;
+            whm_sync_lat_stats(&med, &p95, &mx, &n2);
+            printf("walk lat: n=%u median=%ums p95=%ums max=%ums "
+                   "(law: <=25ms median)\n", n2, med, p95, mx);
+            return 0;
+        }
         if (!strcmp(argv[1], "auto")) act = 0;
         else if (!strcmp(argv[1], "left")) act = 1;
         else if (!strcmp(argv[1], "right")) act = 2;

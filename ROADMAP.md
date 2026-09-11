@@ -28,9 +28,11 @@ Status: v0.69.1 - phase 0 long complete. Originals in docs/.
       the spine. DualSense = BT Classic; on S3 it rides R2's page
       via the browser Gamepad API. DONE 0.70.0 pending bench
       (T7). Cosmetic ack ripple folded into R2.
-- R2  P1.3 phone control: http /walk/<verb> + a thumb-sized page
-      on http_svc; latency counter (`walk lat`) proving <=25 ms
-      median. Gate: phone drives walker on LAN.
+- R2  phone/web control: /walk page (thumb buttons + Gamepad API
+      lane - the DualSense route) + /walk/<verb> API; ack ripple
+      (panel-side) on every applied input; `walk lat` ring
+      measured at the TRUE apply frame. DONE 0.71.0 pending
+      bench (T8).
 - R3  (process: iterate WITH the watch agent - trade specs both
       ways so the integration shines)  P1.5 wh-link L0-L2 on panels (presence adv/scan -> minimal
       ring join -> wrist verb -> type-11 bridge). GATED on T2

@@ -392,6 +392,7 @@ static struct { uint8_t mode; uint32_t until; int8_t vx;
                 uint8_t jump; uint8_t seek; float seekx; } s_wkc;
 static struct { uint32_t step; uint8_t act; float arg;
                 uint8_t valid; } s_wki[32];
+static int64_t s_wk_ripple_us;        /* R2 ack: last input APPLY */
 static uint8_t s_wki_w;
 static volatile bool s_wkp_poke;   /* new subscriber wants params */
 
@@ -953,6 +954,9 @@ static void wk_step(int64_t t, uint8_t n)
         if (!s_wki[ii].valid || s_wki[ii].step != s_wk_steps)
             continue;
         uint8_t a = s_wki[ii].act;
+        s_wk_ripple_us = esp_timer_get_time();   /* ack ripple */
+        { extern void whm_sync_lat_apply(void);
+          whm_sync_lat_apply(); }                /* 25ms-law ring */
         if (a == 0) { s_wkc.mode = 0; }
         else {
             s_wkc.mode = 1;
@@ -3973,6 +3977,19 @@ static void pat_walker(int64_t t)
         wk_px(chx - 1, (int)s_wk.y - 4, 90, 20, 12);
         wk_px(chx - 1, (int)s_wk.y - 1, 60, 13, 8);    /* legs */
         wk_px(chx + 1, (int)s_wk.y - 1, 60, 13, 8);
+    }
+    {   /* R2 ack ripple: 240ms cyan ring at the walker on any
+           applied input (console / pad / web) - panel-side ack */
+        int64_t rdt = t - s_wk_ripple_us;
+        if (s_wk_ripple_us && rdt >= 0 && rdt < 240000) {
+            int rr = 1 + (int)(rdt / 80000);
+            int rcx = wlx, rcy = (int)s_wk.y - 3;
+            uint8_t rv = (uint8_t)(150 - rdt / 2000);
+            wk_px(rcx - rr, rcy, 0, rv, rv);
+            wk_px(rcx + rr, rcy, 0, rv, rv);
+            wk_px(rcx, rcy - rr, 0, rv, rv);
+            wk_px(rcx, rcy + rr, 0, rv, rv);
+        }
     }
     if (s_wk.st == WK_FIREB || s_wk.st == WK_FIRES ||
         s_wk.st == WK_FIRED) {              /* Robin's campfire v2 -
