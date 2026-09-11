@@ -673,7 +673,9 @@ static void ssh_session(int fd)
                     alive = 0;
                 } else {
                     int rr = 0;
-                    esp_err_t e = esp_console_run(line, &rr);
+                    extern bool whm_ui_egg_line(const char *);
+                    esp_err_t e = whm_ui_egg_line(line)
+                        ? ESP_OK : esp_console_run(line, &rr);
                     if (e == ESP_ERR_NOT_FOUND)
                         fprintf(chan,
                                 "unknown command '%s' (try help)\r\n",

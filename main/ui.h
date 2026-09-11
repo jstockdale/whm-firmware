@@ -93,6 +93,8 @@ void     whm_watch_stop(void);
 void     whm_watch_reset(void);
 int64_t  whm_watch_elapsed_us(bool *running);
 
+bool whm_ui_egg_line(const char *raw);
+
 #ifdef __cplusplus
 }
 #endif

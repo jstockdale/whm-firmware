@@ -1953,7 +1953,12 @@ static void whm_repl_task(void *arg)
                                        (op_prev == 'A' && ok_prev) ||
                                        (op_prev == 'O' && !ok_prev);
                             if (*s2 && run) {
-                                last_err = esp_console_run(s2, &ret);
+                                if (whm_ui_egg_line(s2)) {
+                                    last_err = ESP_OK; ret = 0;
+                                } else {
+                                    last_err =
+                                        esp_console_run(s2, &ret);
+                                }
                                 last_rc = ret;
                                 done_any = true;
                                 if (last_err == ESP_ERR_NOT_FOUND) {

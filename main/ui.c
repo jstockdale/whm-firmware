@@ -311,6 +311,16 @@ static void wk_sprite(int lx, int y, int64_t t);
 #define WK_GROUND    57
 #define WK_REACH     21
 
+/* ---- MATRIX MODE - the owner's easter egg. Undocumented by law:
+   never in README, never in help. Trigger + exit live in
+   whm_ui_egg_line(); everything else is pure f(t) through the
+   wk_px seam. ---- */
+enum { MX_OFF, MX_IN, MX_ON, MX_TXT, MX_BACK };
+static uint8_t s_mx; static int64_t s_mx_t0;
+static uint32_t mx_h(uint32_t x)
+{ x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;
+  x *= 0x846ca68bu; x ^= x >> 16; return x; }
+
 enum { WK_WALK, WK_CLIMB, WK_LADDER, WK_SLIDE, WK_FALL, WK_IDLE,
        WK_CROUCH, WK_JUMP, WK_LAND,
        WK_GOCHAIR, WK_SETUP, WK_SIT, WK_PACK,   /* the camping ritual */
@@ -1517,6 +1527,33 @@ static void wk_step(int64_t t, uint8_t n)
 
 static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
 {
+    if (s_mx) {                     /* the Matrix palette seam */
+        int64_t mt = esp_timer_get_time() - s_mx_t0;
+        bool green;
+        if (s_mx == MX_IN) {        /* gentle takeover: stochastic
+                                       per-pixel adoption ramp */
+            uint32_t ad = (uint32_t)(mt / 18000);
+            if (ad > 255) ad = 255;
+            green = (mx_h((uint32_t)(x * 131 + y * 917)) & 255) < ad;
+        } else if (s_mx == MX_BACK) {
+            int64_t d0 = (int64_t)(mx_h((uint32_t)(x * 7 + 13))
+                                   % 900) * 1000;
+            int head = (int)((mt - d0) / 45000);
+            green = (y >= head);    /* rows the head has passed are
+                                       RESTORED to true colour */
+        } else {
+            green = true;           /* MX_ON, MX_TXT */
+        }
+        if (green) {
+            uint32_t lum = (77u * r + 150u * g + 29u * b) >> 8;
+            uint32_t sh = 168u + (mx_h((uint32_t)(x * 73 + y * 911)
+                          + (uint32_t)(esp_timer_get_time()
+                                       / 90000)) % 96u);
+            uint32_t gg = (lum * sh) >> 7;
+            if (gg > 255) gg = 255;
+            r = 0; g = (uint8_t)gg; b = (uint8_t)(gg / 5);
+        }
+    }
     if (x >= 0 && x < W && y >= 0 && y < H) {
         whm_display_set_pixel((uint16_t)x, (uint16_t)y, r, g, b);
     }
@@ -1656,6 +1693,36 @@ void whm_ui_walk_input_rx(uint8_t act, uint32_t exec_step, float arg)
 }
 
 void whm_ui_ota_progress(uint32_t kb) { s_otui.got_kb = kb; }
+
+bool whm_ui_egg_line(const char *raw)
+{
+    char n[40]; int j = 0;
+    for (const char *p = raw; *p && j < 39; p++) {
+        char c = *p;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if ((c >= 'a' && c <= 'z') || c == ' ') {
+            if (c == ' ' && (j == 0 || n[j - 1] == ' ')) continue;
+            n[j++] = c;
+        }
+    }
+    while (j && n[j - 1] == ' ') j--;
+    n[j] = 0;
+    if (!strcmp(n, "knock knock neo")) {
+        if (s_mx == MX_OFF) {
+            s_mx = MX_IN; s_mx_t0 = esp_timer_get_time();
+        }
+        printf("Follow the white rabbit.\n");
+        return true;
+    }
+    if (s_mx != MX_OFF &&
+        (!strcmp(n, "red pill") || !strcmp(n, "redpill") ||
+         !strcmp(n, "take the red pill"))) {
+        s_mx = MX_TXT; s_mx_t0 = esp_timer_get_time();
+        printf("Welcome to the real world.\n");
+        return true;
+    }
+    return false;
+}
 
 void whm_ui_ota_count(uint8_t n) { s_otui.count = n; }
 
@@ -3438,6 +3505,67 @@ static void wk_flora(float cam, int idx, float f, int64_t t)
     }
 }
 
+static void wk_matrix_overlay(int64_t t, int wlx, int wy)
+{
+    if (!s_mx) return;
+    int64_t mt = t - s_mx_t0;
+    if (s_mx == MX_IN || s_mx == MX_ON) {
+        int ncol = (s_mx == MX_ON) ? 12 : (int)(mt / 380000) + 1;
+        if (ncol > 12) ncol = 12;
+        for (int k = 0; k < ncol; k++) {        /* stateless rain */
+            uint32_t hx = mx_h(0xC0DEu + (uint32_t)k * 2654435761u);
+            int cx = (int)(hx % 64u);
+            int spd = 60000 + (int)((hx >> 8) % 70000u);
+            int hy = (int)(((t / spd) + (hx >> 16)) % 76u);
+            for (int tr = 0; tr < 10; tr++) {
+                int yy = hy - tr;
+                if (yy < 0 || yy > 63) continue;
+                if (tr == 0) wk_px(cx, yy, 185, 255, 185);
+                else wk_px(cx, yy, 0,
+                           (uint8_t)(210 - tr * 20),
+                           (uint8_t)((210 - tr * 20) / 5));
+            }
+        }
+        if (s_mx == MX_IN && mt > 4600000) s_mx = MX_ON;
+        /* Neo: shades (map keeps black black) + coat flare */
+        wk_px(wlx, wy - 4, 0, 0, 0);
+        wk_px(wlx - 1, wy - 4, 8, 14, 9);
+        wk_px(wlx + 1, wy - 4, 8, 14, 9);
+        wk_px(wlx - 1, wy - 1, 12, 20, 14);
+        wk_px(wlx + 1, wy - 1, 12, 20, 14);
+    }
+    if (s_mx == MX_TXT) {
+        static const char *L[3] = { "WELCOME TO", "THE REAL",
+                                    "WORLD" };
+        for (int li = 0; li < 3; li++) {
+            int len = (int)strlen(L[li]);
+            int x0 = (64 - len * 4 + 1) / 2;
+            int y0 = 21 + li * 8;
+            for (int ci = 0; ci < len; ci++) {
+                char ch = L[li][ci];
+                if (ch == ' ') continue;
+                const uint8_t *gl = fw_font[fw_glyph(ch)];
+                for (int ry = 0; ry < 5; ry++)
+                    for (int rx = 0; rx < 3; rx++)
+                        if (gl[ry] & (uint8_t)(4 >> rx))
+                            wk_px(x0 + ci * 4 + rx, y0 + ry,
+                                  120, 255, 140);
+            }
+        }
+        if (mt > 2600000) { s_mx = MX_BACK; s_mx_t0 = t; }
+    }
+    if (s_mx == MX_BACK) {
+        for (int cx = 0; cx < 64; cx++) {       /* colour deposits */
+            int64_t d0 = (int64_t)(mx_h((uint32_t)(cx * 7 + 13))
+                                   % 900) * 1000;
+            int head = (int)((mt - d0) / 45000);
+            if (head >= 0 && head <= 63)
+                wk_px(cx, head, 200, 255, 205);
+        }
+        if (mt > 4200000) s_mx = MX_OFF;
+    }
+}
+
 static void wk_sprite(int lx, int y, int64_t t)
 {
     bool a = (s_wk.phase >> 2) & 1;
@@ -4133,7 +4261,10 @@ static void pat_walker(int64_t t)
         }
     }
     if (s_wk.st != WK_HAMI && wlx >= -6 && wlx <= 70)
+    {
         wk_sprite(wlx, (int)lroundf(s_wk.y), t);
+        wk_matrix_overlay(t, wlx, (int)lroundf(s_wk.y));
+    }
     {   /* THE BATON, root C: the entire emit block lived inside
            the sprite's on-screen check - an owner whose LOCAL sim
            drifted the walker off its own screen went SILENT while

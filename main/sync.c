@@ -1451,7 +1451,10 @@ static void fleet_exec_task(void *arg)
             whm_lts(); printf("fleet: exec '%s' (%+dms vs deadline)\n", fl,
                    (int)((nw - s_fq_last_at) / 1000));
             int frc = 0;
-            esp_console_run(fl, &frc);
+            if (!whm_ui_egg_line(fl))       /* fleet knock: both
+                                               panels take the door
+                                               at the same deadline */
+                esp_console_run(fl, &frc);
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
