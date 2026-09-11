@@ -167,9 +167,21 @@ static void authkeys_add_line(const char *line)
     const char *sp = strchr(line, ' ');           /* skip the "ssh-ed25519 " type token */
     if (!sp) return;
     const char *b64 = sp + 1;
+    /* THE SD RACE cleanup: dedupe on load, so a twice-written line
+       (the owner re-adding what the race hid) counts once. */
+    unsigned char tmp[SSH_MAX_KEYBLOB];
+    int tn = b64_decode(b64, tmp, SSH_MAX_KEYBLOB);
+    if (tn <= 0) return;
+    for (int i = 0; i < s_nkeys; i++)
+        if (s_keys[i].len == (word32)tn &&
+            memcmp(s_keys[i].blob, tmp, (size_t)tn) == 0)
+            return;                                /* already have it */
+    memcpy(s_keys[s_nkeys].blob, tmp, (size_t)tn);
+    s_keys[s_nkeys].len = (word32)tn; s_nkeys++;
+    return;
+    /* original tail below is now unreachable but kept for context */
     if (s_nkeys >= SSH_MAX_KEYS) return;
-    int n = b64_decode(b64, s_keys[s_nkeys].blob, SSH_MAX_KEYBLOB);
-    if (n > 0) { s_keys[s_nkeys].len = (word32)n; s_nkeys++; }
+    (void)b64;
 }
 
 static void authkeys_load_sd(void)
@@ -743,6 +755,12 @@ static void ssh_task(void *arg)
 
     for (;;) {
         struct sockaddr_in peer; socklen_t plen = sizeof peer;
+        /* THE SD RACE (owner's field find): the mbox fix moved ssh
+           start to STAGE 2, but /sdcard mounts in STAGE 4 - the
+           boot-time load silently read 0 from the primary store.
+           Cure that outlives any init order AND hot-swaps: reload
+           the authorized keys on EVERY incoming connection. */
+        authkeys_load();
         int fd = accept(lfd, (struct sockaddr *)&peer, &plen);
         if (fd < 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
         uint32_t a = ntohl(peer.sin_addr.s_addr);
