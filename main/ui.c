@@ -5335,6 +5335,26 @@ static void ui_present(int64_t t)
 {
     ui_overlay_draw(t);
     whm_display_flip();
+    /* THE SPLICE WINDOW (owner's tearing report, driver forensics):
+       GdmaDma::flip_buffer() splices the descriptor chain and
+       returns IMMEDIATELY - tear-free for the PANEL, but the DMA
+       keeps scanning the old front (our new back) until it walks
+       past the splice: up to one full refresh (~5 ms @ 203 Hz).
+       On schedule-slip frames (fireworks, matrix rain) the next
+       draw began microseconds later and raced the raster - the
+       exact fast-update tearing the owner filmed. Cure: hold here
+       until the back is provably released. Sleep the bulk, spin
+       the tail (the ui_frame_wait_div idiom). */
+    {
+        int64_t rel = esp_timer_get_time() + 5500;   /* 1 refresh
+                                                        + margin */
+        int64_t left = rel - esp_timer_get_time();
+        if (left > 3000)
+            vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 2000)
+                                                / 1000)));
+        while (esp_timer_get_time() < rel)
+            esp_rom_delay_us(200);
+    }
 }
 
 static void ui_present(int64_t t);   /* fwd: single flip choke point */

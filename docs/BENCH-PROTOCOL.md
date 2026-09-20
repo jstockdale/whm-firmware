@@ -127,5 +127,15 @@ README or help - and the gates prove that absence.
 3. Force an election flap: one glide, no strobe between cams.
 PASS on all three surfaces or the round reopens.
 
+## T11 - the splice window (tearing verdict, ~3 min)
+1. `fw test fast` three times in a row: bursts + fades must be
+   whole frames - no horizontal shear, no half-old/half-new.
+2. Speak the words; STARE at the rain for 60 s: columns fall
+   clean, world-green flips whole. Take the pill; the colour
+   wipe lands column-whole.
+3. `walk auto` + pad stick wiggling fast: sprite and terrain
+   move as one surface.
+PASS = zero shear on all three; any tear reopens the round.
+
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.
