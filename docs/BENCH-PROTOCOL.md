@@ -139,6 +139,11 @@ PASS on all three surfaces or the round reopens.
 3. `walk auto` + pad stick wiggling fast: sprite and terrain
    move as one surface.
 PASS = zero shear on all three; any tear reopens the round.
+4. MONITORS: repeat 1-3 watching the AMOLED - boot log must
+   show 'TE sync armed on GPIO9'; zero shear expected (TE
+   race won by arithmetic). The Pro has NO TE pad and its
+   SPI push (~21 ms) exceeds one scan: expect REDUCED tear
+   (fewer seams), not zero - physics, noted in-source.
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

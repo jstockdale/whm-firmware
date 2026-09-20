@@ -19,7 +19,13 @@
 static const char *TAG = "mon_lcd(st7796)";
 static esp_lcd_panel_io_handle_t s_io;
 static SemaphoreHandle_t s_txdone;
-#define CHUNK_LINES 12
+#define CHUNK_LINES 34   /* 7 chunks (DMA cap). HONEST NOTE:
+                            this board routes no TE, and 213 KB
+                            over 1-bit SPI ~ 21 ms EXCEEDS one
+                            scan - the beam laps the writer, so
+                            tearing here is reduced (fewer seam
+                            stalls), not eliminated. Full cure
+                            needs the panel's TE pad. */
 typedef struct { uint8_t cmd, len, delay_ms;
                  uint8_t data[14]; } st_cmd_t;
 static const st_cmd_t st_init[] = {

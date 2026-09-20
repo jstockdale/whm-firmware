@@ -18,6 +18,8 @@ static const rm_cmd_t rm67162_cmd[] = {
     {0x36, {0x60}, 0x01},
     {0x3A, {0x55}, 0x01},
     {0x51, {0x00}, 0x01},
+    {0x35, {0x00}, 0x01},   /* TEON, vblank-only - the port-doc's
+                                deferred line, cashed (tearing fix) */
     {0x29, {0x00}, 0x80},
     {0x51, {AMOLED_DEFAULT_BRIGHTNESS}, 0x01},
 };

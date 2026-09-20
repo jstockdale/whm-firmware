@@ -15,6 +15,16 @@ static const char *TAG = "mon_lcd";
 static esp_lcd_panel_io_handle_t s_io;
 static uint16_t *s_bounce;                 /* internal DMA chunk */
 static SemaphoreHandle_t s_txdone;
+#ifdef MP_TE
+static SemaphoreHandle_t s_te;
+static void IRAM_ATTR te_isr(void *arg)
+{
+    BaseType_t hp = pdFALSE;
+    xSemaphoreGiveFromISR(s_te, &hp);
+    if (hp) portYIELD_FROM_ISR();
+}
+#endif
+
 static bool tx_done_cb(esp_lcd_panel_io_handle_t io,
                        esp_lcd_panel_io_event_data_t *e, void *u)
 {
@@ -22,7 +32,9 @@ static bool tx_done_cb(esp_lcd_panel_io_handle_t io,
     xSemaphoreGiveFromISR(s_txdone, &hp);
     return hp == pdTRUE;
 }
-#define CHUNK_LINES 12
+#define CHUNK_LINES 30   /* 8 chunks; fewer seam-stalls, push
+                            ~8 ms - comfortably under one 16.6 ms
+                            scan once TE starts us at vsync */
 #define OP_CMD   0x02
 #define OP_COLOR 0x32
 static void rm_cmd(uint8_t reg, const uint8_t *d, int n, int delay80)
@@ -81,6 +93,21 @@ void mon_lcd_init(void)
         .flags = { .quad_mode = 1 },
     };
     s_txdone = xSemaphoreCreateBinary();
+#ifdef MP_TE
+    /* RACING THE BEAM: TE marks vsync; a push started there
+       outruns the 16.6 ms internal scan and the beam never
+       catches the writer - tear-free by arithmetic. */
+    s_te = xSemaphoreCreateBinary();
+    gpio_config_t tg = { .pin_bit_mask = 1ULL << MP_TE,
+                         .mode = GPIO_MODE_INPUT,
+                         .intr_type = GPIO_INTR_POSEDGE };
+    gpio_config(&tg);
+    esp_err_t ie = gpio_install_isr_service(0);
+    if (ie != ESP_OK && ie != ESP_ERR_INVALID_STATE)
+        ESP_ERROR_CHECK(ie);
+    gpio_isr_handler_add((gpio_num_t)MP_TE, te_isr, NULL);
+    ESP_LOGI(TAG, "TE sync armed on GPIO%d", MP_TE);
+#endif
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(
         (esp_lcd_spi_bus_handle_t)SPI2_HOST, &io, &s_io));
     for (int i = 0; i < (int)(sizeof(rm67162_cmd) /
@@ -101,6 +128,16 @@ void mon_lcd_init(void)
 }
 void mon_lcd_push_full(const uint16_t *fb)
 {
+#ifdef MP_TE
+    if (s_te) {
+        xSemaphoreTake(s_te, 0);              /* drain stale */
+        if (xSemaphoreTake(s_te, pdMS_TO_TICKS(40)) != pdTRUE) {
+            static bool warned;
+            if (!warned) { warned = true;
+                ESP_LOGW(TAG, "TE timeout - pushing unsynced"); }
+        }
+    }
+#endif
     for (int y = 0; y < LCD_H; y += CHUNK_LINES) {
         int lines = LCD_H - y;
         if (lines > CHUNK_LINES) lines = CHUNK_LINES;

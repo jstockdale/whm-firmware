@@ -21,3 +21,4 @@
 
 #define MP_UI_MS  16
 #define MP_UI_FPS 60
+#define MP_TE 9   /* RM67162 tearing-effect out (docs: TE=9) */
