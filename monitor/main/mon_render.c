@@ -105,11 +105,14 @@ static void mw_matrix_overlay(int64_t t, int wlx, int wy)
             }
         }
         if (s_mx == MX_IN && mt > 4600000) s_mx = MX_ON;
-        mw_px(wlx, wy - 4, 0, 0, 0);          /* shades + coat */
-        mw_px(wlx - 1, wy - 4, 8, 14, 9);
-        mw_px(wlx + 1, wy - 4, 8, 14, 9);
-        mw_px(wlx - 1, wy - 1, 12, 20, 14);
-        mw_px(wlx + 1, wy - 1, 12, 20, 14);
+        if (g_mon.st != WK_HAMI && wlx >= -2 &&
+            wlx <= WCOLS + 2) {               /* costume w/ sprite */
+            mw_px(wlx, wy - 4, 0, 0, 0);
+            mw_px(wlx - 1, wy - 4, 8, 14, 9);
+            mw_px(wlx + 1, wy - 4, 8, 14, 9);
+            mw_px(wlx - 1, wy - 1, 12, 20, 14);
+            mw_px(wlx + 1, wy - 1, 12, 20, 14);
+        }
     }
     if (s_mx == MX_TXT) {
         static const char *L[3] = { "WELCOME TO", "THE REAL",
@@ -129,7 +132,7 @@ static void mw_matrix_overlay(int64_t t, int wlx, int wy)
                                   120, 255, 140);
             }
         }
-        if (mt > 2600000) { s_mx = MX_BACK; s_mx_t0 = t; }
+        if (mt > 3000000) { s_mx = MX_BACK; s_mx_t0 = t; }
     }
     if (s_mx == MX_BACK) {
         for (int cx9 = 0; cx9 < 64; cx9++) {
@@ -646,10 +649,8 @@ static void world_compose(int64_t t, float cam, int32_t ox)
         }
     }
     if (M.st != WK_HAMI && wlx >= -6 && wlx <= WCOLS + 6)
-    {
         sprite(wlx, wy, t);
-        mw_matrix_overlay(t, wlx, wy);
-    }
+    mw_matrix_overlay(t, wlx, wy);   /* global: rain/words/back */
 #undef g_mon
 }
 void mon_render(uint32_t kfs)

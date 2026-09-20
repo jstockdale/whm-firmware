@@ -876,7 +876,7 @@ function mxFrame(){
  if(nw-MXlast<4)return; MXlast=nw;      /* once per frame, any strips */
  const mt=(nw-MXt0)*1000, sh9=Math.floor(nw/90);
  if(MXm===1&&mt>4600000)MXm=2;
- if(MXm===3&&mt>2600000){MXm=4;MXt0=nw}
+ if(MXm===3&&mt>3000000){MXm=4;MXt0=nw}
  if(MXm===4&&mt>4200000){MXm=0;return}
  const W9=cv.width,H9=64*S,ST=W9>=(128*S)?[0,64]:[0];
  const id=cx.getImageData(0,0,W9,H9),dta=id.data;
@@ -942,7 +942,7 @@ function mxFrame(){
 function onPkt(m){const u=hex2u8(m.hex);if(u.length<8)return;
  if(u[0]!==0x57||u[1]!==0x48||u[2]!==0x4d||u[3]!==0x4c)return;
  const ty=u[5],d=dv(u); if(u[4]!==2&&(ty===9||ty===10||ty===16||ty===17))return;
- if(ty===33){const md=u[6];
+ if(ty===33&&u.length>=28){const md=u[24];
   if(md===1&&MXm===0){MXm=1;MXt0=performance.now()}
   else if(md===3&&(MXm===1||MXm===2)){MXm=3;MXt0=performance.now()}
   return}

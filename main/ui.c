@@ -3554,12 +3554,14 @@ static void wk_matrix_overlay(int64_t t, int wlx, int wy)
             }
         }
         if (s_mx == MX_IN && mt > 4600000) s_mx = MX_ON;
-        /* Neo: shades (map keeps black black) + coat flare */
-        wk_px(wlx, wy - 4, 0, 0, 0);
-        wk_px(wlx - 1, wy - 4, 8, 14, 9);
-        wk_px(wlx + 1, wy - 4, 8, 14, 9);
-        wk_px(wlx - 1, wy - 1, 12, 20, 14);
-        wk_px(wlx + 1, wy - 1, 12, 20, 14);
+        /* Neo costume rides the sprite, not the strip */
+        if (s_wk.st != WK_HAMI && wlx >= -2 && wlx <= 66) {
+            wk_px(wlx, wy - 4, 0, 0, 0);
+            wk_px(wlx - 1, wy - 4, 8, 14, 9);
+            wk_px(wlx + 1, wy - 4, 8, 14, 9);
+            wk_px(wlx - 1, wy - 1, 12, 20, 14);
+            wk_px(wlx + 1, wy - 1, 12, 20, 14);
+        }
     }
     if (s_mx == MX_TXT) {
         static const char *L[3] = { "WELCOME TO", "THE REAL",
@@ -3579,7 +3581,7 @@ static void wk_matrix_overlay(int64_t t, int wlx, int wy)
                                   120, 255, 140);
             }
         }
-        if (mt > 2600000) { s_mx = MX_BACK; s_mx_t0 = t; }
+        if (mt > 3000000) { s_mx = MX_BACK; s_mx_t0 = t; }
     }
     if (s_mx == MX_BACK) {
         for (int cx = 0; cx < 64; cx++) {       /* colour deposits */
@@ -4288,10 +4290,14 @@ static void pat_walker(int64_t t)
         }
     }
     if (s_wk.st != WK_HAMI && wlx >= -6 && wlx <= 70)
-    {
         wk_sprite(wlx, (int)lroundf(s_wk.y), t);
-        wk_matrix_overlay(t, wlx, (int)lroundf(s_wk.y));
-    }
+    /* THE GUARD SCAR (owner's field find): the overlay was braced
+       inside the sprite's on-screen check - strips without the
+       walker got a green world but NO rain, and the pill text
+       strobed with the sprite's presence. Rain, words and the
+       colour-back are GLOBAL now; only the costume stays with
+       the sprite. */
+    wk_matrix_overlay(t, wlx, (int)lroundf(s_wk.y));
     {   /* THE BATON, root C: the entire emit block lived inside
            the sprite's on-screen check - an owner whose LOCAL sim
            drifted the walker off its own screen went SILENT while

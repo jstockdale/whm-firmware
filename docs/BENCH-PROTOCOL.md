@@ -114,8 +114,11 @@ Speak the words at any door (USB, ssh, or fleet-wide).
 Watch: gentle rain -> the world in glimmering green (~5 s) ->
 shades + coat on the little guy. The other phrase brings the
 message on screen, then colour falls back into place column by
-ragged column. All three surfaces answer together (the beacon
-takes the theater). Serial answers in kind. Nothing of this in
+ragged column. All three surfaces answer together from a SOLO
+knock at any door - no fleet command needed (the sealed
+beacon takes the theater). Rain falls on EVERY strip,
+walker or not; the exit words hold a steady 3 s
+everywhere; only the costume travels with the sprite. Serial answers in kind. Nothing of this in
 README or help - and the gates prove that absence.
 
 ## T10 - cam torture (the timeline verdict, ~5 min)

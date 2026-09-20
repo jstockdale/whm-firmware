@@ -614,6 +614,19 @@ typedef struct __attribute__((packed)) {
     uint16_t rsv2;
     uint32_t step;          /* TIMELINE: cam joins the ordered world */
 } whm_wkp_t;
+
+/* relocated beside wkp for the same reason: rx sizeof needs the
+   complete type before the send fn is ever reached */
+typedef struct __attribute__((packed)) {
+    char magic[4];
+    uint8_t ver, type;      /* 2, 33 */
+    uint16_t rsv;
+    char from[16];
+    uint8_t mode, seq;
+    uint16_t rsv2;
+} whm_mx_t;
+_Static_assert(sizeof(whm_mx_t) == 28, "mx wire");
+
 typedef struct __attribute__((packed)) {
     char magic[4]; uint8_t ver; uint8_t type;   /* 16 */
     uint8_t a8; uint8_t rsv;
@@ -842,9 +855,32 @@ static void recv_task(void *arg)
                                               authoritative snap) */
             whm_ui_cam_set(c10);
         }
-        if (rbuf[5] == 33 && n >= 8) {
-            extern void whm_ui_mx_net(uint8_t);
-            whm_ui_mx_net(rbuf[6]);       /* no re-emit: net path */
+        if (rbuf[5] == 33 &&
+            (n == (int)sizeof(whm_mx_t) ||
+             n == (int)sizeof(whm_mx_t) + 16)) {
+            if (!seal_rx(rbuf, n, (int)sizeof(whm_mx_t), "mx"))
+                continue;
+            whm_mx_t mx;
+            memcpy(&mx, rbuf, sizeof(mx));
+            char me9[17] = "";
+            my_name(me9, sizeof(me9));
+            if (strncmp(mx.from, me9, 16) != 0) {
+                static uint8_t mx_seen[4];
+                static char mx_who[4][16];
+                bool dup = false;
+                for (int i9 = 0; i9 < 4; i9++)
+                    if (mx_seen[i9] == mx.seq &&
+                        strncmp(mx_who[i9], mx.from, 16) == 0)
+                        { dup = true; break; }
+                if (!dup) {
+                    static uint8_t mw9;
+                    mx_seen[mw9] = mx.seq;
+                    memcpy(mx_who[mw9], mx.from, 16);
+                    mw9 = (uint8_t)((mw9 + 1) & 3);
+                    extern void whm_ui_mx_net(uint8_t);
+                    whm_ui_mx_net(mx.mode);
+                }
+            }
         }
         if (rbuf[5] == 11 && (n == (int)sizeof(whm_wki_t) || n == (int)sizeof(whm_wki_t) + 16)) {
             if (!seal_rx(rbuf, n, (int)sizeof(whm_wki_t), "wkinput")) continue;
@@ -1548,18 +1584,27 @@ void whm_sync_lat_stats(uint16_t *med, uint16_t *p95,
 /* type-33 MX beacon: the Matrix takes the whole theater. Panels
    emit on the two command events; every surface starts its OWN
    local t0 on receipt - identical durations keep lockstep. */
+/* The owner's field audit made this packet grow up: the 8-byte
+   beacon was the ONLY unsealed control input on 7777 - an
+   unauthenticated runt could flip every screen. It now wears the
+   house uniform: from[16], seal, dedupe. */
 esp_err_t whm_sync_mx_send(uint8_t mode)
 {
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     static uint8_t mseq;
-    uint8_t p[8] = { 'W','H','M','L', 2, 33, mode, ++mseq };
+    whm_mx_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
+                   .type = 33, .mode = mode, .seq = ++mseq };
+    my_name(k.from, sizeof(k.from));
     struct sockaddr_in dst = { 0 };
     dst.sin_family = AF_INET;
     dst.sin_port = htons(7777);
     dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     for (int i = 0; i < 3; i++)
-        sendto(s_sock, p, sizeof p, 0,
-               (struct sockaddr *)&dst, sizeof dst);
+        { uint8_t sb9[sizeof(k) + 16];
+          memcpy(sb9, &k, sizeof(k));
+          int sl9 = seal_tx(sb9, (int)sizeof(k));
+          sendto(s_sock, sb9, (size_t)sl9, 0,
+                 (struct sockaddr *)&dst, sizeof(dst)); }
     return ESP_OK;
 }
 
