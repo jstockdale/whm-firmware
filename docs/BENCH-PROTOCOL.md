@@ -326,9 +326,12 @@ Record: the whmcast exit codes, `media status` from both panels after
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the
 1 Hz `[W]` line, on by default).
 1. Flip at the line. Watch `[W] ... draw<=X.Xms flip late=N/M.Mms
-   lost=K` for 5 minutes on both. PASS: `draw` stays under 8 ms (the
-   lead); `late` stays 0 or near it (a late flip is a draw that overran
-   the 8 ms lead); `lost` stays 0 unless the link dropped. Film the
+   lost=K` for 5 minutes on both, and the `[P]` line beside it (0.74.2-
+   rc3: fps, the draw's p50/p90/worst, this second's late flips, and
+   where the time went - in, sim, post, kf, tx, scene, diag, ovl; see
+   README). PASS: `draw` stays under 8 ms (the lead); `late` stays 0 or
+   near it (a late flip is a draw that overran the 8 ms lead); `lost`
+   stays 0 unless the link dropped; `[P]` holds ~60 fps. Film the
    bezel at 240 fps while he crosses it: his two halves change on the
    same camera frame (0.74.1: up to two frames apart).
 2. Inputs. `walk jump`, `walk l`, `walk r` from either panel. PASS: the
@@ -350,8 +353,8 @@ Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the
    of the display task's output dropped - the console wasn't keeping
    up]` once.
 
-Record: a `[W]` line from each panel at the end of 1, `walk lat`,
-`sync`, `walk stats` from both.
+Record: a `[W]` and a `[P]` line from each panel at the end of 1, as
+owner and as follower, `walk lat`, `sync`, `walk stats` from both.
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

@@ -36,7 +36,7 @@ TASKS = [
     # console drain - and, below, every HTTP handler on the httpd task
     ("whm_ui_task",     "main/bringup_main.c", r'xTaskCreatePinnedToCore\(whm_ui_task,\s*"whm_ui",\s*(\w+)'),
     ("recv_task",       "main/sync.c",       r'xTaskCreatePinnedToCore\(recv_task,\s*"whm_sync_rx",\s*(\w+)'),
-    ("dq_task",         "main/whm_defer.c",  r'xTaskCreatePinnedToCore\(dq_task,\s*"whm_cout",\s*(\w+)'),
+    ("dq_task",         "main/whm_defer.c",  r'xTaskCreateWithCaps\(dq_task,\s*"whm_cout",\s*(\w+)'),
 ]
 # the httpd task: IDF's server loop up to the handler call (httpd_uri calls
 # uri->handler), then each handler http_svc.c registers
@@ -173,6 +173,25 @@ def stack_size(path, rx):
     return int(d.group(1))
 
 
+# ORDER (0.74.2-rc3): the walk cuts a cycle where it meets it, and what a
+# cut hides depends on the order the callees are tried - with Python's
+# randomized string hashing, the same build gave 3,840 B on one run and
+# 4,256 B on the next for the display task. Every chain is now walked in
+# fixed orders (sorted, reversed, six seeded shuffles) and the deepest is
+# kept: the same answer every run, and the cut hides less.
+ORDERS = 8
+
+
+def ordered(xs, k):
+    xs = sorted(xs)
+    if k == 1:
+        xs.reverse()
+    elif k > 1:
+        import random
+        random.Random(k).shuffle(xs)
+    return xs
+
+
 def main():
     objdump = find_objdump()
     fr, calls = parse(objdump, archives())
@@ -180,6 +199,14 @@ def main():
 
     def to(root, target):
         """deepest frame sum on a path root -> target (target excluded)"""
+        best = None
+        for k in range(ORDERS):
+            r = to1(root, target, k)
+            if r is not None and (best is None or r[0] > best[0]):
+                best = r
+        return best
+
+    def to1(root, target, k):
         memo, onpath = {}, set()
 
         def go(g):
@@ -191,7 +218,7 @@ def main():
                 return None
             onpath.add(g)
             best = None
-            for c in calls.get(g, ()):
+            for c in ordered(calls.get(g, ()), k):
                 d = go(c)
                 if d is not None and (best is None or d[0] > best[0]):
                     best = d
@@ -203,6 +230,14 @@ def main():
         return go(root)
 
     def chain(root, allow_console):
+        best = (0, [])
+        for k in range(ORDERS):
+            r = chain1(root, allow_console, k)
+            if r[0] > best[0]:
+                best = r
+        return best
+
+    def chain1(root, allow_console, k):
         memo, onpath = {}, set()
 
         def go(g):
@@ -214,7 +249,7 @@ def main():
                 return (fr.get(g) or 0, [(g, fr.get(g) or 0)])
             onpath.add(g)
             best = (0, [])
-            for c in calls.get(g, ()):
+            for c in ordered(calls.get(g, ()), k):
                 d = go(c)
                 if d[0] > best[0]:
                     best = d

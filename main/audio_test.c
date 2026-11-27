@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
+#include "esp_attr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -162,7 +163,8 @@ esp_err_t whm_audio_mic_read_rms(float *l, float *r)
 {
     if (!s_mic_streaming) return ESP_ERR_INVALID_STATE;
     enum { FR = WHM_AUDIO_RATE / 100 };
-    static int16_t buf[FR * WHM_AUDIO_CH];
+    EXT_RAM_BSS_ATTR static int16_t buf[FR * WHM_AUDIO_CH];  /* PSRAM
+                                     (0.74.2); I2S copies it to DMA */
     if (esp_codec_dev_read(s_mic, buf, sizeof(buf)) != ESP_CODEC_DEV_OK) {
         return ESP_FAIL;
     }

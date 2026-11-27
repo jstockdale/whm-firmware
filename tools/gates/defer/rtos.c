@@ -4,6 +4,8 @@
 #include <pthread.h>
 #include <time.h>
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
+#include "esp_timer.h"
 static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static uint32_t note;
@@ -32,6 +34,18 @@ uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t ticks)
     if (clear) note = 0; else if (note) note--;
     pthread_mutex_unlock(&m);
     return r;
+}
+BaseType_t xTaskCreateWithCaps(TaskFunction_t f, const char *n, uint32_t st,
+                               void *a, int pr, TaskHandle_t *h, uint32_t caps)
+{
+    (void)caps;
+    return xTaskCreatePinnedToCore(f, n, st, a, pr, h, tskNO_AFFINITY);
+}
+int64_t esp_timer_get_time(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 void xTaskNotifyGive(TaskHandle_t h)
 {

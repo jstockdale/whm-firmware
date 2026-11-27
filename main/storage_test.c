@@ -64,16 +64,22 @@ static esp_err_t mount_locked(bool quiet)
     gpio_pullup_en(WHM_SD_D0);
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    /* static (0.74.2-rc3): mount runs on whichever task asks first - the
+       console tasks' 4 KB stacks among them - and these ~200 B of config
+       took their stack margin at -O2. Set afresh on every mount, under
+       the mount lock; the driver copies them (nothing keeps a pointer). */
+    static sdmmc_host_t host;
+    host = (sdmmc_host_t)SDMMC_HOST_DEFAULT();
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;   /* negotiate down if unsupported */
-    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+    static sdmmc_slot_config_t slot;
+    slot = (sdmmc_slot_config_t)SDMMC_SLOT_CONFIG_DEFAULT();
     slot.clk   = WHM_SD_CLK;
     slot.cmd   = WHM_SD_CMD;
     slot.d0    = WHM_SD_D0;
     slot.width = WHM_SD_WIDTH;
     slot.cd    = SDMMC_SLOT_NO_CD;
     slot.wp    = SDMMC_SLOT_NO_WP;
-    esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
+    static const esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
         .format_if_mount_failed = false,
         .max_files = 8,
         .allocation_unit_size = 32 * 1024,   /* media-friendly; halves FAT

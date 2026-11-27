@@ -33,6 +33,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "freertos/FreeRTOS.h"
+#include "esp_attr.h"
 #include "freertos/task.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
@@ -2160,7 +2161,8 @@ static void whm_repl_task(void *arg)
     ESP_LOGI(TAG, "REPL task running (USB-Serial-JTAG)");
     printf("\n==== WHM console - type 'help' ====\n");
     static char line[WHM_LINE_MAX];
-    static char hist[HIST_N][WHM_LINE_MAX];
+    EXT_RAM_BSS_ATTR static char hist[HIST_N][WHM_LINE_MAX];  /* PSRAM
+                                     (0.74.2: internal heap for BLE) */
     static char stash[WHM_LINE_MAX];
     int len = 0, pos = 0, h_count = 0, h_head = 0, h_browse = -1;
 

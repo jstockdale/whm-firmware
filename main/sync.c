@@ -37,6 +37,8 @@
 #include "esp_timer.h"
 #include "lwip/sockets.h"
 #include "esp_rom_sys.h"
+#include "esp_attr.h"
+#include <stdint.h>
 
 #include "wifi_tsf.h"
 #include "timesync.h"
@@ -398,7 +400,7 @@ typedef struct {
     uint8_t cells[64];
     bool have;
 } edge_store_t;
-static edge_store_t s_edges[8][2];
+EXT_RAM_BSS_ATTR static edge_store_t s_edges[8][2];   /* PSRAM (0.74.2) */
 
 typedef struct {
     char name[16];
@@ -466,7 +468,7 @@ void whm_sync_set_tap(void (*cb)(const uint8_t *, int))
     s_tap = cb;
 }
 
-static peer_t s_peers[PEER_MAX];
+EXT_RAM_BSS_ATTR static peer_t s_peers[PEER_MAX];      /* PSRAM (0.74.2) */
 static uint16_t s_seq = 0;
 static int s_sock = -1;
 
@@ -638,6 +640,7 @@ void whm_sync_owd_stats(uint16_t *med_q, uint16_t *p95_q, uint16_t *max_q,
 }
 
 static bool tx_dgram(const void *b, int n, uint32_t ip);
+static bool tx_once(const void *b, int n, uint32_t ip);
 /* THE FAST PATH (0.74.2, the owner: "use unicast to push the state change
    to all of our peers when timing is critical"): a timing-critical
    datagram goes to every known peer by unicast - at the link rate, ACKed
@@ -649,15 +652,21 @@ static bool tx_dgram(const void *b, int n, uint32_t ip);
    owner's AP). Every type sent this way is deduped by (from, seq) or is
    idempotent at its step, so a late broadcast copy of a unicast one is
    free. */
+/* ONE TRY EACH (0.74.2, the 0.74.2 review's #3): the walker's keyframes
+   and WORLD go out from the render task, and tx_dgram's ENOMEM backoff
+   (40 x 500 us) held it ~20 ms per datagram whenever a destination could
+   not be resolved - one bare announce from an unused address was enough.
+   The fast path is best effort by design: the broadcast net and the next
+   keyframe/WORLD cover a dropped copy. */
 static int upeer_ips(uint32_t *out, int max);
 static void send_fast(const uint8_t *b, int n, int bcast)
 {
     uint32_t ip[PEER_MAX];
     int np = upeer_ips(ip, PEER_MAX);
-    for (int i = 0; i < np; i++) tx_dgram(b, n, ip[i]);
+    for (int i = 0; i < np; i++) tx_once(b, n, ip[i]);
     if (!np && bcast < 1) bcast = 1;
     for (int i = 0; i < bcast; i++)
-        tx_dgram(b, n, htonl(INADDR_BROADCAST));
+        tx_once(b, n, htonl(INADDR_BROADCAST));
 }
 
 static void announce_task(void *arg)
@@ -807,8 +816,9 @@ static void maybe_take_wall_clock(const whm_ann_t *p)
    frame that way is fragile and eats airtime. Panels run with power save
    off, so a unicast frame reaches them at once, at the link rate, with
    MAC retries. */
-static struct { char name[16]; uint32_t ip; int64_t last_us; bool ver;
-                uint16_t owd_q; int64_t owd_us; } s_up[PEER_MAX];
+EXT_RAM_BSS_ATTR static struct { char name[16]; uint32_t ip;
+                int64_t last_us; bool ver; uint16_t owd_q; int64_t owd_us; }
+                s_up[PEER_MAX];                   /* PSRAM (0.74.2) */
                 /* owd_q: the peer's own p95 one-way delay of fast-path
                    datagrams, 0.1 ms units, from its verified copy at
                    owd_us (0 = never reported) */
@@ -965,6 +975,12 @@ static bool tx_dgram(const void *b, int n, uint32_t ip)
     }
     return false;
 }
+static bool tx_once(const void *b, int n, uint32_t ip)
+{
+    struct sockaddr_in d = { .sin_family = AF_INET,
+        .sin_port = htons(WHM_SYNC_PORT), .sin_addr.s_addr = ip };
+    return sendto(s_sock, b, n, 0, (struct sockaddr *)&d, sizeof(d)) == n;
+}
 
 int whm_sync_sendto_peers(const void *buf, int len)
 {
@@ -989,7 +1005,8 @@ int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
     int np = upeer_ips(ip, PEER_MAX), nd = np;
     if (!nd) { ip[0] = htonl(INADDR_BROADCAST); nd = 1; }
     /* the httpd task is the only sender: static keeps 1.5 KB off its stack */
-    static uint8_t ob[sizeof(whm_frame_t) + WHM_LIVE_FRAG_PAY + 16];
+    EXT_RAM_BSS_ATTR static uint8_t ob[sizeof(whm_frame_t) +
+                                       WHM_LIVE_FRAG_PAY + 16];   /* PSRAM */
     whm_frame_t *f = (whm_frame_t *)ob;
     memset(f, 0, sizeof(*f));
     memcpy(f->magic, "WHML", 4);
@@ -1089,7 +1106,8 @@ esp_err_t whm_sync_world_send(int64_t anchor, uint8_t owner, uint16_t n_in,
 {
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     if (len > WHM_WORLD_MAX) return ESP_ERR_INVALID_SIZE;
-    static uint8_t sb[sizeof(whm_wld_t) + WHM_WORLD_MAX + 16];
+    EXT_RAM_BSS_ATTR static uint8_t sb[sizeof(whm_wld_t) + WHM_WORLD_MAX +
+                                       16];                       /* PSRAM */
     whm_wld_t h = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2, .type = 18,
                     .owner = owner, .rsv = 0, .anchor = anchor,
                     .n_in = n_in, .len = len };
@@ -1142,7 +1160,8 @@ static void recv_task(void *arg)
        called it complete, so no follower ever drew a real frame. A whole
        MTU now, static: 1.5 KB stays off this task's 6 KB stack (and a
        sealed WORLD, type 18 since 0.74.2, is ~460 B). */
-    static uint8_t rbuf[1536];
+    EXT_RAM_BSS_ATTR static uint8_t rbuf[1536];   /* PSRAM (0.74.2): lwIP
+                                                     copies into it */
     _Static_assert(sizeof(whm_frame_t) + WHM_LIVE_FRAG_PAY + 16 <= 1536,
                    "grow rbuf");
     _Static_assert(sizeof(whm_cmd_t) <= 256, "grow rbuf");
@@ -1242,8 +1261,9 @@ static void recv_task(void *arg)
                 memcpy(&nn2, rbuf + 212, 8);
                 whm_cmd_t cchk; memcpy(&cchk, rbuf, sizeof(cchk));
                 cchk.from[15] = 0;
-                static struct { char nm[16]; int64_t seen[8], max;
-                                uint8_t w; } rt[4];
+                /* PSRAM: 0.74.2 gave the internal heap back to BLE */
+                EXT_RAM_BSS_ATTR static struct { char nm[16];
+                    int64_t seen[8], max, used; uint8_t w, n; } rt[4];
                 if (!whm_pin_get(cchk.from, ppk)) {
                     whm_lts(); printf("fleet: cmd from %s DROPPED - no pinned "
                            "identity yet (idents: anchor ~3s, members ~15s)\n",
@@ -1259,9 +1279,20 @@ static void recv_task(void *arg)
                 int ri = -1;
                 for (int q = 0; q < 4; q++)
                     if (!strncmp(rt[q].nm, cchk.from, 16)) ri = q;
-                if (ri < 0) { for (int q = 0; q < 4; q++)
-                    if (!rt[q].nm[0]) { ri = q;
-                        strlcpy(rt[q].nm, cchk.from, 16); break; } }
+                if (ri < 0) {
+                    /* a new signer takes a free slot, else the one heard
+                       longest ago (B-16a: a fifth signer used to skip
+                       every replay check) */
+                    int lru = 0;
+                    for (int q = 0; q < 4; q++) {
+                        if (!rt[q].nm[0]) { lru = q; break; }
+                        if (rt[q].used < rt[lru].used) lru = q;
+                    }
+                    memset(&rt[lru], 0, sizeof(rt[lru]));
+                    strlcpy(rt[lru].nm, cchk.from, 16);
+                    ri = lru;
+                }
+                rt[ri].used = esp_timer_get_time();
                 /* THE REORDER WINDOW (0.74.2): a unicast copy now beats
                    the broadcast ones by up to a DTIM, so line B's
                    unicast can land before line A's broadcast copies -
@@ -1272,22 +1303,46 @@ static void recv_task(void *arg)
                    the newest accepted (the reorder a DTIM can cause is
                    ~0.3 s). */
                 bool seen2 = false;
-                if (ri >= 0)
-                    for (int q = 0; q < 8; q++)
-                        if (rt[ri].seen[q] == nn2) seen2 = true;
+                for (int q = 0; q < rt[ri].n; q++)
+                    if (rt[ri].seen[q] == nn2) seen2 = true;
                 if (seen2) continue;   /* burst / late copy: silent, so
                                           real replays stay visible */
-                if (ri >= 0 && (nn2 > nw2 + 10000000LL ||
+                /* A NEW TIMELINE (0.74.2 review #4): after a router
+                   reboot the TSF restarts near 0, so every new nonce was
+                   "more than 2 s older than the newest" and every signed
+                   line was dropped until the receiver rebooted. A nonce
+                   inside +-10 s of MY clock but 30 s or more below the
+                   newest I took cannot be a replay of anything I took
+                   (those are on the old timeline, far outside +-10 s of
+                   my clock), so this signer's window starts over. */
+                if (rt[ri].max && nn2 >= nw2 - 10000000LL &&
+                    nn2 <= nw2 + 10000000LL &&
+                    nn2 < rt[ri].max - 30000000LL) {
+                    whm_lts(); printf("fleet: %s's clock restarted (a new "
+                           "TSF timeline) - its replay window starts "
+                           "over\n", cchk.from);
+                    rt[ri].max = 0; rt[ri].w = 0; rt[ri].n = 0;
+                }
+                /* the oldest nonce the window still remembers: once the
+                   8 are full, anything older may be one that fell out
+                   (review #10) */
+                int64_t lo = INT64_MIN;
+                if (rt[ri].n == 8) {
+                    lo = rt[ri].seen[0];
+                    for (int q = 1; q < 8; q++)
+                        if (rt[ri].seen[q] < lo) lo = rt[ri].seen[q];
+                }
+                if (nn2 > nw2 + 10000000LL ||
                     nn2 < nw2 - 10000000LL ||
-                    (rt[ri].max && nn2 < rt[ri].max - 2000000LL))) {
+                    (rt[ri].max && nn2 < rt[ri].max - 2000000LL) ||
+                    nn2 < lo) {
                     whm_lts(); printf("fleet: REPLAY/EXPIRED cmd from %s - "
                            "DROPPED\n", cchk.from);
                     continue;
                 }
-                if (ri >= 0) {
-                    rt[ri].seen[rt[ri].w++ & 7] = nn2;
-                    if (nn2 > rt[ri].max) rt[ri].max = nn2;
-                }
+                rt[ri].seen[rt[ri].w++ & 7] = nn2;
+                if (rt[ri].n < 8) rt[ri].n++;
+                if (nn2 > rt[ri].max) rt[ri].max = nn2;
                 owd_nonce = nn2;       /* the first copy: its one-way delay */
             } else {
                 whm_lts(); printf("fleet: UNSIGNED cmd honored (legacy grace "
@@ -1428,7 +1483,11 @@ static void recv_task(void *arg)
             (n == (int)sizeof(whm_wki_t) || n == (int)sizeof(whm_wki_t) + 16 ||
              n == (int)sizeof(whm_wki3_t) ||
              n == (int)sizeof(whm_wki3_t) + 16)) {
-            bool v3 = n >= (int)sizeof(whm_wki3_t);
+            /* by EXACT size (0.74.2 review #5): a sealed v2 input is 52
+               bytes, which ">= 44" took for v3 and dropped silently -
+               a keyed 0.74.1 panel's inputs never reached the walker */
+            bool v3 = n == (int)sizeof(whm_wki3_t) ||
+                      n == (int)sizeof(whm_wki3_t) + 16;
             if (!seal_rx(rbuf, n, v3 ? (int)sizeof(whm_wki3_t)
                                      : (int)sizeof(whm_wki_t),
                          "wkinput")) continue;
@@ -1511,6 +1570,14 @@ static void recv_task(void *arg)
             if (h18.len > WHM_WORLD_MAX ||
                 (n != base18 && n != base18 + 16)) {
                 s_ctr_drop_size++;
+                continue;
+            }
+            /* SEALED OR NOTHING (0.74.2 review #2): WORLD is adopted byte
+               for byte, and it was born sealed - no old sender depends on
+               grace - so a keyed panel takes no unsealed one */
+            if (n == base18 && s_kf_have) {
+                seal_say(0, "SEAL: unsealed %s refused (a keyed panel "
+                         "takes it sealed only)", "WORLD");
                 continue;
             }
             if (!seal_rx(rbuf, n, base18, "world")) continue;
@@ -2098,7 +2165,7 @@ esp_err_t whm_sync_fleet_send(const char *line)
 }
 
 #define FQ_N 4
-static struct { char line[160]; int64_t at; char origin[16];
+EXT_RAM_BSS_ATTR static struct { char line[160]; int64_t at; char origin[16];
                 bool bcast, sig; } s_fq[FQ_N];
 static int64_t s_fq_last_at;
 static volatile uint8_t s_fq_n = 0;
@@ -2727,10 +2794,18 @@ esp_err_t whm_sync_fleet_send_to(const char *target, const char *line)
        ring drops whichever copies come after the first. */
     uint32_t ip3[PEER_MAX];
     int np3 = upeer_ips(ip3, PEER_MAX), nu3 = 0;
-    for (int i = 0; i < np3; i++) nu3 += tx_dgram(sc, sizeof(u.sc), ip3[i]);
+    for (int i = 0; i < np3; i++) nu3 += tx_once(sc, sizeof(u.sc), ip3[i]);
     int sent = 0;
     for (int shot = 0; shot < 3; shot++) {
         if (shot) vTaskDelay(pdMS_TO_TICKS(60));
+        /* THE UNICAST TWICE (0.74.2 review #8): with the lead adapted down
+           to 120 ms, a lost unicast copy left only the broadcasts, which
+           the AP holds for its DTIM (up to ~307 ms): the line ran late.
+           A second unicast copy at +60 ms is inside any lead; the replay
+           window drops whichever copy comes second. */
+        if (shot == 1)
+            for (int i = 0; i < np3; i++)
+                tx_once(sc, sizeof(u.sc), ip3[i]);
         int n = -1;
         for (int a = 0; a < 3; a++) {
             n = sendto(s_sock, sc, sizeof(u.sc), 0,

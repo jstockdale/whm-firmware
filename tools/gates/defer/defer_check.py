@@ -17,6 +17,8 @@ for l in lines:
         noted += int(n.group(1)); continue
     if l in ("partial-line-joined", "END"):
         seen += 1; continue
+    if mode == "mix" and re.fullmatch(r"X\d{5} the other task, whole", l):
+        continue
     k = re.fullmatch(r"L(\d{5}) (.*)", l)
     if not k:
         bad.append(l[:60]); continue

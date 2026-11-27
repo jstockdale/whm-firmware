@@ -32,3 +32,7 @@ idf_build_set_property(COMPILE_DEFINITIONS "HAVE_ED25519_KEY_IMPORT" APPEND)
 idf_build_set_property(COMPILE_DEFINITIONS "HAVE_ED25519_KEY_EXPORT" APPEND)
 idf_build_set_property(COMPILE_DEFINITIONS "WOLFSSL_ED25519_STREAMING_VERIFY" APPEND)
 project(whm_bringup)
+# the HUB75 driver's pixel loops at -O2 as well (see main/CMakeLists.txt)
+idf_component_get_property(whm_hub75_lib esphome__esp-hub75 COMPONENT_LIB)
+target_compile_options(${whm_hub75_lib} PRIVATE
+                       -O2 -ffp-contract=off -fno-strict-aliasing)

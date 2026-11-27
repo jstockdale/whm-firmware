@@ -37,6 +37,29 @@ g "version $V in binary (version.txt sole source)" \
 # the token over ssh, the preflight, a 401 that refetches; the page: #t=.
 g "DEFER: the display task's console - every line whole and in order when the console keeps up; when it stalls, whole lines dropped and counted (host threads, TSan)" \
   'sh tools/gates/defer_test.sh > "$SP/defer.txt" 2>&1'
+g "HASHCACHE (#6): a replaced file's old hash never survives - hc_drop drops every line of the name, whatever its length (host, ASan)" \
+  'sh tools/gates/hashcache_test.sh > "$SP/hashcache.txt" 2>&1'
+g "DRAW AT -O2 (rc3): main and the HUB75 driver build at -O2 with fp-contract off (no fused multiply-adds in the sim) and no strict aliasing; the rest of IDF as configured" \
+  'python3 -I - <<PY
+import json, shlex, sys
+cc = json.load(open("build/compile_commands.json"))
+def flags(suffix):
+    for e in cc:
+        if e["file"].endswith(suffix):
+            a = shlex.split(e["command"])
+            return [x for x in a if x.startswith(("-O", "-ffp-contract", "-fno-strict-aliasing"))]
+    return None
+ok = True
+for f in ("main/ui.c", "main/sync.c", "src/platforms/gdma/gdma_dma.cpp"):
+    fl = flags(f)
+    o = [x for x in (fl or []) if x.startswith("-O")]
+    ok &= bool(fl) and o[-1:] == ["-O2"] and "-ffp-contract=off" in fl and "-fno-strict-aliasing" in fl
+t = flags("FreeRTOS-Kernel/tasks.c") or []
+ok &= [x for x in t if x.startswith("-O")][-1:] == ["-Og"]
+sys.exit(0 if ok else 1)
+PY'
+g "THE FRAME'S BUDGET (rc3): every walker frame is timed in stages, [P] prints them beside [W]; the ledger's lines are off pat_walker's frame" \
+  'grep -q "wp_begin(s_fw_woke);               /\* the frame.s budget (rc3) \*/" main/ui.c && grep -q "wp_end(dr > 0 ? (uint32_t)dr : 0u, now0);" main/ui.c && grep -q "static __attribute__((noinline)) void wk_diag_lines(uint32_t want, float cam)" main/ui.c && grep -q "wk_diag_lines(want, cam);" main/ui.c'
 # structural - the cure is present where the behaviour lives:
 g "FS-5: the walker draws ahead of its line and flips AT it; the display task's console never holds a frame" \
   'grep -q "int64_t tf = ui_frame_wait_ex(1, UI_AHEAD_US);" main/ui.c && grep -q "ui_present_ex(tf, true);" main/ui.c && grep -q "if (at_line) ui_line_wait(t);" main/ui.c && grep -q "if (!whm_defer_stdout())" main/ui.c && grep -q "stdout = f;                         /\* this task.s, and only this task.s \*/" main/whm_defer.c'

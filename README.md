@@ -97,10 +97,36 @@ time; passwords are refused in the auth callback. Details: docs/SSH.md.
 | wm / ms | cross-epoch corridor strays; promises expired unverified |
 | pr / pn | valid future promises banked; nearest promise delta (+1..+6 healthy, -1 none) |
 | tx / rx | wire tallies (rx is ground truth for peer health) |
-| draw / flip | longest draw in the last second (the frame is drawn ahead of its grid line; under 8 ms flips on time); flips more than 0.5 ms past their line / the worst; flips made at once because the clock went or jumped (0.74.2) |
+| draw / flip | longest draw in the last second (the frame is drawn ahead of its grid line; under 8 ms flips on time); flips more than 0.5 ms past their line since boot / the worst; flips made at once because the clock went or jumped (0.74.2) - the [P] line below has the same per second |
 
 Healthy non-owner: ok +25-30/s, pn small-positive, snap resting, wm/ms ~0.
 Any frozen gauge now arrives with its cause printed beside it.
+
+## The [P] budget (beside every [W] line, 0.74.2-rc3)
+
+    [P] F fps | draw p50 A p90 B max C ms | late N (worst D ms) |
+        ms mean/worst: in sim post kf tx scene diag ovl
+
+One walker frame, from the frame wait's wake to ready-to-flip, split into
+stages. Each stage counts only its own time: a send inside the keyframe
+block is `tx`, not `kf`.
+
+| Stage | What runs |
+|---|---|
+| in | the inputs and keyframe mailboxes, the sky clock |
+| sim | rollback re-runs and the steps (an oracle send inside is tx) |
+| post | ownership, the WORLD judge (and any re-run it starts) and send, the show and sky clocks |
+| kf | the owner's shadow steps and its keyframe |
+| tx | inside the network sends, wherever they happen |
+| scene | the pixels: sky, world, walker, shows |
+| diag | the [W] and [P] lines' own formatting (once a second) |
+| ovl | the text overlay |
+
+`fps` counts frames presented over the interval; `late` counts this
+interval's flips more than 0.5 ms past their line, and the worst. On the
+60 fps grid a frame has the 8 ms lead to be drawn in: `draw p90` and
+`max` against 8 ms say whether FS-5 holds, and the stage columns say
+where the time is.
 
 ## Fleet viewer (tools/)
 

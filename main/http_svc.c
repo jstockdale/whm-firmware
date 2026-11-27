@@ -73,6 +73,11 @@ static void url_enc(const char *in, char *out, size_t olen)
     out[o] = 0;
 }
 
+/* a name as it arrives (0.74.2 review #13): still percent-encoded, so a
+   valid 63-byte name can take 189 characters - the 96-byte buffers turned
+   such names into 400s here and 404s for every pulling panel. A raw name
+   that doesn't fit is refused, never truncated into another name. */
+#define RAW_NAME 192
 static void url_dec(char *s)
 {
     char *w = s;
@@ -214,10 +219,13 @@ static void hc_drop(const char *nm2)
     if (!f) return;
     FILE *o = fopen(T, "w");
     if (!o) { fclose(f); return; }
-    char *ln = malloc(200);                  /* off the 4 KB stacks */
+    enum { HC_LN = 200 };
+    char *ln = malloc(HC_LN);                /* off the 4 KB stacks */
     if (!ln) { fclose(f); fclose(o); unlink(T); return; }
     bool drop = false, ok = true;
-    while (fgets(ln, sizeof(ln), f)) {
+    /* HC_LN, not sizeof(ln) - that is a pointer's 4 bytes: fgets read 3
+       at a time and no name ever matched (0.74.2 review #6) */
+    while (fgets(ln, HC_LN, f)) {
         const char *p1 = strchr(ln, '|');
         const char *p2 = p1 ? strchr(p1 + 1, '|') : NULL;
         size_t nl = p2 ? strcspn(p2 + 1, "\n") : 0;
@@ -601,7 +609,7 @@ static const char *upload_refusal(httpd_req_t *r, const char *name,
 static esp_err_t h_upload_check(httpd_req_t *r)
 {
     char *q = drain_buf();                 /* the httpd task's alone */
-    char name[96] = "", sz[24] = "";
+    char name[RAW_NAME] = "", sz[24] = "";
     if (!q || httpd_req_get_url_query_str(r, q, DRAIN_BUF) != ESP_OK ||
         httpd_query_key_value(q, "n", name, sizeof(name)) != ESP_OK) {
         return send_code(r, "400 Bad Request", "GET /upload?n=<name>&s=<bytes>");
@@ -619,8 +627,10 @@ static esp_err_t h_upload_check(httpd_req_t *r)
 
 static esp_err_t h_upload(httpd_req_t *r)
 {
-    char name[96];
-    strlcpy(name, r->uri + strlen("/media/"), sizeof(name));
+    char name[RAW_NAME];
+    if (strlcpy(name, r->uri + strlen("/media/"), sizeof(name)) >=
+        sizeof(name))
+        return refuse(r, "400 Bad Request", NAME_REFUSAL);
     char *qm = strchr(name, '?');
     if (qm) *qm = 0;
     url_dec(name);
@@ -798,8 +808,12 @@ static esp_err_t h_manifest(httpd_req_t *r)
 
 static esp_err_t h_media(httpd_req_t *r)
 {
-    char fnbuf[96];
-    strlcpy(fnbuf, r->uri + strlen("/media/"), sizeof(fnbuf));
+    char fnbuf[RAW_NAME];
+    if (strlcpy(fnbuf, r->uri + strlen("/media/"), sizeof(fnbuf)) >=
+        sizeof(fnbuf)) {
+        httpd_resp_send_err(r, HTTPD_404_NOT_FOUND, "name too long");
+        return ESP_OK;
+    }
     url_dec(fnbuf);
     const char *fn = fnbuf;
     if (!fn[0] || fn[0] == '.' || strchr(fn, '/') || strchr(fn, '\\')) {

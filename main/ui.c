@@ -300,6 +300,121 @@ static uint32_t s_wk_txn, s_wk_rxn, s_wk_wm, s_wk_ms;  /* wire tallies for [W] *
 static uint32_t s_ln_late, s_ln_late_max, s_ln_lost;  /* FS-5 flip tallies for
                                                          [W] (ui_line_wait) */
 static uint32_t s_ln_draw_max;   /* the longest draw since the last [W] line */
+/* THE FRAME'S BUDGET, MEASURED (0.74.2-rc3). The owner asked why a walker
+   frame takes 9-21 ms on the panel when the harness's count of its work
+   says a few. Each walker frame's time, wake to ready, is split into
+   stages at marks in pat_walker (exclusive: a send inside the keyframe
+   block counts as tx, not kf); the [P] line beside [W] prints each
+   stage's mean and worst over the interval, the draw's median, 90th
+   percentile and worst, frames per second and this interval's late
+   flips. The [W] line's own formatting is a stage (diag), so the
+   diagnostic is never mistaken for the draw. */
+enum { WP_IN, WP_SIM, WP_POST, WP_KF, WP_TX, WP_SCENE, WP_DIAG, WP_OVL,
+       WP_N };
+static const char *const k_wp_nm[WP_N] = { "in", "sim", "post", "kf",
+    "tx", "scene", "diag", "ovl" };
+static bool s_wp_on;                      /* a walker frame is being timed */
+static int64_t s_wp_mark;                 /* uptime at the last mark */
+static int8_t s_wp_stk[4];                /* the stage stack */
+static int s_wp_sp;
+static uint32_t s_wp_cur[WP_N];           /* this frame's stages, us */
+static uint64_t s_wp_sum[WP_N];           /* this interval: sums, worst */
+static uint32_t s_wp_max[WP_N];
+static uint32_t s_wp_frames, s_wp_late, s_wp_late_max, s_wp_dr_max;
+static uint16_t s_wp_hist[64];            /* draw, 0.5 ms bins (last: >=) */
+static void wp_charge(int64_t now)
+{
+    if (s_wp_sp > 0)
+        s_wp_cur[s_wp_stk[s_wp_sp - 1]] += (uint32_t)(now - s_wp_mark);
+    s_wp_mark = now;
+}
+static void wp_enter(int st)
+{
+    if (!s_wp_on) return;
+    wp_charge(esp_timer_get_time());
+    if (s_wp_sp < 4) s_wp_stk[s_wp_sp++] = (int8_t)st;
+}
+static void wp_leave(void)
+{
+    if (!s_wp_on) return;
+    wp_charge(esp_timer_get_time());
+    if (s_wp_sp > 0) s_wp_sp--;
+}
+static void wp_switch(int st)        /* the frame's next top-level stage */
+{
+    if (!s_wp_on) return;
+    wp_charge(esp_timer_get_time());
+    s_wp_sp = 0;
+    s_wp_stk[s_wp_sp++] = (int8_t)st;
+}
+static void wp_begin(int64_t woke)   /* pat_walker's first line */
+{
+    memset(s_wp_cur, 0, sizeof(s_wp_cur));
+    s_wp_on = true;
+    s_wp_sp = 0;
+    s_wp_mark = woke;                /* the frame wait's return */
+    s_wp_stk[s_wp_sp++] = WP_IN;
+}
+static void wp_end(uint32_t dr_us, int64_t now)   /* at the line wait */
+{
+    if (!s_wp_on) return;
+    wp_charge(now);
+    s_wp_on = false;
+    s_wp_sp = 0;
+    for (int i = 0; i < WP_N; i++) {
+        s_wp_sum[i] += s_wp_cur[i];
+        if (s_wp_cur[i] > s_wp_max[i]) s_wp_max[i] = s_wp_cur[i];
+    }
+    uint32_t b = dr_us / 500u;
+    s_wp_hist[b > 63 ? 63 : b]++;
+    if (dr_us > s_wp_dr_max) s_wp_dr_max = dr_us;
+    s_wp_frames++;
+}
+static char *wp_ms(char *o, uint32_t us)         /* "12.3", no float */
+{
+    uint32_t d = (us + 50u) / 100u;
+    sprintf(o, "%lu.%lu", (unsigned long)(d / 10u), (unsigned long)(d % 10u));
+    return o;
+}
+static uint32_t wp_pct(uint32_t pct)            /* a draw percentile, us */
+{
+    uint32_t want = (s_wp_frames * pct + 99u) / 100u, c = 0;
+    for (int b = 0; b < 64; b++) {
+        c += s_wp_hist[b];
+        if (c >= want && want) return (uint32_t)(b + 1) * 500u;
+    }
+    return 0;
+}
+static __attribute__((noinline)) void wp_print(void)   /* [P] */
+{
+    static int64_t t0;
+    int64_t now = esp_timer_get_time();
+    static char a[12], b[12], c[12], d[12];     /* the display task's */
+    EXT_RAM_BSS_ATTR static char line[360];     /* alone: off its stack */
+    uint32_t fps10 = t0 && now > t0
+        ? (uint32_t)((uint64_t)s_wp_frames * 10000000ull /
+                     (uint64_t)(now - t0)) : 0;
+    int k = snprintf(line, sizeof(line),
+                     "[P] %lu.%lu fps | draw p50 %s p90 %s max %s ms | "
+                     "late %lu (worst %s ms) | ms mean/worst:",
+                     (unsigned long)(fps10 / 10u),
+                     (unsigned long)(fps10 % 10u),
+                     wp_ms(a, wp_pct(50)), wp_ms(b, wp_pct(90)),
+                     wp_ms(c, s_wp_dr_max), (unsigned long)s_wp_late,
+                     wp_ms(d, s_wp_late_max));
+    for (int i = 0; i < WP_N && k > 0 && k < (int)sizeof(line); i++) {
+        uint32_t mean = s_wp_frames
+            ? (uint32_t)(s_wp_sum[i] / s_wp_frames) : 0;
+        k += snprintf(line + k, sizeof(line) - (size_t)k, " %s %s/%s",
+                      k_wp_nm[i], wp_ms(a, mean), wp_ms(b, s_wp_max[i]));
+    }
+    printf("%s\n", line);
+    memset(s_wp_sum, 0, sizeof(s_wp_sum));
+    memset(s_wp_max, 0, sizeof(s_wp_max));
+    memset(s_wp_hist, 0, sizeof(s_wp_hist));
+    s_wp_frames = s_wp_late = s_wp_late_max = s_wp_dr_max = 0;
+    t0 = now;
+}
 static struct { uint32_t step; uint8_t from, to; } s_wkh[8];
 static uint8_t s_wkh_w;
 static bool s_wk_shadowing;      /* shadow steps: no trace writes */
@@ -521,7 +636,11 @@ static struct { uint32_t until; float seekx; uint8_t mode; int8_t vx;
                 uint8_t jump; uint8_t seek; } s_wkc;    /* no padding */
 _Static_assert(sizeof(s_wkc) == 12, "control block: no padding");
 #define WKI_N 48
-static struct { uint32_t step; uint8_t act; float arg;
+/* PSRAM (0.74.2): the walker round's tables and copies live there - they
+   took ~7 KB of the internal heap that BLE needs (the bench: BLE on, 14 KB
+   free after boot, the chime's DMA buffer and Wi-Fi starved). Task code
+   only, never an ISR: safe while another core writes flash. */
+EXT_RAM_BSS_ATTR static struct { uint32_t step; uint8_t act; float arg;
                 uint32_t stamp;            /* the SENDER's step (0.74.0):
                                               a late copy applies at the
                                               next step, but USER mode
@@ -682,9 +801,11 @@ static void wk_mark(int32_t key)
             return;
         }
     }
-    s_wk_seen[s_wk_seen_wr].key = key;
-    s_wk_seen[s_wk_seen_wr].visits = 1;
-    s_wk_seen_wr = (uint8_t)((s_wk_seen_wr + 1) % WK_SEEN_N);
+    uint8_t wr = (uint8_t)(s_wk_seen_wr % WK_SEEN_N);   /* never past
+                                                         the ring */
+    s_wk_seen[wr].key = key;
+    s_wk_seen[wr].visits = 1;
+    s_wk_seen_wr = (uint8_t)((wr + 1) % WK_SEEN_N);
 }
 
 static float wk_reward_plat(int32_t chunk, int k)
@@ -1209,7 +1330,32 @@ static void wk_world_load(const wk_world_t *w)
     memcpy(s_wk_seen, w->seen, sizeof(s_wk_seen));
 }
 
-static wk_world_t s_wk_shadow_sv;       /* the shadow's saved present */
+/* A FOREIGN WORLD AT THE DOOR (0.74.2, the 0.74.2 review's #2): a WORLD
+   packet is adopted byte for byte, so every field that indexes, bounds a
+   loop or picks a branch must be a value this sim can produce. One forged
+   packet with seen_wr = 200 wrote past s_wk_seen into the input log. The
+   floats must be finite and on the glass's scale (a NaN pose turns into
+   chunk ids and draw coordinates). */
+static bool wk_world_sane(const wk_world_t *w)
+{
+    if (w->seen_wr >= WK_SEEN_N || w->wk.st >= WK_NSTATES ||
+        w->wk.dir < -1 || w->wk.dir > 1 ||
+        w->wk.sdir < -1 || w->wk.sdir > 1 ||
+        w->wkc.mode > 1 || w->wks.kind > WKS_NYE ||
+        w->fire_done > 1 || w->fw_hold > 1 || w->pure > 1 || w->egg > 3)
+        return false;
+    const float f[] = { w->wk.x, w->wk.y, w->wk.vy, w->wk.vx, w->wk.tgt,
+                        w->wk.spd, w->wkc.seekx, w->scroll, w->scr_from,
+                        w->scr_to, w->fire_x, w->ham_ax, w->ham_bx,
+                        w->spd_user, w->wks.scene_x0 };
+    for (unsigned i = 0; i < sizeof(f) / sizeof(f[0]); i++)
+        if (!isfinite(f[i]) || fabsf(f[i]) > 1.0e7f) return false;
+    double cam = w->cam;
+    return isfinite(cam) && fabs(cam) < 1.0e9;
+}
+
+EXT_RAM_BSS_ATTR static wk_world_t s_wk_shadow_sv;   /* the shadow's saved
+                                                     present (PSRAM) */
 
 static void wk_cam_sync(void)
 {
@@ -1261,9 +1407,9 @@ static void wk_advance_one(int64_t ts, uint8_t n)
    no console line; an input applied for the first time still acks. */
 #define WKR_N 64                              /* 2.1 s of steps */
 EXT_RAM_BSS_ATTR static wk_world_t s_wkr[WKR_N];
-static int64_t s_wkr_an[WKR_N];               /* the window of each */
+EXT_RAM_BSS_ATTR static int64_t s_wkr_an[WKR_N];   /* the window of each */
 static uint32_t s_wk_rollbacks, s_wk_resyncs, s_wk_wld_ok, s_wk_wld_defer,
-                s_wk_wld_stale;
+                s_wk_wld_stale, s_wk_wld_bad;
 static void wk_ring_put(void)
 {
     int i = (int)(s_wk_steps % WKR_N);
@@ -1313,7 +1459,7 @@ static bool wk_rollback(uint8_t n)
 }
 
 /* the owner's WORLD, posted by the sync task (seqlock: one writer) */
-static struct {
+EXT_RAM_BSS_ATTR static struct {
     volatile uint32_t seq;
     int64_t anchor;
     uint8_t owner;
@@ -1321,8 +1467,9 @@ static struct {
     wk_world_t w;
 } s_wldx;
 static uint32_t s_wldx_done;
-static struct { int64_t anchor; uint8_t owner; uint16_t n_in; bool on;
-                wk_world_t w; } s_wld_in;     /* taken, waiting its step */
+EXT_RAM_BSS_ATTR static struct { int64_t anchor; uint8_t owner;
+                uint16_t n_in; bool on; wk_world_t w; } s_wld_in;
+                                              /* taken, waiting its step */
 static bool s_wk_world_poke;                  /* owner: send one now */
 static int64_t s_wki_last_rx;                 /* TSF of the newest input */
 
@@ -1368,7 +1515,19 @@ static void wk_world_judge(uint8_t n)
     uint32_t st = s_wld_in.w.steps;
     if (st > s_wk_steps) return;              /* ahead of me: wait */
     s_wld_in.on = false;
-    static wk_world_t now9;
+    if (!wk_world_sane(&s_wld_in.w)) {        /* never adopted (review #2) */
+        s_wk_wld_bad++;
+        static int64_t bad_say;
+        int64_t up9 = esp_timer_get_time();
+        if (!bad_say || up9 - bad_say > 10000000LL) {
+            bad_say = up9;
+            whm_lts();
+            printf("walker: a WORLD packet out of range - refused (%lu so "
+                   "far)\n", (unsigned long)s_wk_wld_bad);
+        }
+        return;
+    }
+    EXT_RAM_BSS_ATTR static wk_world_t now9;
     const wk_world_t *mine;
     if (st == s_wk_steps) { wk_world_save(&now9); mine = &now9; }
     else mine = wk_ring_get(st);
@@ -1408,10 +1567,12 @@ static void wk_world_send(void)
     s_wk_world_poke = false;
     last = s_wk_steps;
     last_an = s_wk_anchor;
-    static wk_world_t w9;
+    EXT_RAM_BSS_ATTR static wk_world_t w9;
     wk_world_save(&w9);
+    wp_enter(WP_TX);
     whm_sync_world_send(s_wk_anchor, s_w_idx, w9.n_in, &w9,
                         (uint16_t)sizeof(w9));
+    wp_leave();
 }
 
 static void wk_show_eval(int64_t ts);         /* with the shows */
@@ -2404,8 +2565,8 @@ uint32_t whm_ui_walk_step(void) { return s_wk_steps; }
    twice (three copies on the wire; every unit running one fleet line)
    becomes one entry. */
 static portMUX_TYPE s_wkq_mux = portMUX_INITIALIZER_UNLOCKED;
-static struct { int64_t anchor; uint32_t step; float arg; uint8_t act; }
-    s_wkq[32];
+EXT_RAM_BSS_ATTR static struct { int64_t anchor; uint32_t step; float arg;
+                                 uint8_t act; } s_wkq[32];   /* PSRAM */
 static uint8_t s_wkq_w, s_wkq_n;
 /* the newest speed inputs heard (any screen): the speed a window starts
    at when this panel re-enters it without having run the one before */
@@ -3483,7 +3644,7 @@ typedef struct { int64_t rx, btsf; uint32_t step; float x, tgt, vx, vy, spd;
                  uint16_t timer; uint8_t owner, st, phase, turn_cd, fresh;
                  int8_t y, dir, sdir; } wk_kfq_t;
 static portMUX_TYPE s_kfq_mux = portMUX_INITIALIZER_UNLOCKED;
-static wk_kfq_t s_kfq[8];
+EXT_RAM_BSS_ATTR static wk_kfq_t s_kfq[8];
 static uint8_t s_kfq_w, s_kfq_n;
 void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
                    int8_t dir, uint16_t timer, uint32_t step,
@@ -3585,7 +3746,10 @@ static void wk_kf_apply(const wk_kfq_t *k)
        persists into the present) and confessed with the step. */
 }
 
-static void wk_kf_drain(void)
+/* noinline (0.74.2-rc3): at -O2 this was inlined into pat_walker, and its
+   8-entry copy of the mailbox (~400 B) sat in pat_walker's frame through
+   the whole draw, on every path of the display task (the stack gate) */
+static __attribute__((noinline)) void wk_kf_drain(void)
 {
     wk_kfq_t q[8];
     int nq = 0;
@@ -4891,8 +5055,9 @@ static void wk_sprite(int lx, int y, int64_t t)
    walker ENTERS, as this panel drew it - counted on the render side, so a
    re-run of the past or the shadow's look ahead never counts - with when
    it last happened. Bookkeeping only: no step reads it. 'walk stats'. */
-static uint32_t s_wst_n[WK_NSTATES];
-static int64_t s_wst_last[WK_NSTATES];       /* uptime of the last entry */
+EXT_RAM_BSS_ATTR static uint32_t s_wst_n[WK_NSTATES];
+EXT_RAM_BSS_ATTR static int64_t s_wst_last[WK_NSTATES];   /* uptime of the
+                                                         last entry */
 static int64_t s_wst_on_us, s_wst_last_t;    /* walker time, the last frame */
 static uint8_t s_wst_prev = 0xFF;
 static void wk_stats_note(int64_t t)
@@ -4936,13 +5101,72 @@ void whm_ui_walk_seen(void)
            "a 1-in-10 roll there: about once per 6-7 h of walker)\n");
 }
 
+/* THE LEDGER'S LINES (0.74.2-rc3: out of pat_walker, never inlined - the
+   [W] printf's 25 arguments and the [P] buffers sat in pat_walker's frame
+   on every path of the display task; at -O2 that took its stack margin) */
+static __attribute__((noinline)) void wk_diag_lines(uint32_t want, float cam)
+{
+    static const char *stn[] = { "WALK","CLMB","LADR",
+        "SLID","FALL","IDLE","CRCH","JUMP","LAND",
+        "GOCH","SETP","SIT ","PACK","SHIM","POP ",
+        "BASE","GOFR","FIRB","FIRS","FIRD",
+        "GOHM","HAMS","HAMI","HAMD","RIDE" };
+    uint8_t sti = s_wk.st < WK_NSTATES ? s_wk.st : 0;
+    whm_lts();
+    printf("[W] step=%lu lag=%ld st=%s own=%u%s "
+           "sx=%+.1f cam=%.1f kf ok=%lu or=%lu snap=%lu "
+           "stale=%lu wm=%lu ms=%lu pr=%d pn=%ld "
+           "tx=%lu rx=%lu draw<=%.1fms flip late=%lu/%.1fms "
+           "lost=%lu%s\n",
+           (unsigned long)s_wk_steps,
+           (long)((int64_t)want - (int64_t)s_wk_steps),
+           stn[sti],
+           (unsigned)s_wko.owner,
+           wk_i_own() ? "/ME" : "",
+           (double)(s_wk.x - cam),
+           (double)cam,
+           (unsigned long)s_wkf_ok,
+           (unsigned long)s_or_ok,
+           (unsigned long)s_wkf_snap,
+           (unsigned long)s_wkf_stale,
+           (unsigned long)s_wk_wm,
+           (unsigned long)s_wk_ms,
+           ({ int pr9 = 0;
+              for (int q9 = 0; q9 < WKF_N; q9++)
+                  if (s_wkf[q9].valid &&
+                      s_wkf[q9].step > s_wk_steps) pr9++;
+              pr9; }),
+           ({ long pn9 = -1;
+              for (int q9 = 0; q9 < WKF_N; q9++)
+                  if (s_wkf[q9].valid &&
+                      s_wkf[q9].step > s_wk_steps) {
+                      long d9 = (long)(s_wkf[q9].step
+                                - s_wk_steps);
+                      if (pn9 < 0 || d9 < pn9) pn9 = d9;
+                  }
+              pn9; }),
+           (unsigned long)s_wk_txn,
+           (unsigned long)s_wk_rxn,
+           (double)s_ln_draw_max / 1000.0,
+           (unsigned long)s_ln_late,
+           (double)s_ln_late_max / 1000.0,
+           (unsigned long)s_ln_lost,
+           s_wk_replaying ? " REPLAY" : "");
+    s_ln_draw_max = 0;           /* per [W] line */
+    whm_lts();
+    wp_print();                          /* [P]: the frame's budget */
+}
+
+static int64_t s_fw_woke;          /* (ui_frame_wait_ex) */
 static void pat_walker(int64_t t)
 {
+    wp_begin(s_fw_woke);               /* the frame's budget (rc3) */
     wk_cam_tick(t);
     wander_load();
     wk_sky_prime();                    /* the sky clock, outside the sim */
     wk_inputs_drain();                 /* the queue into the log */
     wk_kf_drain();                     /* the beacons, on this task */
+    wp_switch(WP_SIM);
     uint8_t n = s_w_n;
     int64_t anchor = wk_window_of(t);
     if (anchor != s_wk_anchor) {
@@ -5086,8 +5310,10 @@ static void pat_walker(int64_t t)
                 for (int q = 0; q < 8; q++)
                     if (s_or_step[q] == fs &&
                         s_or_a8[q] == (uint8_t)s_wk_anchor) {
+                        wp_enter(WP_TX);
                         whm_sync_oracle_send((uint8_t)s_wk_anchor, fs,
                                              s_or_h[q], s_or_hs[q]);
+                        wp_leave();
                         break;
                     }
             }
@@ -5155,6 +5381,7 @@ static void pat_walker(int64_t t)
         s_wk_steps++;
     }
     s_wk_replaying = false;
+    wp_switch(WP_POST);
     /* while I own him, the silence I would seize against is my own: it
        starts when I stop owning (0.74.2 - the geometric guard on the seize
        hid this; a unit that had just handed him off found 10 s of
@@ -5189,6 +5416,7 @@ static void pat_walker(int64_t t)
     }
     fw_frame(t);                       /* the sky, to this frame's t */
     wk_show_announce(t);               /* (conductor) its zone label */
+    wp_switch(WP_SCENE);
 
     float cam = wk_cam(t);
     int ox = (int)lroundf(cam) + (int)s_w_idx * 64;
@@ -5206,8 +5434,10 @@ static void pat_walker(int64_t t)
             uint16_t mo = 0;
             if (wk_wall_tm(t, &lt9))
                 mo = (uint16_t)(lt9.tm_hour * 60 + lt9.tm_min);
+            wp_enter(WP_TX);
             whm_sync_dayclock_send(
                 (uint8_t)(f * 255.0f + 0.5f), mo);
+            wp_leave();
         }
     }
     wk_sky(t, cam, (int)s_w_idx, f);
@@ -5501,6 +5731,7 @@ static void pat_walker(int64_t t)
                          t - s_wko.last_tx > 33000)) {
                 s_wko.last_tx = t;
                 if (s_wko.burst) s_wko.burst--;
+                wp_enter(WP_KF);
                 /* SHADOW SIM: snapshot the COMPLETE sim state, run K
                    future steps through the identical pure machinery
                    (camera advanced per-step so the prediction rides
@@ -5561,12 +5792,14 @@ static void pat_walker(int64_t t)
                     if (s_wkp_poke || ++wkp_ctr >= 20) {
                         wkp_ctr = 0;
                         s_wkp_poke = false;
+                        wp_enter(WP_TX);
                         whm_sync_wkparams_send(s_wk_anchor,
                             s_cam_done,         /* increments in cam */
                             (float)wk_cam_abs(), /* SEMANTIC: cam
                                                    POSITION now, on the
                                                    absolute world */
                             (uint8_t)s_w_n);
+                        wp_leave();
                     }
                 }
                 if (!s_wk_replaying) {
@@ -5576,6 +5809,7 @@ static void pat_walker(int64_t t)
                    ladder, the slide, the climb (and the IDLE before it) */
                 bool tgt_y = fut.st == WK_CLIMB || fut.st == WK_LADDER ||
                              fut.st == WK_SLIDE || fut.st == WK_IDLE;
+                wp_enter(WP_TX);
                 whm_sync_wkb_send(s_wko.owner,
                                   (float)((double)s_org_abs + fut.x),
                                   (int8_t)lroundf(fut.y * 2.0f),
@@ -5586,8 +5820,10 @@ static void pat_walker(int64_t t)
                                                   fut.tgt),
                                   fut.vx, fut.vy, fut.spd, fut.sdir,
                                   fut.phase, fut.turn_cd, fut.fresh);
+                wp_leave();
                 }
                 }
+                wp_leave();
             }
             /* SEIZE FROM SILENCE (0.74.2, R4): a guarded last resort -
                live only, after true silence - but no longer only for the
@@ -5627,53 +5863,9 @@ static void pat_walker(int64_t t)
             static int64_t wl_last;
             if (t - wl_last > 1000000) {
                 wl_last = t;
-                static const char *stn[] = { "WALK","CLMB","LADR",
-                    "SLID","FALL","IDLE","CRCH","JUMP","LAND",
-                    "GOCH","SETP","SIT ","PACK","SHIM","POP ",
-                    "BASE","GOFR","FIRB","FIRS","FIRD",
-                    "GOHM","HAMS","HAMI","HAMD","RIDE" };
-                uint8_t sti = s_wk.st < WK_NSTATES ? s_wk.st : 0;
-                whm_lts();
-                printf("[W] step=%lu lag=%ld st=%s own=%u%s "
-                       "sx=%+.1f cam=%.1f kf ok=%lu or=%lu snap=%lu "
-                       "stale=%lu wm=%lu ms=%lu pr=%d pn=%ld "
-                       "tx=%lu rx=%lu draw<=%.1fms flip late=%lu/%.1fms "
-                       "lost=%lu%s\n",
-                       (unsigned long)s_wk_steps,
-                       (long)((int64_t)want - (int64_t)s_wk_steps),
-                       stn[sti],
-                       (unsigned)s_wko.owner,
-                       wk_i_own() ? "/ME" : "",
-                       (double)(s_wk.x - cam),
-                       (double)cam,
-                       (unsigned long)s_wkf_ok,
-                       (unsigned long)s_or_ok,
-                       (unsigned long)s_wkf_snap,
-                       (unsigned long)s_wkf_stale,
-                       (unsigned long)s_wk_wm,
-                       (unsigned long)s_wk_ms,
-                       ({ int pr9 = 0;
-                          for (int q9 = 0; q9 < WKF_N; q9++)
-                              if (s_wkf[q9].valid &&
-                                  s_wkf[q9].step > s_wk_steps) pr9++;
-                          pr9; }),
-                       ({ long pn9 = -1;
-                          for (int q9 = 0; q9 < WKF_N; q9++)
-                              if (s_wkf[q9].valid &&
-                                  s_wkf[q9].step > s_wk_steps) {
-                                  long d9 = (long)(s_wkf[q9].step
-                                            - s_wk_steps);
-                                  if (pn9 < 0 || d9 < pn9) pn9 = d9;
-                              }
-                          pn9; }),
-                       (unsigned long)s_wk_txn,
-                       (unsigned long)s_wk_rxn,
-                       (double)s_ln_draw_max / 1000.0,
-                       (unsigned long)s_ln_late,
-                       (double)s_ln_late_max / 1000.0,
-                       (unsigned long)s_ln_lost,
-                       s_wk_replaying ? " REPLAY" : "");
-                s_ln_draw_max = 0;           /* per [W] line */
+                wp_enter(WP_DIAG);
+                wk_diag_lines(want, cam);    /* [W] + [P], off this frame */
+                wp_leave();
             }
         }
         /* the plaza is drawn on EVERY panel at the same place on its
@@ -6041,6 +6233,7 @@ static void ui_line_wait(int64_t tf)
     int64_t give_up = now0 + UI_AHEAD_US + 2000;
     int64_t dr = now0 - s_fw_woke;            /* the draw: wake to here */
     if (dr > (int64_t)s_ln_draw_max) s_ln_draw_max = (uint32_t)dr;
+    wp_end(dr > 0 ? (uint32_t)dr : 0u, now0);    /* the frame's budget */
     for (;;) {
         int64_t now = s_fw_tsf ? whm_wifi_tsf_now() : esp_timer_get_time();
         if (s_fw_tsf && now <= 0) { s_ln_lost++; return; }  /* link gone */
@@ -6050,6 +6243,9 @@ static void ui_line_wait(int64_t tf)
                 s_ln_late++;
                 if ((uint32_t)-left > s_ln_late_max)
                     s_ln_late_max = (uint32_t)-left;
+                s_wp_late++;               /* and this [P] interval's */
+                if ((uint32_t)-left > s_wp_late_max)
+                    s_wp_late_max = (uint32_t)-left;
             }
             return;
         }
@@ -6647,6 +6843,7 @@ bool whm_ui_overlay_active(void) { return s_ovl.on; }
 static void ui_overlay_draw(int64_t tf);   /* defined just below */
 static void ui_present_ex(int64_t t, bool at_line)
 {
+    wp_switch(WP_OVL);                   /* (a walker frame's budget) */
     ui_overlay_draw(t);
     if (at_line) ui_line_wait(t);        /* FS-5: the flip AT the line */
     whm_display_flip();

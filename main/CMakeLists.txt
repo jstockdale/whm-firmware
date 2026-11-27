@@ -30,3 +30,19 @@ idf_component_register(
  whssh whpad )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE WHM_VERSION_STR="${PROJECT_VER}")
+
+# THE DRAW AT RELEASE OPTIMIZATION (0.74.2-rc3). The project is built at
+# IDF's "Debug" level (-Og, sdkconfig COMPILER_OPTIMIZATION_DEBUG): the
+# walker's frame and the HUB75 driver's pixel loops ran at debug
+# optimization - ~9 ms a frame on the panel. This component and the
+# driver (top-level CMakeLists.txt) build at -O2; the rest of IDF stays as
+# configured - its IRAM code would grow at -O2, and internal RAM is what
+# BLE is short of.
+#  -ffp-contract=off: no fused multiply-adds. The walker's world is float
+#    math that must come out bit-identical on every panel and in every
+#    inlined copy of a step (live, shadow, a rollback's re-run); -O2 would
+#    otherwise fuse a*b+c into one madd.s in some copies and not others.
+#  -fno-strict-aliasing: packets are read through struct pointers onto
+#    byte buffers in places; -O2 must not reorder those accesses.
+target_compile_options(${COMPONENT_LIB} PRIVATE
+                       -O2 -ffp-contract=off -fno-strict-aliasing)

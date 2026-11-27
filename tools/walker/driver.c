@@ -162,7 +162,8 @@ void hx_log(int u, const char *l)
     if (strstr(l, "seizing")) g_c[u].seize++;
     if (strstr(l, "adopted - I own")) g_c[u].adopt++;
     if (strstr(l, "re-entry")) g_c[u].reentry++;
-    if (g_seen_print || (g_verbose && (strstr(l, "walker") || strstr(l, "[W]"))))
+    if (g_seen_print || (g_verbose && (strstr(l, "walker") || strstr(l, "[W]") ||
+                                       strstr(l, "[P]"))))
         printf("  [%c %+9.3fs] %s%s", 'A' + u, (g_now - g_t0) / 1e6, l,
                l[0] && l[strlen(l) - 1] == '\n' ? "" : "\n");
 }

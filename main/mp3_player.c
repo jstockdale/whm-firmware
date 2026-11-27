@@ -1136,7 +1136,10 @@ static void copy_text(char *dst, size_t dstlen, const uint8_t *src,
     dst[o] = 0;
 }
 
-static void parse_id3(FILE *f, track_t *t)
+/* noinline (0.74.2-rc3): at -O2 this was inlined into scan_dir, and its
+   tag buffers (428 B) rode along on scan_dir's every path - opendir's too:
+   the console tasks' 4 KB stacks lost their margin (the stack gate) */
+static __attribute__((noinline)) void parse_id3(FILE *f, track_t *t)
 {
     uint8_t h[10];
     t->audio_off = 0;
@@ -1362,7 +1365,7 @@ static void art_load(const track_t *t, const char *path)
     if (f) fclose(f);
     if (!ok) { free(raw); art_placeholder(); return; }
 
-    static uint8_t work[3800];
+    EXT_RAM_BSS_ATTR static uint8_t work[3800];   /* PSRAM (0.74.2) */
     JDEC jd;
     jsrc_t src = { .p = raw, .len = t->apic_len, .pos = 0 };
     JRESULT jr = jd_prepare(&jd, jpg_in, work, sizeof(work), &src);

@@ -120,16 +120,24 @@ static bool reg_has(const char *reg, const char *name)
     }
     return false;
 }
+/* the settings key of a pin: a name that doesn't fit is refused, never
+   cut into another name's key (0.74.2-rc3: -O2's format check found the
+   unchecked snprintf; names are <= 15 bytes, so none is refused today) */
+static bool pin_key(char *key, size_t n, const char *pre, const char *name)
+{
+    int k = snprintf(key, n, "%s%s", pre, name);
+    return k > 0 && (size_t)k < n;
+}
 bool whm_pin_get(const char *name, uint8_t pk[32])
 {
     char key[48];
-    snprintf(key, sizeof(key), "pin.%s", name);
+    if (!pin_key(key, sizeof(key), "pin.", name)) return false;
     return ld(key, pk, 32);
 }
 void whm_pin_put(const char *name, const uint8_t pk[32])
 {
     char key[48];
-    snprintf(key, sizeof(key), "pin.%s", name);
+    if (!pin_key(key, sizeof(key), "pin.", name)) return;
     sv(key, pk, 32);
     char reg[160];
     reg_get(reg, sizeof(reg));
@@ -143,13 +151,13 @@ void whm_pin_put(const char *name, const uint8_t pk[32])
 bool whm_pinx_get(const char *name, uint8_t xpk[32])
 {
     char key[48];
-    snprintf(key, sizeof(key), "pinx.%s", name);
+    if (!pin_key(key, sizeof(key), "pinx.", name)) return false;
     return ld(key, xpk, 32);
 }
 void whm_pinx_put(const char *name, const uint8_t xpk[32])
 {
     char key[48];
-    snprintf(key, sizeof(key), "pinx.%s", name);
+    if (!pin_key(key, sizeof(key), "pinx.", name)) return;
     sv(key, xpk, 32);
 }
 bool whm_pin_del(const char *name)
