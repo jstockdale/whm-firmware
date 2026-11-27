@@ -867,9 +867,26 @@ static void recv_task(void *arg)
             if (!seal_rx(rbuf, n, (int)sizeof(whm_wkb_t), "keyframe")) continue;
             whm_wkb_t w;
             memcpy(&w, rbuf, sizeof(w));
+            w.from[15] = 0;            /* 16-char names: no NUL on wire */
             char me6[17] = "";
             my_name(me6, sizeof(me6));
             if (strcmp(w.from, me6) != 0) {
+                whm_ui_wkb_rx(w.owner, w.x, w.y, w.st, w.dir,
+                              w.timer, w.seq, w.tsf, w.tgt, w.vx,
+                              w.vy, w.spd, w.sdir,
+                              w.phase, w.turn_cd, w.fresh);
+            }
+            continue;
+        }
+        /* THE NESTING SCAR (architecture review B-1, 0.73.1): the type-10,
+           -33 and -11 handlers below lived INSIDE the type-9 block above,
+           after its sender check - where rbuf[5] is necessarily 9. The
+           indentation hid it; none of them ever ran on any panel. Walk
+           inputs (web, pad, console, watch) only moved the walker on the
+           unit that owned it; no CAM SNAP ever applied; and a solo knock
+           never reached another panel - 0.72.7 blamed firmware skew, and
+           was wrong: its "rx audit" read each handler but never checked
+           where it sat. */
         if (rbuf[5] == 10 &&
             (n == (int)sizeof(whm_wkp_t) ||
              n == (int)sizeof(whm_wkp_t) + 16)) {
@@ -883,6 +900,7 @@ static void recv_task(void *arg)
             memcpy(&c10, rbuf + 16, 4);    /* cam POSITION (owner
                                               authoritative snap) */
             whm_ui_cam_set(c10);
+            continue;
         }
         if (rbuf[5] == 33 &&
             (n == (int)sizeof(whm_mx_t) ||
@@ -910,6 +928,7 @@ static void recv_task(void *arg)
                     whm_ui_mx_net(mx.mode);
                 }
             }
+            continue;
         }
         if (rbuf[5] == 11 && (n == (int)sizeof(whm_wki_t) || n == (int)sizeof(whm_wki_t) + 16)) {
             if (!seal_rx(rbuf, n, (int)sizeof(whm_wki_t), "wkinput")) continue;
@@ -931,13 +950,6 @@ static void recv_task(void *arg)
                     whm_ui_walk_input_rx(ki.act, ki.exec_step,
                                          ki.arg);
                 }
-            }
-            continue;
-        }
-                whm_ui_wkb_rx(w.owner, w.x, w.y, w.st, w.dir,
-                              w.timer, w.seq, w.tsf, w.tgt, w.vx,
-                              w.vy, w.spd, w.sdir,
-                              w.phase, w.turn_cd, w.fresh);
             }
             continue;
         }

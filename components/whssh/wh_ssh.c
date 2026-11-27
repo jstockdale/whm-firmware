@@ -182,12 +182,19 @@ static void authkeys_add_line(const char *line)
         if (s_keys[i].len == (word32)tn &&
             memcmp(s_keys[i].blob, tmp, (size_t)tn) == 0)
             return;                                /* already have it */
+    /* THE BOUND, RESTORED (architecture review B-6, 0.73.1): 0.72.3's
+       dedupe put its early return ABOVE this check, leaving it dead -
+       a 9th distinct key wrote past s_keys[SSH_MAX_KEYS - 1]. Keys
+       reload on every incoming connection, so the overflow was
+       reachable by anyone able to add keys. */
+    if (s_nkeys >= SSH_MAX_KEYS) {
+        ESP_LOGW(TAG, "authorized_keys: more than %d keys - extras ignored",
+                 SSH_MAX_KEYS);
+        return;
+    }
     memcpy(s_keys[s_nkeys].blob, tmp, (size_t)tn);
-    s_keys[s_nkeys].len = (word32)tn; s_nkeys++;
-    return;
-    /* original tail below is now unreachable but kept for context */
-    if (s_nkeys >= SSH_MAX_KEYS) return;
-    (void)b64;
+    s_keys[s_nkeys].len = (word32)tn;
+    s_nkeys++;
 }
 
 static void authkeys_load_sd(void)

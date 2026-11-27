@@ -317,6 +317,20 @@ static void wk_sprite(int lx, int y, int64_t t);
    wk_px seam. ---- */
 enum { MX_OFF, MX_IN, MX_ON, MX_TXT, MX_BACK };
 static uint8_t s_mx; static int64_t s_mx_t0;
+/* ONE CLOCK for every matrix-mode stamp and elapsed-time read
+   (architecture review FS-9, 0.73.1): t0 was stamped from esp_timer
+   (uptime) while the overlay subtracted it from the frame's TSF -
+   router uptime, i.e. days. mt was enormous on the first frame: the
+   4.6 s rain fade completed instantly, "WELCOME TO THE REAL WORLD"
+   lasted ONE frame, and the colour-back wipe never showed (wk_px then
+   subtracted a TSF stamp from uptime: every pixel stayed green). The
+   owner's "glitchy, doesn't appear for long" - 0.72.7's guard-scar fix
+   was real but secondary. TSF also makes the shimmer fleet-synchronous. */
+static int64_t mx_now(void)
+{
+    int64_t t = whm_wifi_tsf_now();
+    return t > 0 ? t : esp_timer_get_time();
+}
 static uint32_t mx_h(uint32_t x)
 { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;
   x *= 0x846ca68bu; x ^= x >> 16; return x; }
@@ -1528,7 +1542,7 @@ static void wk_step(int64_t t, uint8_t n)
 static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
 {
     if (s_mx) {                     /* the Matrix palette seam */
-        int64_t mt = esp_timer_get_time() - s_mx_t0;
+        int64_t mt = mx_now() - s_mx_t0;
         bool green;
         if (s_mx == MX_IN) {        /* gentle takeover: stochastic
                                        per-pixel adoption ramp */
@@ -1547,8 +1561,7 @@ static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
         if (green) {
             uint32_t lum = (77u * r + 150u * g + 29u * b) >> 8;
             uint32_t sh = 168u + (mx_h((uint32_t)(x * 73 + y * 911)
-                          + (uint32_t)(esp_timer_get_time()
-                                       / 90000)) % 96u);
+                          + (uint32_t)(mx_now() / 90000)) % 96u);
             uint32_t gg = (lum * sh) >> 7;
             if (gg > 255) gg = 255;
             r = 0; g = (uint8_t)gg; b = (uint8_t)(gg / 5);
@@ -1697,9 +1710,9 @@ void whm_ui_ota_progress(uint32_t kb) { s_otui.got_kb = kb; }
 void whm_ui_mx_net(uint8_t mode)
 {
     if (mode == 1 && s_mx == MX_OFF) {
-        s_mx = MX_IN; s_mx_t0 = esp_timer_get_time();
+        s_mx = MX_IN; s_mx_t0 = mx_now();
     } else if (mode == 3 && (s_mx == MX_IN || s_mx == MX_ON)) {
-        s_mx = MX_TXT; s_mx_t0 = esp_timer_get_time();
+        s_mx = MX_TXT; s_mx_t0 = mx_now();
     }
 }
 
@@ -1718,7 +1731,7 @@ bool whm_ui_egg_line(const char *raw)
     n[j] = 0;
     if (!strcmp(n, "knock knock neo")) {
         if (s_mx == MX_OFF) {
-            s_mx = MX_IN; s_mx_t0 = esp_timer_get_time();
+            s_mx = MX_IN; s_mx_t0 = mx_now();
             extern esp_err_t whm_sync_mx_send(uint8_t);
             whm_sync_mx_send(1);          /* the whole theater */
         }
@@ -1728,7 +1741,7 @@ bool whm_ui_egg_line(const char *raw)
     if (s_mx != MX_OFF &&
         (!strcmp(n, "red pill") || !strcmp(n, "redpill") ||
          !strcmp(n, "take the red pill"))) {
-        s_mx = MX_TXT; s_mx_t0 = esp_timer_get_time();
+        s_mx = MX_TXT; s_mx_t0 = mx_now();
         { extern esp_err_t whm_sync_mx_send(uint8_t);
           whm_sync_mx_send(3); }
         printf("Welcome to the real world.\n");
@@ -3535,7 +3548,7 @@ static void wk_flora(float cam, int idx, float f, int64_t t)
 static void wk_matrix_overlay(int64_t t, int wlx, int wy)
 {
     if (!s_mx) return;
-    int64_t mt = t - s_mx_t0;
+    int64_t mt = mx_now() - s_mx_t0;     /* t stays the RAIN grid */
     if (s_mx == MX_IN || s_mx == MX_ON) {
         int ncol = (s_mx == MX_ON) ? 12 : (int)(mt / 380000) + 1;
         if (ncol > 12) ncol = 12;
@@ -3581,7 +3594,7 @@ static void wk_matrix_overlay(int64_t t, int wlx, int wy)
                                   120, 255, 140);
             }
         }
-        if (mt > 3000000) { s_mx = MX_BACK; s_mx_t0 = t; }
+        if (mt > 3000000) { s_mx = MX_BACK; s_mx_t0 = mx_now(); }
     }
     if (s_mx == MX_BACK) {
         for (int cx = 0; cx < 64; cx++) {       /* colour deposits */
