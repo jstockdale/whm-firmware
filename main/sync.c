@@ -1911,19 +1911,25 @@ static bool pop_due_ex(char *out, size_t olen, char *origin,
                        size_t on, bool *bcast, bool *sig, int64_t *at)
 {
     int64_t now = whm_wifi_tsf_now();
-    if (now <= 0) now = esp_timer_get_time();
+    bool tsf_ok = now > 0;
+    if (!tsf_ok) now = esp_timer_get_time();
     bool got = false;
-    char lost[48] = "";
+    char lost[FQ_N][48];
+    int nlost = 0;
     portENTER_CRITICAL(&s_fq_mux);
     for (uint8_t i = 0; i < s_fq_n; i++) {
-        if (s_fq[i].at > now + 30000000LL) {
+        /* (0.74.2, the 0.74.0 review's R10) only against a TSF that
+           reads: one TSF=0 read fell back to uptime, every TSF deadline
+           looked weeks away, and the whole queue was dropped - lines a
+           brief reconnect would have run late */
+        if (tsf_ok && s_fq[i].at > now + 30000000LL) {
             /* STRANDED (0.74.0, with FS-3): a deadline set on a clock
                this unit no longer reads - TSF lost, or a router reboot
                restarted it near 0 - would wait for weeks, and four of
                them filled the queue: every later fleet line silently
                refused. Leads are <= 1 s; nothing legitimate is 30 s
                out. Dropped, and said so below. */
-            strlcpy(lost, s_fq[i].line, sizeof(lost));
+            if (nlost < FQ_N) strlcpy(lost[nlost++], s_fq[i].line, 48);
             for (uint8_t j = i + 1; j < s_fq_n; j++) s_fq[j - 1] = s_fq[j];
             s_fq_n--;
             i--;
@@ -1943,10 +1949,10 @@ static bool pop_due_ex(char *out, size_t olen, char *origin,
         }
     }
     portEXIT_CRITICAL(&s_fq_mux);
-    if (lost[0]) {
+    for (int k = 0; k < nlost; k++) {          /* every one, said so */
         whm_lts();
         printf("fleet: dropped '%s' - its deadline was set on a clock this "
-               "unit no longer has (TSF lost or restarted)\n", lost);
+               "unit no longer has (TSF restarted)\n", lost[k]);
     }
     return got;
 }

@@ -267,7 +267,16 @@ static struct {
     uint32_t ev_step;        /* evidence watermark (dedupe/order) */
     uint8_t storms;          /* corrections in window */
     int64_t storm_t0, mute_until;
-} s_wko;
+    /* THE DECLINED BATON (0.74.2, R4): a hand-off to a strip that never
+       claims him (it shows another screen) is taken back */
+    uint8_t ho_to, ho_heard;  /* 0xFF = none pending */
+    int64_t ho_at;
+} s_wko = { .ho_to = 0xFF };
+static int64_t s_strip_absent[16];    /* TSF until which a strip that
+                                         declined is not handed him */
+static bool s_wk_synced = true;       /* this panel holds the fleet's
+                                         world (false: re-entered, not yet
+                                         judged a WORLD from the owner) */
 /* EQUAL-STEP REFEREE: compare poses at the SAME step number, not the
  * same wall moment - a beacon is 10-300ms old, and judging a live
  * replica against stale evidence poisoned it at every state change
@@ -1352,6 +1361,7 @@ static void wk_world_judge(uint8_t n)
     if (!mine) { s_wk_wld_stale++; return; }  /* older than my past */
     if (memcmp(mine, &s_wld_in.w, sizeof(wk_world_t)) == 0) {
         s_wk_wld_ok++;
+        s_wk_synced = true;
         return;
     }
     /* I hold an input the owner hasn't applied yet (it is in flight):
@@ -1366,6 +1376,7 @@ static void wk_world_judge(uint8_t n)
     wk_world_load(&s_wld_in.w);
     wk_resim(to, n);
     s_wk_resyncs++;
+    s_wk_synced = true;
     whm_lts();
     printf("walker: RESYNC @%lu - adopted the owner's world (%lu steps "
            "re-run)\n", (unsigned long)st, (unsigned long)(to - st));
@@ -3375,16 +3386,43 @@ void whm_ui_walk_stats(uint32_t *ok, uint32_t *snap, uint32_t *stale)
 float whm_ui_walk_cam(void) { return (float)wk_cam_abs(); }
 
 
+/* KEYFRAMES IN A MAILBOX (0.74.2): the sync task used to run the ownership
+   arbitration and fill the promise ring itself, racing the render task
+   that read both (the 0.74.0 review: a promise slot refilled mid-read; the
+   64-bit liveness stamp torn). Now it only queues; wk_kf_drain() applies
+   them on the render task, at the top of the walker's frame. */
+typedef struct { int64_t rx, btsf; uint32_t step; float x, tgt, vx, vy, spd;
+                 uint16_t timer; uint8_t owner, st, phase, turn_cd, fresh;
+                 int8_t y, dir, sdir; } wk_kfq_t;
+static portMUX_TYPE s_kfq_mux = portMUX_INITIALIZER_UNLOCKED;
+static wk_kfq_t s_kfq[8];
+static uint8_t s_kfq_w, s_kfq_n;
 void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
                    int8_t dir, uint16_t timer, uint32_t step,
                    int64_t btsf, float tgt, float vx,
                    float vy, float spd, int8_t sdir,
                    uint8_t phase, uint8_t turn_cd, uint8_t fresh)
 {
+    wk_kfq_t k = { whm_wifi_tsf_now(), btsf, step, x, tgt, vx, vy, spd,
+                   timer, owner, st, phase, turn_cd, fresh, y, dir, sdir };
+    portENTER_CRITICAL(&s_kfq_mux);
+    uint8_t w = (uint8_t)((s_kfq_w + s_kfq_n) & 7);
+    if (s_kfq_n == 8) s_kfq_w = (uint8_t)((s_kfq_w + 1) & 7);
+    else s_kfq_n++;
+    s_kfq[w] = k;
+    portEXIT_CRITICAL(&s_kfq_mux);
+}
+
+/* ONE keyframe, on the render task */
+static void wk_kf_apply(const wk_kfq_t *k)
+{
+    uint8_t owner = k->owner;
+    uint32_t step = k->step;
     if (s_w_n <= 1 || owner >= s_w_n) return;
-    int64_t nowu = whm_wifi_tsf_now();
-    s_wko.rx_us = nowu;          /* ANY authentic beacon = owner alive
+    s_wko.rx_us = k->rx;         /* ANY authentic beacon = owner alive
                                     (liveness before all filtering) */
+    /* the strip I handed him to is alive: it claims him itself */
+    if (s_wko.ho_to == owner && k->btsf > s_wko.ho_at) s_wko.ho_heard = 1;
     /* OWNERSHIP ARBITRATION by step-freshness: a claim is accepted
        only from a NEWER step than the last accepted claim - crossed
        stale beacons can never resurrect a dead owner (the flip-flop
@@ -3393,8 +3431,14 @@ void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
     /* Quiet Replay: frames BANK to the ring during replay (verdicts
        work the moment we catch up) - only the ownership mutation is
        deferred, so a mid-replay claim can't teleport this sim. */
-    if (!s_wk_replaying && btsf > s_wko.own_tsf) {
-        s_wko.own_tsf = btsf;
+    if (!s_wk_replaying && k->btsf > s_wko.own_tsf &&
+        /* A PANEL THAT HASN'T SEEN THE WORLD YET TAKES NO BATON (0.74.2,
+           the 0.74.0 review's R4): a re-entering panel accepted a beacon
+           naming it owner and its freshly replayed walker - built from
+           whatever inputs it happened to hear - became the fleet's. It
+           waits for the owner's WORLD; the hander reclaims meanwhile. */
+        !(owner == s_w_idx && !s_wk_synced)) {
+        s_wko.own_tsf = k->btsf;
         bool was_me = wk_i_own();
         s_wko.owner = owner;
         if (was_me && !wk_i_own()) {
@@ -3402,7 +3446,7 @@ void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
                units demoting each other can never form the mutual
                silence that machine-gunned the seizure (33 in a row).
                Silence windows are structurally impossible now. */
-            s_wko.grace_until = whm_wifi_tsf_now() + 2000000;
+            s_wko.grace_until = k->rx + 2000000;
             /* THE BATON, root B: grace now runs until the
                SUCCESSOR is heard (a newer claim for the strip I
                yielded ends it early below) or 2 s - six lost
@@ -3413,31 +3457,15 @@ void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
                                         received, grace ends */
         if (!was_me && wk_i_own()) {
             s_wko.burst = 2;
+            s_wko.ho_to = 0xFF;
             whm_lts(); printf("walker: adopted - I own strip %u now\n", s_w_idx);
         }
     }
-    if (wk_i_own()) return;      /* owner never corrects to itself */
-    /* THE RETIRED WATERMARK: strictly-increasing demanded monotone
-       clairvoyance from a jittering oracle - the shadow horizon K
-       moves with beacon lead, so frame A at now+8 raised the bar
-       and frame B at now+6 died on it, silently, ~25/s. Dedupe is
-       the ring's same-step slot-reuse; replay is SEAL's; epoch
-       strays are the corridor's. The gate had no job left except
-       starving the referee. */
-    (void)s_wko.ev_step;
-    /* THE HONEST WATERMARK: a pre-rollover straggler (step ~18150)
-       arriving just after the epoch reset used to ADVANCE ev_step
-       into the old era, silently swallowing every legitimate
-       new-window frame for the rest of the 10-minute window - the
-       exact "clean for a stretch, then inexplicable divergence
-       after an epoch event" signature, and the drops left no body.
-       A frame must now land inside a plausibility corridor around
-       LOCAL truth (-120 .. +240 steps: 4 s of past, 8 s of shadow
-       future) before it may touch the watermark; strays are
-       counted, never obeyed. */
     if ((step + 120u < s_wk_steps) ||
         (step > s_wk_steps + 240u)) { s_wk_wm++; return; }
-    if (step <= s_wk_steps) { s_wkf_stale++; return; }   /* past */
+    /* (0.74.2, R7) a promise for the counter about to run is not past -
+       '<=' threw away one step of every horizon */
+    if (step < s_wk_steps) { s_wkf_stale++; return; }    /* past */
     int slot = -1;
     uint32_t oldest = 0xFFFFFFFFu;
     int oldi = 0;
@@ -3451,22 +3479,34 @@ void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
     }
     if (slot < 0) slot = oldi;           /* evict the true oldest */
     s_wkf[slot].step = step;
-    s_wkf[slot].x = x;
-    s_wkf[slot].yq1 = y;
-    s_wkf[slot].st = st;
-    s_wkf[slot].dir = dir;
-    s_wkf[slot].timer = timer;
-    s_wkf[slot].tgt = tgt;
-    s_wkf[slot].vx = vx;
-    s_wkf[slot].vy = vy; s_wkf[slot].spd = spd;
-    s_wkf[slot].sdir = sdir; s_wkf[slot].phase = phase;
-    s_wkf[slot].turn_cd = turn_cd; s_wkf[slot].fresh = fresh;
+    s_wkf[slot].x = k->x;
+    s_wkf[slot].yq1 = k->y;
+    s_wkf[slot].st = k->st;
+    s_wkf[slot].dir = k->dir;
+    s_wkf[slot].timer = k->timer;
+    s_wkf[slot].tgt = k->tgt;
+    s_wkf[slot].vx = k->vx;
+    s_wkf[slot].vy = k->vy; s_wkf[slot].spd = k->spd;
+    s_wkf[slot].sdir = k->sdir; s_wkf[slot].phase = k->phase;
+    s_wkf[slot].turn_cd = k->turn_cd; s_wkf[slot].fresh = k->fresh;
     s_wkf[slot].valid = 1;
     return;
     /* EQUAL-STEP comparison: find MY pose at the beacon's step and
        judge like against like. Latency cannot false-trigger; a hit
        here is real nondeterminism, corrected as a DELTA (the offset
        persists into the present) and confessed with the step. */
+}
+
+static void wk_kf_drain(void)
+{
+    wk_kfq_t q[8];
+    int nq = 0;
+    portENTER_CRITICAL(&s_kfq_mux);
+    for (; nq < s_kfq_n; nq++) q[nq] = s_kfq[(s_kfq_w + nq) & 7];
+    s_kfq_w = (uint8_t)((s_kfq_w + s_kfq_n) & 7);
+    s_kfq_n = 0;
+    portEXIT_CRITICAL(&s_kfq_mux);
+    for (int i = 0; i < nq; i++) wk_kf_apply(&q[i]);
 }
 
 void whm_ui_walk_speed(float v)
@@ -4722,6 +4762,7 @@ static void pat_walker(int64_t t)
     wander_load();
     wk_sky_prime();                    /* the sky clock, outside the sim */
     wk_inputs_drain();                 /* the queue into the log */
+    wk_kf_drain();                     /* the beacons, on this task */
     uint8_t n = s_w_n;
     int64_t anchor = wk_window_of(t);
     if (anchor != s_wk_anchor) {
@@ -4793,8 +4834,12 @@ static void pat_walker(int64_t t)
                to the geometric seize below. */
             s_wko.owner = 0xFF;
             s_wko.burst = 0;
+            s_wk_synced = false;        /* until the owner's WORLD */
             whm_lts(); printf("walker: re-entry - listening for the owner\n");
+        } else {
+            s_wk_synced = true;         /* a turn, or nobody to agree with */
         }
+        s_wko.ho_to = 0xFF;
     }
     uint32_t want = (uint32_t)((t - s_wk_anchor * WK_ANCHOR_US)
                                / WK_TICK_US);
@@ -4915,17 +4960,49 @@ static void pat_walker(int64_t t)
                once he is genuinely INSIDE the new strip. */
             if (wk_live &&
                 ns >= 0 && ns < (int)s_w_n && ns != (int)s_w_idx
-                && frh >= 4.0f && frh <= 60.0f) {
+                && frh >= 4.0f && frh <= 60.0f &&
+                ts >= s_strip_absent[ns & 15]) {   /* declined lately */
                 s_wko.owner = (uint8_t)ns;      /* HANDOFF */
                 s_wko.own_tsf = whm_wifi_tsf_now();
                 s_wko.burst = 2;
                 s_wko.grace_until = ts + 2000000;
+                s_wko.ho_to = (uint8_t)ns;      /* ...until it claims */
+                s_wko.ho_at = s_wko.own_tsf;
+                s_wko.ho_heard = 0;
                 whm_lts(); printf("walker: handoff -> strip %d\n", ns);
             }
         }
         s_wk_steps++;
     }
     s_wk_replaying = false;
+    /* while I own him, the silence I would seize against is my own: it
+       starts when I stop owning (0.74.2 - the geometric guard on the seize
+       hid this; a unit that had just handed him off found 10 s of
+       "silence" and seized him straight back, every step) */
+    if (wk_i_own()) s_wko.rx_us = t;
+    /* THE DECLINED BATON (0.74.2, the 0.74.0 review's R4): the strip I
+       handed him to never claimed him - it is showing another screen. Its
+       silence used to leave him ownerless for as long as he stayed in its
+       strip (the geometric seize waited for him to come back to mine).
+       2.5 s without its beacon - a round trip through an AP's DTIM hold
+       is up to ~0.7 s at 307 ms, ~2.1 s at 1 s - take him back, and
+       don't hand him there again for 10 s. */
+    if (s_wko.ho_to != 0xFF) {
+        if (s_wko.ho_heard || s_wko.owner != s_wko.ho_to) {
+            s_wko.ho_to = 0xFF;
+        } else if (t - s_wko.ho_at > 2500000) {
+            uint8_t gone = s_wko.ho_to;
+            s_wko.ho_to = 0xFF;
+            s_strip_absent[gone & 15] = t + 10000000;
+            s_wko.owner = s_w_idx;
+            s_wko.own_tsf = whm_wifi_tsf_now();
+            s_wko.burst = 2;
+            s_wko.grace_until = 0;
+            whm_lts();
+            printf("walker: strip %u isn't showing me - keeping the "
+                   "walker\n", (unsigned)gone);
+        }
+    }
     if (s_w_n > 1) {
         wk_world_judge(n);             /* the owner's world, exactly */
         wk_world_send();               /* (owner) mine */
@@ -5330,25 +5407,25 @@ static void pat_walker(int64_t t)
                 }
                 }
             }
+            /* SEIZE FROM SILENCE (0.74.2, R4): a guarded last resort -
+               live only, after true silence - but no longer only for the
+               strip he stands in: that strip may be showing another
+               screen, and he stayed ownerless for as long as he stood
+               there. The silence is staggered by strip (and a panel that
+               hasn't judged the owner's world yet waits 2 s more), so the
+               first claim is heard before the next timer runs out; the
+               Edge Law then hands him to his strip, if it is there. */
+            int64_t quiet = 3500000 + (int64_t)s_w_idx * 500000 +
+                            (s_wk_synced ? 0 : 2000000);
             if (!s_wk_replaying && !wk_i_own() &&
-                t - s_wko.rx_us > 3500000) {
-                /* seize = guarded LAST resort (owner): live only,
-                   3.5 s of true silence, and geometrically inside
-                   my strip per the deadband below. */
-                float sxz = s_wk.x - cam;
-                int ns = wk_own_strip(s_wk.x, cam, (int)s_w_n);
-                bool inz = sxz >= 0.0f &&
-                           sxz < (float)s_w_n * 64.0f;
-                float fz = inz ? sxz - (float)ns * 64.0f : 32.0f;
-                /* symmetric deadband (audit R3): claim only when
-                   genuinely inside - the seam band belongs to the
-                   incumbent. */
-                if (fz < 4.0f || fz > 60.0f) ns = -1;
-                if (ns == (int)s_w_idx) {
+                t - s_wko.rx_us > quiet) {
+                {
                     s_wko.owner = s_w_idx;      /* SEIZE: owner gone */
                     s_wko.own_tsf = whm_wifi_tsf_now();
                     s_wko.burst = 2;
                     s_wko.resync = 1;
+                    s_wko.ho_to = 0xFF;
+                    s_wk_synced = true;         /* mine is the world now */
                     static int64_t seize_mute;
                     if (t - seize_mute > 1000000) {
                         seize_mute = t;
@@ -5694,11 +5771,17 @@ void whm_ui_pattern_off(void)
    that uptime says is long gone starts the wait over on the clock of the
    moment; a wait that wakes a whole frame late renders the CURRENT line,
    so a stalled unit rejoins the grid instead of drawing the past. */
+/* the TSF FROZE at a nonzero value (0.74.2, the 0.74.0 review's R8): the
+   "clock stalled" break restarted the wait on the same frozen clock, and
+   the frame never came. Now a stall puts the grid on uptime for 2 s - the
+   TSF is tried again after that, and a frozen one never returns a line */
+static int64_t s_fw_stall_up;
 static int64_t ui_frame_wait_div(int div)
 {
     int64_t per = FRAME_US * (int64_t)div;
     for (;;) {
-        int64_t t = whm_wifi_tsf_now();
+        bool stalled = esp_timer_get_time() < s_fw_stall_up;
+        int64_t t = stalled ? 0 : whm_wifi_tsf_now();
         bool tsf = t > 0;
         if (!tsf) t = esp_timer_get_time();   /* solo fallback grid */
         int64_t next = ((t / per) + 1) * per;
@@ -5708,13 +5791,16 @@ static int64_t ui_frame_wait_div(int div)
             vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 2000) / 1000)));
         }
         for (;;) {
-            int64_t t2 = whm_wifi_tsf_now();
+            int64_t t2 = stalled ? 0 : whm_wifi_tsf_now();
             bool tsf2 = t2 > 0;
             if (!tsf2) t2 = esp_timer_get_time();
             if (tsf2 != tsf || t2 < t - per) break;    /* clock changed */
             if (t2 >= next + per) return (t2 / per) * per;   /* woke late */
             if (t2 >= next) return next;
-            if (esp_timer_get_time() > give_up) break;  /* clock stalled */
+            if (esp_timer_get_time() > give_up) {      /* clock stalled */
+                if (tsf) s_fw_stall_up = esp_timer_get_time() + 2000000;
+                break;
+            }
             esp_rom_delay_us(200);
         }
         esp_rom_delay_us(200);       /* a flapping clock can't spin us */

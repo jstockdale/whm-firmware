@@ -392,8 +392,15 @@ static const input_t k_in_speed[] = {         /* 4: local 'walk speed' (R1) */
     { 90.0, 1, 6, 1.5f },
     { -1, 0, 0, 0 },
 };
+static const input_t k_in_back[] = {          /* 5: the review's R4/R5 */
+    { 330.0, 1, 2, 0 },    /* walk right typed on B while it shows another
+                              screen (0.74.0 fired it 290 s later) */
+    { 400.05, 1, 2, 0 },   /* ...and right after B comes back */
+    { 450.0, 0, 1, 0 },
+    { -1, 0, 0, 0 },
+};
 static const input_t *const k_scripts[] = {
-    NULL, k_in_field, k_in_race, k_in_fw, k_in_speed,
+    NULL, k_in_field, k_in_race, k_in_fw, k_in_speed, k_in_back,
 };
 static int g_input_lead = 1;   /* steps ahead an input is stamped (HX_LEAD) */
 
@@ -789,6 +796,7 @@ int main(int argc, char **argv)
         { "LAN-RACE    ", F, 0, 2, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
         { "LAN-SPEEDS  ", F, 0, 4, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
         { "FWTEST      ", F, 1, 3, 0, 0, 0,        D, 0, 0, 0, 0, 2, 300 },
+        { "AWAY-DTIM   ", F, 1, 5, 0, 100, 400,    D, 0, 0, 0, 0, 10, 640 },
         { "NYE         ", F, 1, 0, 0, 0, 0, 33 * 86400 + 86040, 40000, -30000,
                                                     0, 0, 4, 1320 },
         { "XREJ", F, 1, 0, 0, 0, 0,                D, 0, 0, 0, 0, 10 },   /* debug */
