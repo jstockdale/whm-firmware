@@ -267,6 +267,55 @@ static bool seal_rx(const uint8_t *b, int n, int base,
 }
 bool whm_sync_secure_status(bool *strict)
 { sec_load(); *strict = s_sec_strict; return s_kf_have; }
+
+/* THE HTTP WRITE TOKEN (0.74.2 - the owner: "the frame endpoint should be
+   authenticated; it should be trivial to get a token"). POST /stream/frame
+   and PUT /media/<f> need it. With a fleet key, every panel derives the
+   SAME token from it - a keyed one-way hash, so the token never reveals
+   the key - and one token drives the whole fleet; without a key, this
+   panel keeps its own random token in NVS. 'http token' prints it, at the
+   USB console or as `ssh <panel> http token`. 24 hex digits. */
+bool whm_sync_http_token(char *out, size_t n)
+{
+    if (!out || n < 25) return false;
+    uint8_t t[12];
+    if (s_kf_have) {
+        static const char ctx[] = "whm http write token v1";
+        crypto_blake2b_keyed(t, sizeof(t), s_kf, 32, (const uint8_t *)ctx,
+                             sizeof(ctx) - 1);
+    } else {
+        nvs_handle_t h;
+        size_t l = sizeof(t);
+        bool ok = false;
+        if (nvs_open("sec", NVS_READWRITE, &h) == ESP_OK) {
+            if (nvs_get_blob(h, "http_tok", t, &l) == ESP_OK &&
+                l == sizeof(t)) {
+                ok = true;
+            } else {
+                esp_fill_random(t, sizeof(t));
+                ok = nvs_set_blob(h, "http_tok", t, sizeof(t)) == ESP_OK &&
+                     nvs_commit(h) == ESP_OK;
+            }
+            nvs_close(h);
+        }
+        if (!ok) return false;
+    }
+    for (int i = 0; i < 12; i++) snprintf(out + 2 * i, 3, "%02x", t[i]);
+    return true;
+}
+
+/* a new token - only a key-less panel's own (a fleet's comes from its key) */
+bool whm_sync_http_token_new(void)
+{
+    if (s_kf_have) return false;
+    nvs_handle_t h;
+    if (nvs_open("sec", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "http_tok");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    return true;
+}
 void whm_sync_secure_strict(bool on)
 {
     s_sec_strict = on;

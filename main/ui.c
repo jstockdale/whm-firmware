@@ -3360,8 +3360,6 @@ static void wk_nye_scene(float cam, int64_t t)
         float fx = ms < 1000000
             ? fminf(6.0f, -6.0f + (float)(ms - 905000) * 0.010f)
             : 6.0f - (float)(ms - 1000000) * 0.012f;
-        fx -= 64.0f * (float)s_w_idx;         /* he comes in from the
-                                                 fleet's left edge */
         int8_t sd = s_wk.dir;
         s_wk.dir = ms < 1000000 ? 1 : -1;
         s_wk_alt_scarf = true;
@@ -3369,9 +3367,12 @@ static void wk_nye_scene(float cam, int64_t t)
         s_wk_alt_scarf = false;
         s_wk.dir = sd;
     }
+    /* whose midnight: in the top rows, clear of the hoisted banner (its
+       cloth tops out at row 6; at row 8 the label sat on "HAPPY 2027" -
+       the owner's read of the NYE boards, 0.74.2) */
     const char *lbl = wk_show_label();
-    fw_draw_text(lbl, 63 - (int)strlen(lbl) * 4, 8,
-                 210, 170, 60);                      /* whose midnight */
+    fw_draw_text(lbl, 63 - (int)strlen(lbl) * 4, 0,
+                 210, 170, 60);
 }
 
 void whm_ui_walk_pure(bool on) { whm_ui_walk_send(8, on ? 1.0f : 0.0f); }
@@ -5488,11 +5489,10 @@ static void pat_walker(int64_t t)
                        s_wk_replaying ? " REPLAY" : "");
             }
         }
-        /* the stage stands in the WORLD (0.74.2): it was drawn at strip
-           0's screen place on every panel - two plazas, the second on
-           whatever land the other panel showed, and the garland never
-           crossed the seam it was written to cross */
-        wk_nye_scene(cam + 64.0f * (float)s_w_idx, t);
+        /* the plaza is drawn on EVERY panel at the same place on its
+           glass (each panel its own stage, like the countdown's digits and
+           the zone label) - the look the owner has approved */
+        wk_nye_scene(cam, t);
         fw_render_all(t);
     }
     if (s_hud) {                     /* 0.59.3's wrap never landed

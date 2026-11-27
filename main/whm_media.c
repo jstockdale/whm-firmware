@@ -145,16 +145,22 @@ static struct { bool anch; int64_t due0, last_due, last_up; uint32_t pts0,
 /* --------------------------------------------------------------- names */
 bool whm_media_name_ok(const char *n)
 {
+    /* a media file's NAME, as the manifest, uploads and 'media play' take
+       it: one path component, 5..63 bytes, ending .whm or .mp3. Spaces
+       and any other character a FAT long name can hold are fine (0.74.2:
+       0.74.1 refused "My Song.mp3" - the owner's library has such names;
+       they are URL-escaped on the wire and quoted at a console). Refused:
+       '/' and '\\' (a path), FAT's : * ? " < > |, control bytes, and a
+       leading dot or space or a trailing one (FAT strips those). */
     if (!n) return false;
     size_t l = strlen(n);
-    if (l < 5 || l > 63 || n[0] == '.') return false;
+    if (l < 5 || l > 63 || n[0] == '.' || n[0] == ' ') return false;
     for (size_t i = 0; i < l; i++) {
-        char c = n[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
-            return false;
+        unsigned char c = (unsigned char)n[i];
+        if (c < 0x20 || c == 0x7F || strchr("/\\:*?\"<>|", c)) return false;
     }
     const char *x = n + l - 4;
+    if (x[-1] == ' ' || x[-1] == '.') return false;
     return strcasecmp(x, ".whm") == 0 || strcasecmp(x, ".mp3") == 0;
 }
 

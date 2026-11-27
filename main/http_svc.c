@@ -355,8 +355,39 @@ static void peer_key(httpd_req_t *r, uint8_t key[16])
 /* POST /stream/frame?w=&h=&pts= body = one RLE frame. This panel stamps
    the due TSF, posts its own copy for that instant and fans the frame
    out; the reply says what happened, and every refusal says why. */
+/* THE WRITE TOKEN (0.74.2): 'Authorization: Bearer <token>', or ?t=<token>
+   (the panel's own /live page posts carry it in the query). The token is
+   the fleet's (derived from its key) or this panel's; 'http token' prints
+   it, at the USB console or `ssh <panel> http token`. Compared in constant
+   time. */
+static bool tok_ok(httpd_req_t *r)
+{
+    char want[25], got[64] = "";
+    if (!whm_sync_http_token(want, sizeof(want))) return false;
+    if (httpd_req_get_hdr_value_str(r, "Authorization", got,
+                                    sizeof(got)) == ESP_OK) {
+        if (strncasecmp(got, "Bearer ", 7) != 0) got[0] = 0;
+        else memmove(got, got + 7, strlen(got + 7) + 1);
+    }
+    if (!got[0]) {
+        char q[192];
+        if (httpd_req_get_url_query_str(r, q, sizeof(q)) != ESP_OK ||
+            httpd_query_key_value(q, "t", got, sizeof(got)) != ESP_OK)
+            got[0] = 0;
+    }
+    if (strlen(got) != 24) return false;
+    uint8_t d = 0;
+    for (int i = 0; i < 24; i++)
+        d |= (uint8_t)(tolower((unsigned char)got[i]) ^ (unsigned char)want[i]);
+    return d == 0;
+}
+#define TOK_REFUSAL "token required - run 'http token' on the panel (USB, " \
+    "or: ssh <panel> http token) and send 'Authorization: Bearer <token>'"
+
 static esp_err_t h_frame(httpd_req_t *req)
 {
+    if (!tok_ok(req))
+        return refuse(req, "401 Unauthorized", TOK_REFUSAL);
     char q[96], v[16];
     long w = 128, hh = 64;
     long long pts = -1;
@@ -489,12 +520,14 @@ static esp_err_t h_upload(httpd_req_t *r)
     if (qm) *qm = 0;
     url_dec(name);
     size_t len = r->content_len;
-    if (!whm_http_upload_open(NULL))
-        return refuse(r, "403 Forbidden", "upload window closed - run "
-                      "'media recv' on this panel (or 'fleet media recv')");
+    /* the token, not a window (0.74.2): an open window let anyone on the
+       LAN write the card for its length; the token is the write right */
+    if (!tok_ok(r))
+        return refuse(r, "401 Unauthorized", TOK_REFUSAL);
     if (!whm_media_name_ok(name))
-        return refuse(r, "400 Bad Request", "name: [A-Za-z0-9._-], 5..63 "
-                      "chars, no leading '.', ending .whm or .mp3");
+        return refuse(r, "400 Bad Request", "name: 5..63 bytes ending .whm "
+                      "or .mp3, no / \\ : * ? \" < > | (spaces are fine), "
+                      "no leading dot or space");
     if (!len) return refuse(r, "411 Length Required", "Content-Length");
     if (len > WHM_UPLOAD_MAX)
         return refuse(r, "413 Payload Too Large", "over 64 MiB");
@@ -970,8 +1003,8 @@ esp_err_t whm_media_sync(const char *host)
         /* the remote names our files: basename only, a safe charset, our
            two types (0.74.1) - nothing else is ever pulled */
         if (!whm_media_name_ok(n)) {
-            printf("  refused '%.48s' - not a .whm/.mp3 name of "
-                   "[A-Za-z0-9._-] (rename it on the source)\n", n);
+            printf("  refused '%.48s' - not a .whm/.mp3 file name a "
+                   "panel takes (a path, or : * ? \" < > |)\n", n);
             refused++;
             continue;
         }

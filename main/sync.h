@@ -118,6 +118,9 @@ void      whm_sync_defer_line_ex(const char *line, int64_t at,
                                  const char *origin, bool bcast);
 /* true only inside a fleet-scheduled line, on the exec task */
 bool      whm_sync_exec_ctx(char *origin, size_t n, bool *bcast);
+/* the HTTP write token (0.74.2): 24 hex + NUL; the fleet's if keyed */
+bool      whm_sync_http_token(char *out, size_t n);
+bool      whm_sync_http_token_new(void);   /* key-less panels only */
 /* inside a fleet-scheduled line: its shared deadline (the exec_at every
    unit received), else 0 - derive fleet-wide start times from this, never
    from the clock at execution (FS-12) */

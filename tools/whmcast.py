@@ -31,7 +31,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from whmconv import MAX_W, MAX_H, check as whm_check, frames_raw, parse_size, rle  # noqa: E402
 
 MAX_FPS = 30                      # whm_media.h WHM_LIVE_MAX_FPS
-NAME_OK = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,58}\.(?i:whm|mp3)$")
+# the panel's whm_media_name_ok(): one path component, 5..63 bytes, .whm/.mp3;
+# spaces fine (URL-escaped on the wire); no / \ : * ? " < > | or control
+# characters; no leading dot/space, no space/dot right before the extension
+NAME_OK = re.compile(r'^(?![. ])[^/\\:*?"<>|\x00-\x1f\x7f]{1,59}(?<![ .])\.(?i:whm|mp3)$')
 
 
 class Panel:
