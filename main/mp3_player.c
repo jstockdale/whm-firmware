@@ -211,9 +211,11 @@ static int track_by_fname(const char *name);   /* below */
  * ring; a tiny TCP server (:7778, select-loop, <=3 clients, own
  * cursors) frames it as [WHMT marker: tsf + abs sample idx][4800
  * stereo samples] every 100ms. Followers auto-tune on the type-6
- * packet, buffer 150ms in PSRAM, and feed engine v3 UNCHANGED - the
- * servo locks to marker-time exactly as it locks to downbeat-time. */
+ * packet, buffer 150ms in PSRAM, and feed the SAME engine as Mode A
+ * (v4: laws 1-3b) - the servo locks to marker-time exactly as it locks
+ * to the conductor's phase. */
 static void eng_write(const int16_t *out, int frames);   /* below */
+static int eng_emit(const int16_t *pcm, int n);          /* below */
 
 #define DJ_PORT      7778
 #define DJ_SPAN      4800                 /* samples per marker block */
@@ -421,9 +423,15 @@ static void bf_pump_task(void *arg)
         if (want <= 0) {                  /* underrun: silence that is NOT
                                              stream content - v3 fed it to
                                              the engine as 192 phantom
-                                             samples per gap */
-            memset(buf, 0, sizeof(int16_t) * 2 * 192);
-            whm_audio_spk_write(buf, sizeof(int16_t) * 2 * 192);
+                                             samples per gap. Through the
+                                             STAGER (0.73.2): a raw 192-
+                                             frame write jumped the staged
+                                             remainder and left the DMA
+                                             ring off the descriptor grid
+                                             for good - law 3a's premise -
+                                             a fixed bias of up to 5 ms
+                                             after the first underrun. */
+            eng_emit(NULL, 192);
             continue;
         }
         for (int k = 0; k < want; k++) {

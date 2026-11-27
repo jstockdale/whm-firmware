@@ -116,7 +116,8 @@ golden-hash lock lands with RSK M2.
 |---|---|---|
 | 1 | ann | announce/election + telemetry |
 | 3 | 212 / **284 signed** | fleet command (deadline-exec; Ed25519 + nonce) |
-| 8 | +16 sealed | Mode-A master beacon (tsf, sample idx) |
+| 4 | 172 +16 sealed | Mode-A show session (conductor, epoch, start position, track + sha; STOP / PAUSE flags) |
+| 8 | 52 +16 sealed | Mode-A conductor beacon (epoch, tsf, smoothed phase) |
 | 9 | +16 sealed | walker keyframe (30Hz, owner truth) |
 | 10 | +16 sealed | wkparams (anchor, cam position, scroll Q8) |
 | 11 | +16 sealed | walker input |

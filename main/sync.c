@@ -135,7 +135,12 @@ _Static_assert(sizeof(whm_nye_t) == 44, "nye wire");
 
 typedef struct __attribute__((packed)) {
     char magic[4];
-    uint8_t ver;            /* 3: Mode A v4 */
+    uint8_t ver;            /* 2: the FAMILY version - the receive door
+                               admits 1..2 only. THE DOOR SCAR (0.73.2):
+                               0.73.0 wrote 3 here, so every beacon died
+                               at the door on every follower - no lock,
+                               no servo, free-run. The v3 LAYOUT is told
+                               by SIZE (52 B; the 0.72 beacon was 44). */
     uint8_t type;           /* 8 = Mode-A conductor beacon */
     uint16_t rsv;
     uint32_t seq;
@@ -1840,7 +1845,8 @@ esp_err_t whm_sync_mab_send(int64_t epoch, int64_t tsf, int32_t phase_us)
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     whm_mab_t mb = { 0 };
     memcpy(mb.magic, "WHML", 4);
-    mb.ver = 3;
+    mb.ver = 2;                       /* family version: the door admits
+                                         1..2 (see whm_mab_t) */
     mb.type = 8;
     if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
     mb.seq = ++s_cmd_seq;

@@ -1,6 +1,6 @@
 # MP3 playback and the fleet SHOW (Mode A v4) – spec of record
 
-fleet 0.73.0 · 2026-11-27 · owner: John Stockdale
+fleet 0.73.2 · 2026-11-27 · owner: John Stockdale
 
 ## 1. The model (one sentence each)
 
@@ -17,6 +17,12 @@ fleet 0.73.0 · 2026-11-27 · owner: John Stockdale
 
 `mp3 help` prints the full grammar. `mp3 fleet 3` (the pre-0.73 numeric
 form) still works.
+
+The sender of a broadcast fleet line is its conductor. If the sender is
+not a panel (for example, a hand-built unsigned type-3), there is no
+conductor: every panel prints "… conducts this one" and nothing plays.
+Start shows from a panel's console: serial, SSH, or the watch's console
+tunnel, which runs the line on the bridged panel.
 
 ## 2. Roles
 
@@ -94,7 +100,13 @@ phase-locked to descriptor completion; the numbers are conservative.)
 
 ## 6. Wire (UDP :7777, both SEALed – see SEAL.md)
 
-**type-4 SESSION**, ver 2, 172 B (+16 SEAL):
+The header `ver` byte is the packet **family** version, and the receive
+door admits only 1–2. Layouts are told apart by **size**. (0.73.0 and
+0.73.1 wrote `ver=3` in the beacon, so every follower dropped every
+beacon at the door, never locked, and free-ran. Fixed in 0.73.2; a gate
+now checks every sender's `ver` against the door.)
+
+**type-4 SESSION**, layout v2, 172 B (+16 SEAL):
 `magic[4] ver=2 type=4 flags rsv | seq u32 | from[16] | start_tsf i64 |
 start_us i64 | name[64] | sha[64]`.
 flags: `0x01` STOP, `0x02` PAUSE (with STOP; `start_us` = the spot).
@@ -105,10 +117,11 @@ equal epochs settle by name, so exactly one of two same-instant
 conductors yields. A unit that walked out of a show ignores that show's
 re-announces.
 
-**type-8 BEACON**, ver 3, 52 B (+16 SEAL):
-`magic[4] ver=3 type=8 rsv | seq u32 | from[16] | epoch i64 | tsf i64 |
+**type-8 BEACON**, layout v3, 52 B (+16 SEAL):
+`magic[4] ver=2 type=8 rsv | seq u32 | from[16] | epoch i64 | tsf i64 |
 phase_us i32 | rsv i32`. Followers accept only the current show's
-conductor and epoch.
+conductor and epoch. (The 0.72 beacon was 44 B, so the size gates keep
+the two apart.)
 
 Neither type is consumed by the monitors or the viewer. v1/v2 packets
 fail the size gates on 0.73 units (and vice versa) – **co-flash the
