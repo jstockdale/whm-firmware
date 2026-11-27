@@ -9,14 +9,18 @@ Status: v0.69.1 - phase 0 long complete. Originals in docs/.
   pulls it everywhere; Mode A plays it TSF-locked across panels
   (rate-servo v3), Mode B DJ-streams live. Remaining items are
   bench VERDICTS (pristine-listen, premiere re-tests), not code.
-- LIVE VIDEO computer->fleet: BUILT and first-lit (the
-  signet/media arc). http://<panel>/live serves a browser capture
-  page - screen share, camera, or a video file - downscaled to
-  64 px and POSTed to /stream/frame; whm_media schedules each
-  frame so it hits both panels at the same TSF instant. One
-  browser visit re-verifies it on today's build.
-- RECORDED video (.whm container on SD, playback sans computer):
-  the arc's unfinished half - still open.
+- LIVE VIDEO computer->fleet: rebuilt in 0.74.1 after the video
+  review found it had never worked on a follower (B-5 and 18 more,
+  docs/AUDIT-2026-11-27.md section E). The ingest panel stamps a due
+  TSF on every frame and fans sealed type-15 out by unicast; every
+  panel draws each frame on the same grid line (host harness,
+  tools/video). Screen share and camera need `whmcast.py --serve`
+  (a secure context); the panel's own page plays video files.
+  Bench verdict pending: BENCH-PROTOCOL T15.
+- RECORDED video (.whm on SD): plays fleet-wide from one start slot
+  (0.74.1); files get there by `PUT /media` inside a `media recv`
+  window or by `sync media`. Bench verdict pending (T15). Not built:
+  GIF/PNG/JPEG on the panel, playlists, a power governor.
 - P3 DDP/ArtNet ingest: backlog - the standards route for
   computer-driven pixels at scale.
 

@@ -35,6 +35,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "lwip/sockets.h"
+#include "esp_rom_sys.h"
 
 #include "wifi_tsf.h"
 #include "timesync.h"
@@ -192,12 +193,32 @@ typedef struct __attribute__((packed)) {
 } whm_kwrap_t;                            /* type-14 KEYWRAP */
 _Static_assert(sizeof(whm_kwrap_t) == 112, "kwrap wire");
 
+/* type-15 LIVE fragment, LAYOUT 3 (0.74.1; docs/MEDIA.md). The family
+   version byte stays 2 (the door admits 1..2 - THE DOOR SCAR); the layout
+   is told by 'lver', where 0.74.0's 24 B header had a zero. Every
+   fragment of a frame carries the same due TSF: the ingest panel's
+   arrival + WHM_LIVE_DUE_MS, the instant EVERY panel shows that frame.
+   Then plen payload bytes at offset frag_i * WHM_LIVE_FRAG_PAY, then the
+   16 B seal over header + payload. */
 typedef struct __attribute__((packed)) {
-    uint8_t magic[4], ver, type, rsv[2];
-    uint16_t seq; uint8_t frag_i, frag_n;
-    uint16_t w, h; uint32_t pts; uint16_t plen; uint8_t rsv2[2];
-} whm_frame_t;                            /* type-15 LIVE frame frag */
-_Static_assert(sizeof(whm_frame_t) == 24, "frame wire");
+    uint8_t  magic[4], ver, type;          /* "WHML", 2, 15 */
+    uint8_t  lver;                         /* T15_LVER */
+    uint8_t  flags;                        /* 0 */
+    char     from[16];                     /* the ingest panel's name */
+    uint32_t seq;                          /* frame number, per sender */
+    uint8_t  frag_i, frag_n;               /* frag_i < frag_n */
+    uint16_t plen;                         /* payload bytes here */
+    uint16_t w, h;                         /* the frame: <= 512 x 64 */
+    uint32_t total;                        /* the frame's RLE bytes */
+    int64_t  due;                          /* TSF: shown then, everywhere */
+    uint32_t pts;                          /* sender's clock, ms (info) */
+} whm_frame_t;
+_Static_assert(sizeof(whm_frame_t) == 52, "frame wire layout 3");
+#define T15_LVER 3
+static uint32_t s_t15_rx, s_t15_door, s_t15_tx, s_t15_txfail;
+static void upeer_note(const char *name, uint32_t ip);
+static void defer_line(const char *line, int64_t at, const char *origin,
+                       bool bcast, bool sig);
 
 
 static uint8_t s_kf[32];                  /* fleet group key */
@@ -604,29 +625,151 @@ static void maybe_take_wall_clock(const whm_ann_t *p)
     }
 }
 
-esp_err_t whm_sync_frame_send(uint16_t seq, uint16_t w, uint16_t h,
-                              uint32_t pts, const uint8_t *rle,
-                              uint32_t len)
+/* ---- the unicast peer table (sync.h) ----------------------------------
+   Broadcast on the owner's AP is held for the DTIM beacon (~307 ms), sent
+   at the basic rate, never ACKed or retried: 10-30 fragments per live
+   frame that way is fragile and eats airtime. Panels run with power save
+   off, so a unicast frame reaches them at once, at the link rate, with
+   MAC retries. */
+static struct { char name[16]; uint32_t ip; int64_t last_us; } s_up[PEER_MAX];
+static portMUX_TYPE s_up_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void upeer_note(const char *name, uint32_t ip)   /* rx task */
 {
-    if (s_sock < 0) return ESP_ERR_INVALID_STATE;
-    struct sockaddr_in dst = { .sin_family = AF_INET,
-        .sin_port = htons(WHM_SYNC_PORT),
-        .sin_addr.s_addr = htonl(INADDR_BROADCAST) };
-    uint8_t nfr = (uint8_t)((len + 1099) / 1100);
-    static uint8_t ob[24 + 1100];
+    uint32_t me = 0, mask = 0;
+    if (whm_wifi_ip4(&me, &mask) != ESP_OK || !me || !mask) return;
+    uint32_t h = ntohl(ip), hm = ntohl(me), hk = ntohl(mask);
+    if (ip == me || (h & hk) != (hm & hk) || !(h & ~hk) ||
+        (h & ~hk) == ~hk) return;          /* off-subnet, net or bcast */
+    char nm[16];
+    strlcpy(nm, name, sizeof(nm));
+    if (!nm[0]) return;
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_up_mux);
+    int slot = -1, empty = -1, oldest = -1;
+    for (int i = 0; i < PEER_MAX; i++) {
+        if (!s_up[i].name[0]) { if (empty < 0) empty = i; continue; }
+        if (!strncmp(s_up[i].name, nm, 16) || s_up[i].ip == ip) {
+            if (slot < 0) slot = i;
+            else s_up[i].name[0] = 0;      /* one entry per name AND per ip */
+            continue;
+        }
+        if (oldest < 0 || s_up[i].last_us < s_up[oldest].last_us) oldest = i;
+    }
+    if (slot < 0) slot = empty >= 0 ? empty : oldest;
+    if (slot >= 0) {
+        strlcpy(s_up[slot].name, nm, sizeof(s_up[slot].name));
+        s_up[slot].ip = ip;
+        s_up[slot].last_us = now;
+    }
+    portEXIT_CRITICAL(&s_up_mux);
+}
+
+int whm_sync_upeers(whm_sync_upeer_t *out, int max)
+{
+    int64_t now = esp_timer_get_time();
+    int n = 0;
+    portENTER_CRITICAL(&s_up_mux);
+    for (int i = 0; i < PEER_MAX && n < max; i++) {
+        if (!s_up[i].name[0] ||
+            now - s_up[i].last_us >= WHM_SYNC_UPEER_TTL_MS * 1000LL) continue;
+        memcpy(out[n].name, s_up[i].name, sizeof(out[n].name));
+        out[n].ip = s_up[i].ip;
+        out[n].age_ms = (uint32_t)((now - s_up[i].last_us) / 1000);
+        n++;
+    }
+    portEXIT_CRITICAL(&s_up_mux);
+    return n;
+}
+
+/* one datagram; ENOMEM (8 static Wi-Fi TX buffers, lwIP pbufs) backs off
+   and retries instead of losing it (#18) */
+#define LIVE_TX_TRIES      40
+#define LIVE_TX_BACKOFF_US 500
+static bool tx_dgram(const void *b, int n, uint32_t ip)
+{
+    struct sockaddr_in d = { .sin_family = AF_INET,
+        .sin_port = htons(WHM_SYNC_PORT), .sin_addr.s_addr = ip };
+    for (int a = 0; a < LIVE_TX_TRIES; a++) {
+        int r = sendto(s_sock, b, n, 0, (struct sockaddr *)&d, sizeof(d));
+        if (r == n) return true;
+        if (errno != ENOMEM) return false;
+        esp_rom_delay_us(LIVE_TX_BACKOFF_US);
+    }
+    return false;
+}
+
+int whm_sync_sendto_peers(const void *buf, int len)
+{
+    if (s_sock < 0) return -1;
+    whm_sync_upeer_t pe[PEER_MAX];
+    int np = whm_sync_upeers(pe, PEER_MAX), ok = 0;
+    if (!np) return tx_dgram(buf, len, htonl(INADDR_BROADCAST)) ? 0 : -1;
+    for (int i = 0; i < np; i++) ok += tx_dgram(buf, len, pe[i].ip);
+    return ok ? np : -1;
+}
+
+/* pacing: a burst no deeper than a receiver's UDP mailbox
+   (CONFIG_LWIP_UDP_RECVMBOX_SIZE = 6), then a pause - hardware-tunable */
+#define LIVE_TX_BURST  6
+#define LIVE_TX_GAP_US 600
+
+int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
+                        int64_t due, const uint8_t *rle, uint32_t len)
+{
+    if (s_sock < 0 || !rle || !len || len > WHM_MEDIA_FRAME_MAX) return -1;
+    whm_sync_upeer_t pe[PEER_MAX];
+    int np = whm_sync_upeers(pe, PEER_MAX), nd = np;
+    uint32_t ip[PEER_MAX];
+    for (int i = 0; i < np; i++) ip[i] = pe[i].ip;
+    if (!nd) { ip[0] = htonl(INADDR_BROADCAST); nd = 1; }
+    /* the httpd task is the only sender: static keeps 1.5 KB off its stack */
+    static uint8_t ob[sizeof(whm_frame_t) + WHM_LIVE_FRAG_PAY + 16];
     whm_frame_t *f = (whm_frame_t *)ob;
     memset(f, 0, sizeof(*f));
-    memcpy(f->magic, "WHML", 4); f->ver = 2; f->type = 15;
-    f->seq = seq; f->frag_n = nfr; f->w = w; f->h = h; f->pts = pts;
-    for (uint8_t i = 0; i < nfr; i++) {
-        uint32_t off = (uint32_t)i * 1100u;
-        uint16_t pl = (uint16_t)(len - off > 1100 ? 1100 : len - off);
-        f->frag_i = i; f->plen = pl;
-        memcpy(ob + 24, rle + off, pl);
-        sendto(s_sock, ob, 24u + pl, 0,
-               (struct sockaddr *)&dst, sizeof(dst));
+    memcpy(f->magic, "WHML", 4);
+    f->ver = 2;
+    f->type = 15;
+    f->lver = T15_LVER;
+    my_name(f->from, sizeof(f->from));
+    f->seq = seq;
+    f->w = w;
+    f->h = h;
+    f->total = len;
+    f->due = due;
+    f->pts = pts;
+    uint32_t nfr = (len + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY;
+    f->frag_n = (uint8_t)nfr;
+    int ok = 0, bad = 0, burst = 0;
+    for (uint32_t i = 0; i < nfr; i++) {   /* fragment-major: each peer's */
+        uint32_t off = i * WHM_LIVE_FRAG_PAY;  /* arrivals stay spread */
+        uint16_t pl = (uint16_t)(len - off > WHM_LIVE_FRAG_PAY
+                                 ? WHM_LIVE_FRAG_PAY : len - off);
+        f->frag_i = (uint8_t)i;
+        f->plen = pl;
+        memcpy(ob + sizeof(*f), rle + off, pl);
+        int n = seal_tx(ob, (int)sizeof(*f) + pl);
+        for (int d = 0; d < nd; d++) {
+            if (tx_dgram(ob, n, ip[d])) ok++;
+            else bad++;
+            if (++burst >= LIVE_TX_BURST) {
+                burst = 0;
+                esp_rom_delay_us(LIVE_TX_GAP_US);
+            }
+        }
     }
-    return ESP_OK;
+    s_t15_tx += (uint32_t)ok;
+    s_t15_txfail += (uint32_t)bad;
+    return ok ? np : -1;
+}
+
+void whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
+                        uint32_t *txfail)
+{
+    if (rx) *rx = s_t15_rx;
+    if (door) *door = s_t15_door;
+    if (tx) *tx = s_t15_tx;
+    if (txfail) *txfail = s_t15_txfail;
 }
 
 /* relocated above rx: sizeof needs the complete type */
@@ -697,8 +840,13 @@ static void recv_task(void *arg)
        packet types and never grew when cmd (204) and play (144) joined
        the family - recvfrom truncated every fleet command and Mode A
        PLAY to a 76-byte stump. Sized for the whole family now, with
-       slack for the next member. */
-    uint8_t rbuf[320]   /* signed cmds: 284B */;
+       slack for the next member. ...and the next member came: B-5
+       (0.74.1) - 320 B kept 296 B of every 1124 B live fragment and
+       called it complete, so no follower ever drew a real frame. A whole
+       MTU now, static: 1.5 KB stays off this task's 6 KB stack. */
+    static uint8_t rbuf[1536];
+    _Static_assert(sizeof(whm_frame_t) + WHM_LIVE_FRAG_PAY + 16 <= 1536,
+                   "grow rbuf");
     _Static_assert(sizeof(whm_cmd_t) <= 256, "grow rbuf");
     _Static_assert(sizeof(whm_play_t) <= 256, "grow rbuf");
     for (;;) {
@@ -878,8 +1026,8 @@ static void recv_task(void *arg)
             }
             printf("\n[fleet:%s] %s\n", c.from, c.line);
             /* deadline execution: run it when everyone runs it */
-            whm_sync_defer_line_ex(c.line, c.exec_at, c.from,
-                                   c.target[0] == 0);
+            defer_line(c.line, c.exec_at, c.from, c.target[0] == 0,
+                       n == 284);              /* signed: whm_sync_exec_signed */
             continue;
         }
         if (rbuf[5] == 9 && (n == (int)sizeof(whm_wkb_t) || n == (int)sizeof(whm_wkb_t) + 16)) {
@@ -977,14 +1125,40 @@ static void recv_task(void *arg)
             }
             continue;
         }
-        if (rbuf[5] == 15 && n >= (int)sizeof(whm_frame_t)) {
-            whm_frame_t fr; memcpy(&fr, rbuf, sizeof(fr));
-            uint16_t pl = fr.plen;
-            if ((int)pl > n - (int)sizeof(fr)) pl = n - sizeof(fr);
-            whm_media_live_rx(fr.seq, fr.frag_i, fr.frag_n,
-                              fr.w, fr.h, fr.pts,
-                              rbuf + sizeof(fr), pl,
-                              whm_wifi_tsf_now());
+        if (rbuf[5] == 15) {
+            /* LIVE fragment, layout 3: the door is exact - header + plen,
+               or that + the 16 B seal - and so is every field after it
+               (whm_media_live_frag). A short read, a v2 header (lver 0)
+               or a plen that disagrees with the datagram never gets in. */
+            whm_frame_t fr = { 0 };
+            int base = -1;
+            if (n >= (int)sizeof(fr)) {
+                memcpy(&fr, rbuf, sizeof(fr));
+                base = (int)sizeof(fr) + fr.plen;
+            }
+            if (base < 0 || fr.lver != T15_LVER ||
+                fr.plen > WHM_LIVE_FRAG_PAY ||
+                (n != base && n != base + 16)) {
+                s_t15_door++;
+                static int64_t warn15;
+                int64_t nw = esp_timer_get_time();
+                if (nw - warn15 > 10000000LL) {
+                    warn15 = nw;
+                    whm_lts(); printf("fleet: DROP type-15 %dB, layout %u - "
+                           "mixed firmware? flash all units\n", n,
+                           n > 6 ? rbuf[6] : 0);
+                }
+                continue;
+            }
+            if (!seal_rx(rbuf, n, base, "live")) { s_t15_door++; continue; }
+            fr.from[15] = 0;
+            char me15[17] = "";
+            my_name(me15, sizeof(me15));
+            if (strncmp(fr.from, me15, 16) == 0) continue;   /* own echo */
+            s_t15_rx++;
+            whm_media_live_frag(fr.from, fr.seq, fr.frag_i, fr.frag_n,
+                                fr.w, fr.h, fr.total, fr.due,
+                                rbuf + sizeof(fr), fr.plen);
             continue;
         }
         if (rbuf[5] == 16 &&
@@ -1066,6 +1240,8 @@ static void recv_task(void *arg)
             char me5[17] = "";
             my_name(me5, sizeof(me5));
             if (strcmp(mb.from, me5) != 0) {
+                if (n == (int)sizeof(whm_mab_t) + 16 && s_kf_have)
+                    upeer_note(mb.from, from.sin_addr.s_addr);  /* tag ok */
                 whm_mp3_a_on_beacon(mb.from, mb.epoch, mb.tsf,
                                     mb.phase_us);
             }
@@ -1105,6 +1281,7 @@ static void recv_task(void *arg)
             continue;                       /* our own broadcast */
         }
         note_peer(&p);
+        upeer_note(p.name, from.sin_addr.s_addr);   /* unicast table */
         maybe_take_wall_clock(&p);
     }
 }
@@ -1530,7 +1707,7 @@ esp_err_t whm_sync_fleet_send(const char *line)
 
 #define FQ_N 4
 static struct { char line[160]; int64_t at; char origin[16];
-                bool bcast; } s_fq[FQ_N];
+                bool bcast, sig; } s_fq[FQ_N];
 static int64_t s_fq_last_at;
 static volatile uint8_t s_fq_n = 0;
 static portMUX_TYPE s_fq_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -1547,6 +1724,13 @@ void whm_sync_defer_line(const char *line, int64_t at)
 void whm_sync_defer_line_ex(const char *line, int64_t at,
                             const char *origin, bool bcast)
 {
+    defer_line(line, at, origin, bcast, true);  /* this unit's own line */
+}
+
+/* sig: the line came Ed25519-signed, or from this unit (0.74.1) */
+static void defer_line(const char *line, int64_t at, const char *origin,
+                       bool bcast, bool sig)
+{
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) now = esp_timer_get_time();
     portENTER_CRITICAL(&s_fq_mux);
@@ -1556,6 +1740,7 @@ void whm_sync_defer_line_ex(const char *line, int64_t at,
         strlcpy(s_fq[s_fq_n].origin, origin ? origin : "",
                 sizeof(s_fq[0].origin));
         s_fq[s_fq_n].bcast = bcast;
+        s_fq[s_fq_n].sig = sig;
         s_fq_n++;
     }
     portEXIT_CRITICAL(&s_fq_mux);
@@ -1574,11 +1759,12 @@ void whm_sync_defer_line_ex(const char *line, int64_t at,
    the sync task for months (proven stack); 0.21.0 briefly moved them
    onto the UI task, whose stack was never sized for them. */
 static char s_exec_origin[16];
-static bool s_exec_bcast;
+static bool s_exec_bcast, s_exec_sig;
+static int64_t s_exec_at;
 static volatile bool s_exec_on;
 
 static bool pop_due_ex(char *out, size_t olen, char *origin,
-                       size_t on, bool *bcast);
+                       size_t on, bool *bcast, bool *sig, int64_t *at);
 
 bool whm_sync_exec_ctx(char *origin, size_t n, bool *bcast)
 {
@@ -1590,13 +1776,24 @@ bool whm_sync_exec_ctx(char *origin, size_t n, bool *bcast)
     return true;
 }
 
+int64_t whm_sync_exec_at(void)
+{
+    return whm_sync_exec_ctx(NULL, 0, NULL) ? s_exec_at : 0;
+}
+
+bool whm_sync_exec_signed(void)
+{
+    return whm_sync_exec_ctx(NULL, 0, NULL) && s_exec_sig;
+}
+
 static void fleet_exec_task(void *arg)
 {
     (void)arg;
     char fl[160];
     for (;;) {
         if (pop_due_ex(fl, sizeof(fl), s_exec_origin,
-                       sizeof(s_exec_origin), &s_exec_bcast)) {
+                       sizeof(s_exec_origin), &s_exec_bcast, &s_exec_sig,
+                       &s_exec_at)) {
             int64_t nw = whm_wifi_tsf_now();
             if (nw <= 0) nw = esp_timer_get_time();
             s_ctr_cmd_exec++;
@@ -1617,11 +1814,11 @@ static void fleet_exec_task(void *arg)
 
 bool whm_sync_pop_due(char *out, size_t olen)
 {
-    return pop_due_ex(out, olen, NULL, 0, NULL);
+    return pop_due_ex(out, olen, NULL, 0, NULL, NULL, NULL);
 }
 
 static bool pop_due_ex(char *out, size_t olen, char *origin,
-                       size_t on, bool *bcast)
+                       size_t on, bool *bcast, bool *sig, int64_t *at)
 {
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) now = esp_timer_get_time();
@@ -1647,6 +1844,8 @@ static bool pop_due_ex(char *out, size_t olen, char *origin,
             strlcpy(out, s_fq[i].line, olen);
             if (origin) strlcpy(origin, s_fq[i].origin, on);
             if (bcast) *bcast = s_fq[i].bcast;
+            if (sig) *sig = s_fq[i].sig;
+            if (at) *at = s_fq[i].at;
             for (uint8_t j = i + 1; j < s_fq_n; j++) s_fq[j - 1] = s_fq[j];
             s_fq_n--;
             got = true;
@@ -2161,6 +2360,18 @@ void whm_sync_status_print(void)
                (long long)age, s_peers[i].temp_c, s_peers[i].rh);
     }
     if (!np) printf("peers:     none heard in 30s\n");
+    {
+        whm_sync_upeer_t up[PEER_MAX];
+        int nu = whm_sync_upeers(up, PEER_MAX);
+        printf("unicast:   %d peer%s%s", nu, nu == 1 ? "" : "s",
+               nu ? " (live video fan-out):" : " - live video broadcasts");
+        for (int i = 0; i < nu; i++)
+            printf(" %s@%u.%u.%u.%u", up[i].name,
+                   (unsigned)(up[i].ip & 255), (unsigned)((up[i].ip >> 8) & 255),
+                   (unsigned)((up[i].ip >> 16) & 255),
+                   (unsigned)(up[i].ip >> 24));
+        printf("\n");
+    }
     if (s_smode == SM_OFF && s_role == WHM_SYNC_OFF) {
         int vis = 0;
         int64_t now2 = esp_timer_get_time();

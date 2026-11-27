@@ -21,7 +21,8 @@ or Stonehenge, depending on where his panel believes it lives.
 | Oracle | Type-16 state-hash rungs every 32 steps: canonical-manifest FNV64 strict core + soft tag over seen/visits; divergences confess with step, both hashes and the full manifest |
 | Telemetry | 1Hz `[W]` ledger per unit; UTC-stamped SNAP tapes and ORACLE confessions; passive browser fleet viewer (tools/) - any number of silent observers ride the broadcast for free |
 | Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
-| Security | Ed25519 identity + TOFU pins (type-13); signed command envelope (284B, replay-windowed); X25519 fleet keywrap (type-14); keyed-BLAKE2b tags on all state (the Seal); `secure strict` |
+| Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; upload window (`media recv`) - docs/MEDIA.md |
+| Security | Ed25519 identity + TOFU pins (type-13); signed command envelope (284B, replay-windowed); X25519 fleet keywrap (type-14); keyed-BLAKE2b tags on the state plane (the Seal; types 1, 2, 6 and 7 still ride unsealed - docs/SEAL.md); `secure strict` |
 | Ops | OTA (self-judging), HTTP media replicate + sidecar hash cache, console over USB-JTAG, status/keys/secure/audio diagnostics |
 
 - SSH remote console — wolfSSH, public-key only, per-device NVS host
@@ -62,6 +63,9 @@ TSF, TOFU-pins its peers (~15s), and the anchor mints + wraps the fleet key.
     keys [forget <name>]    # identity + TOFU pin management
     secure [strict on|off]  # the Seal: state-plane enforcement
     screen next|auto        # music/oracle/home; oracle shake
+    media play <f.whm>      # this panel; 'fleet media play <f>' = every panel
+    media stop|status       # back to the screen; lane + file counters
+    media recv [secs]       # open the upload window (PUT /media/<name>)
 
   ssh                     server status; addkey [sd] / rmkey / keys / newkey
   mem [tasks]             heap pools + per-task stack high-water
@@ -118,13 +122,17 @@ golden-hash lock lands with RSK M2.
 | 1 | ann | announce/election + telemetry |
 | 3 | 212 / **284 signed** | fleet command (deadline-exec; Ed25519 + nonce) |
 | 4 | 172 +16 sealed | Mode-A show session (conductor, epoch, start position, track + sha; STOP / PAUSE flags) |
+| 6 | 96 | Mode-B DJ announce (playing, rate, channels, sender, title) |
+| 7 | 44 | NYE fleet takeover (sender, tz, year, show start TSF) |
 | 8 | 52 +16 sealed | Mode-A conductor beacon (epoch, tsf, smoothed phase) |
 | 9 | +16 sealed | walker keyframe (30Hz, owner truth) |
 | 10 | +16 sealed | wkparams (anchor, cam position + `step` = the camera increments it holds, scroll Q8); a follower compares at that step and corrects only a gap >1.5 px (0.74.0) |
 | 11 | +16 sealed | walker input |
 | 13 | 88 | IDENT (name + ed25519 + x25519 pks; TOFU) |
 | 14 | 112 | KEYWRAP (fleet key, per-peer X25519 AEAD) |
+| 15 | 52 + payload, +16 sealed | live video fragment, layout 3 (sender, frame seq, fragment i/n, w, h, total, due TSF, pts; <=1400 B payload); unicast to each peer, broadcast when none is known (0.74.1, docs/MEDIA.md) |
 | 16 | 24 / 40 sealed | oracle rung (anchor byte, step, core h64, soft h16); rx gates obey sizeof - the only law |
+| 33 | 28 +16 sealed | display-mode beacon (sender, mode, seq; deduped) |
 
 Sealed = 16-byte keyed-BLAKE2b tag; unsigned rides a grace warning until
 `secure strict on`.

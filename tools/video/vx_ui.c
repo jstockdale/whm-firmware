@@ -1,0 +1,54 @@
+/* The REAL main/ui.c, unmodified, plus the harness's UI task (see
+ * vx_media.c). hv_ui_loop is NOT ui.c's loop: it keeps what decides what a
+ * panel shows - the mode/pattern state, the real frame wait, the real
+ * present (flip) and the media hooks - and draws every screen and every
+ * other pattern as a one-colour sentinel the driver can name. The release
+ * gate pins ui.c's own loop to the same media lines in the same order. */
+#include "ui.c"
+#include "hv.h"
+
+void hv_ui_loop(void *arg)
+{
+    (void)arg;
+    for (;;) {
+#if !HV_OLD
+        if (s_mode != M_BOOT) whm_media_poll();            /* = ui.c */
+#endif
+        ui_mode_t mode = s_mode;
+        if (mode == M_SCR_AUTO || mode == M_SCR_HOLD) {
+            int64_t tf = ui_frame_wait_div(2);
+            whm_display_fill(HV_SCR_R, (uint8_t)s_screen, HV_SCR_B);
+            ui_present(tf);
+            continue;
+        }
+        if (mode == M_PAT_HOLD && s_pattern == P_MEDIA) {   /* = ui.c */
+            int64_t tf = ui_frame_wait_div(1);
+            whm_media_tick(tf);
+            ui_present(tf);
+#if !HV_OLD
+            whm_media_after_present();
+#endif
+            continue;
+        }
+        int64_t tf = ui_frame_wait_div(1);
+        whm_display_fill(HV_PAT_R, (uint8_t)s_pattern, HV_PAT_B);
+        ui_present(tf);
+    }
+}
+
+int hv_ui_mode(void) { return (int)s_mode; }
+int hv_ui_pattern(void) { return (int)s_pattern; }
+int hv_ui_screen(void) { return (int)s_screen; }
+int hv_ui_is_screens(void) { return s_mode == M_SCR_AUTO || s_mode == M_SCR_HOLD; }
+int hv_ui_pat_media(void) { return s_mode == M_PAT_HOLD && s_pattern == P_MEDIA; }
+int hv_ui_pat_idx(const char *n)
+{
+    for (int i = 0; i < P_COUNT; i++) if (!strcmp(k_pat_names[i], n)) return i;
+    return -1;
+}
+int hv_ui_scr_idx(const char *n)
+{
+    for (int i = 0; i < SCR_COUNT; i++) if (!strcmp(k_scr_names[i], n)) return i;
+    return -1;
+}
+void hv_ui_reset_wander_cache(void) { s_w_loaded = false; s_w_idx = 0; s_w_n = 1; }

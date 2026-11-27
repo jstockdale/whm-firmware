@@ -1,0 +1,580 @@
+/* Video harness - the simulator: one TSF timeline, a cooperative
+ * scheduler for every firmware task, a simulated Wi-Fi, the HUB75 double
+ * buffer, and HTTP/console plumbing. Scenarios live in scen.c.
+ *
+ * Network model (stated, not measured): a station uplink at 54 Mbit/s
+ * with 8 TX buffers (CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM; a full queue
+ * returns ENOMEM, as lwIP does); the AP relays unicast at 54 Mbit/s with
+ * ~100 us per-frame overhead and broadcast at the 6 Mbit/s basic rate,
+ * optionally held until the next DTIM beacon (307.2 ms, random phase) and
+ * then sent back to back; independent per-receiver loss; a 6-deep UDP
+ * mailbox per panel (CONFIG_LWIP_UDP_RECVMBOX_SIZE) and 40 us of rx work
+ * per datagram. Panels' TSFs are identical (hardware-locked to the AP). */
+#define _GNU_SOURCE
+#include <ucontext.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <arpa/inet.h>
+#include "sim.h"
+
+/* ------------------------------------------------------- unit tables */
+#define HV_DECL(ret, name, args) \
+    extern ret u0_##name args __attribute__((weak)); \
+    extern ret u1_##name args __attribute__((weak)); \
+    extern ret u2_##name args __attribute__((weak));
+UFNS(HV_DECL)
+ufn_t U[HV_UNITS];
+static void ufn_setup(void)
+{
+#define HV_SET(ret, name, args) U[0].name = u0_##name; U[1].name = u1_##name; \
+                                U[2].name = u2_##name;
+    UFNS(HV_SET)
+}
+bool ufn_have(int u, const char *what, const void *fp)
+{
+    if (fp) return true;
+    printf("  MISSING in this tree: %s (unit %d) - the feature does not exist\n",
+           what, u);
+    return false;
+}
+
+/* --------------------------------------------------------- the world */
+int64_t g_now;
+int g_nunits;
+const char *k_names[HV_UNITS] = { "One", "Two", "Three" };
+net_cfg_t g_net;
+net_stats_t g_ns;
+int hv_mask_host;
+int hv_unit_down[HV_UNITS];          /* 1: unplugged - nothing in or out */
+shown_log_t g_shown[HV_UNITS];
+t15_t *g_t15;
+int g_nt15;
+static int g_cap15;
+static char g_sdroot[512];
+static int64_t g_boot;
+static uint64_t g_unexp;
+static uint32_t g_rng[HV_UNITS + 1];
+static void (*g_hook)(int u, const char *op);
+#define T0_TSF (7960187LL * 1000000LL)       /* ~92 days of router TSF */
+
+static uint32_t xs(uint32_t *s) { uint32_t x = *s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return *s = x ? x : 1; }
+static double rnd01(void) { return (xs(&g_rng[HV_UNITS]) >> 8) / 16777216.0; }
+
+/* -------------------------------------------------------- scheduler */
+typedef struct task {
+    ucontext_t uc;
+    void *stk;
+    int unit;
+    char name[24];
+    void (*fn)(void *);
+    void *arg;
+    int64_t wake;
+    int st;                        /* 0 runnable at wake, 1 blocked, 2 dead */
+    uint64_t ord;
+    int crit;
+} task_t;
+#define NT_MAX 64
+#define STK (1 << 20)
+static task_t *T[NT_MAX];
+static int NT;
+static ucontext_t g_sched;
+static task_t *g_cur;
+static uint64_t g_ord;
+static int g_main_crit;
+
+static void die(const char *m)
+{
+    printf("HARNESS ABORT: %s (task %s, t=%lld)\n", m,
+           g_cur ? g_cur->name : "-", (long long)g_now);
+    fflush(stdout);
+    _exit(3);
+}
+
+static void tramp(void)
+{
+    task_t *t = g_cur;
+    t->fn(t->arg);
+    t->st = 2;
+    swapcontext(&t->uc, &g_sched);
+}
+
+void *hv_spawn(int u, const char *name, void (*fn)(void *), void *arg)
+{
+    if (NT >= NT_MAX) die("too many tasks");
+    task_t *t = calloc(1, sizeof(*t));
+    t->unit = u;
+    snprintf(t->name, sizeof(t->name), "%s/%s", u >= 0 ? k_names[u] : "drv",
+             name ? name : "?");
+    t->fn = fn;
+    t->arg = arg;
+    t->stk = malloc(STK);
+    getcontext(&t->uc);
+    t->uc.uc_stack.ss_sp = t->stk;
+    t->uc.uc_stack.ss_size = STK;
+    t->uc.uc_link = NULL;
+    makecontext(&t->uc, tramp, 0);
+    t->wake = g_now;
+    t->ord = ++g_ord;
+    T[NT++] = t;
+    return t;
+}
+void sim_spawn(const char *name, void (*fn)(void *), void *arg)
+{
+    hv_spawn(-1, name, fn, arg);
+}
+void *hv_cur_task(void) { return g_cur; }
+const char *sim_cur_name(void) { return g_cur ? g_cur->name : ""; }
+
+static void yield_now(void)
+{
+    if (g_cur->crit) die("a task yielded inside a critical section");
+    g_cur->ord = ++g_ord;
+    swapcontext(&g_cur->uc, &g_sched);
+}
+void hv_sleep(int u, int64_t us)
+{
+    (void)u;
+    if (us < 0) us = 0;
+    if (!g_cur) { g_now += us; return; }        /* direct mode */
+    g_cur->wake = g_now + us;
+    g_cur->st = 0;
+    yield_now();
+}
+void sim_sleep(int64_t us) { hv_sleep(-1, us); }
+static void block(void) { g_cur->st = 1; yield_now(); }
+static void wake(task_t *t)
+{
+    if (t && t->st == 1) { t->st = 0; t->wake = g_now; t->ord = ++g_ord; }
+}
+void hv_crit(int u, int d)
+{
+    (void)u;
+    int *c = g_cur ? &g_cur->crit : &g_main_crit;
+    *c += d;
+    if (*c < 0) die("critical section exited twice");
+}
+
+/* ------------------------------------------------------------ network */
+typedef struct dg { int64_t at; uint64_t ord; int to; uint32_t src; int n; uint8_t b[1600]; } dg_t;
+static dg_t **H;
+static int Hn, Hcap;
+static int dg_lt(dg_t *a, dg_t *b) { return a->at < b->at || (a->at == b->at && a->ord < b->ord); }
+static void hpush(dg_t *d)
+{
+    if (Hn == Hcap) H = realloc(H, sizeof(*H) * (Hcap = Hcap ? Hcap * 2 : 1024));
+    int i = Hn++;
+    H[i] = d;
+    while (i && dg_lt(H[i], H[(i - 1) / 2])) {
+        dg_t *t = H[i]; H[i] = H[(i - 1) / 2]; H[(i - 1) / 2] = t; i = (i - 1) / 2;
+    }
+}
+static dg_t *hpop(void)
+{
+    dg_t *r = H[0];
+    H[0] = H[--Hn];
+    for (int i = 0;;) {
+        int l = 2 * i + 1, m = i;
+        if (l < Hn && dg_lt(H[l], H[m])) m = l;
+        if (l + 1 < Hn && dg_lt(H[l + 1], H[m])) m = l + 1;
+        if (m == i) break;
+        dg_t *t = H[i]; H[i] = H[m]; H[m] = t; i = m;
+    }
+    return r;
+}
+#define MBOX 6
+#define RX_COST_US 40
+static dg_t *g_mbox[HV_UNITS][MBOX];
+static int g_mbn[HV_UNITS], g_mbh[HV_UNITS];
+static task_t *g_rxw[HV_UNITS];
+static int64_t g_txq[HV_UNITS][8];
+static int64_t g_txfree[HV_UNITS], g_apu, g_apb, g_dtim_phase;
+
+uint32_t hv_ip(int u) { return htonl(0xC0A8010Au + (uint32_t)u); }
+uint32_t sim_ip(int u) { return hv_ip(u); }
+static int unit_of_ip(uint32_t ip)
+{
+    for (int v = 0; v < g_nunits; v++) if (hv_ip(v) == ip) return v;
+    return -1;
+}
+static void push_dg(int to, uint32_t src, const void *b, int n, int64_t at)
+{
+    dg_t *d = malloc(sizeof(*d));
+    d->at = at; d->ord = ++g_ord; d->to = to; d->src = src;
+    d->n = n > 1600 ? 1600 : n;
+    memcpy(d->b, b, (size_t)d->n);
+    hpush(d);
+}
+static int64_t air(int n, int mbps, int ovh) { return ovh + ((int64_t)(n + 40) * 8) / mbps; }
+static void tap15(const uint8_t *b, size_t n)
+{
+    if (n < 52 || b[5] != 15 || b[6] != 3) return;
+    uint32_t seq; int64_t due; uint16_t w, h; uint32_t tot;
+    memcpy(&seq, b + 24, 4); memcpy(&w, b + 32, 2); memcpy(&h, b + 34, 2);
+    memcpy(&tot, b + 36, 4); memcpy(&due, b + 40, 8);
+    if (g_nt15 && g_t15[g_nt15 - 1].seq == seq) return;
+    for (int i = g_nt15 - 1; i >= 0 && i >= g_nt15 - 8; i--) if (g_t15[i].seq == seq) return;
+    if (g_nt15 == g_cap15) g_t15 = realloc(g_t15, sizeof(*g_t15) * (g_cap15 = g_cap15 ? g_cap15 * 2 : 256));
+    g_t15[g_nt15++] = (t15_t){ seq, due, w, h, tot };
+}
+int hv_sendto(int u, const void *b, size_t n, uint32_t ip, uint16_t port)
+{
+    g_ns.sent++;
+    const uint8_t *p = b;
+    if (port != 7777 || n < 6 || hv_unit_down[u]) return (int)n;
+    if (ip == htonl(INADDR_LOOPBACK)) { push_dg(u, ip, b, (int)n, g_now); return (int)n; }
+    int q = 0;
+    for (int i = 0; i < 8; i++) if (g_txq[u][i] > g_now) q++;
+    if (q >= 8) { g_ns.enomem++; errno = ENOMEM; return -1; }
+    int64_t st = g_txfree[u] > g_now ? g_txfree[u] : g_now;
+    g_txfree[u] = st + air((int)n, 54, 100);
+    for (int i = 0; i < 8; i++) if (g_txq[u][i] <= g_now) { g_txq[u][i] = g_txfree[u]; break; }
+    int64_t done = g_txfree[u];
+    if (p[5] == 15) { g_ns.t15++; tap15(p, n); }
+    int64_t extra_cmd = 0;
+    if (ip == 0xFFFFFFFFu) {
+        g_ns.bcast++;
+        if (p[5] == 15) g_ns.t15_bcast++;
+        int64_t rel = done;
+        if (g_net.dtim) {
+            int64_t k = (done - g_dtim_phase + 307200 - 1) / 307200;
+            rel = g_dtim_phase + k * 307200;
+        }
+        int64_t bs = rel > g_apb ? rel : g_apb;
+        g_apb = bs + air((int)n, 6, 50);
+        for (int v = 0; v < g_nunits; v++) {
+            if (rnd01() < g_net.loss_b) { g_ns.lost++; continue; }
+            extra_cmd = p[5] == 3 ? g_net.cmd_delay_us[v] : 0;
+            push_dg(v, hv_ip(u), b, (int)n, g_apb + 30 + extra_cmd);
+        }
+        return (int)n;
+    }
+    int v = unit_of_ip(ip);
+    if (v < 0) { g_ns.to_stranger++; return (int)n; }
+    g_ns.ucast++;
+    int64_t us = done > g_apu ? done : g_apu;
+    g_apu = us + air((int)n, 54, 100);
+    if (rnd01() < g_net.loss_u) { g_ns.lost++; return (int)n; }
+    extra_cmd = p[5] == 3 ? g_net.cmd_delay_us[v] : 0;
+    push_dg(v, hv_ip(u), b, (int)n, g_apu + 30 + extra_cmd);
+    return (int)n;
+}
+void sim_inject(int to, uint32_t src, const void *b, int n) { push_dg(to, src, b, n, g_now); }
+static int64_t net_next(void) { return Hn ? H[0]->at : INT64_MAX; }
+static void net_deliver(void)
+{
+    dg_t *d = hpop();
+    int u = d->to;
+    if (u < 0 || u >= g_nunits || hv_unit_down[u]) { free(d); return; }
+    if (g_mbn[u] == MBOX) { g_ns.mbox_drop++; free(d); return; }
+    g_mbox[u][(g_mbh[u] + g_mbn[u]++) % MBOX] = d;
+    g_ns.delivered++;
+    wake(g_rxw[u]);
+}
+int hv_recvfrom(int u, void *b, size_t n, uint32_t *src)
+{
+    while (!g_mbn[u]) {
+        if (!g_cur) return -1;
+        g_rxw[u] = g_cur;
+        block();
+        g_rxw[u] = NULL;
+    }
+    dg_t *d = g_mbox[u][g_mbh[u]];
+    g_mbh[u] = (g_mbh[u] + 1) % MBOX;
+    g_mbn[u]--;
+    int c = d->n < (int)n ? d->n : (int)n;
+    memcpy(b, d->b, (size_t)c);
+    *src = d->src;
+    free(d);
+    hv_sleep(u, RX_COST_US);
+    return c;
+}
+
+/* --------------------------------------------------------- the clocks */
+int64_t sim_tsf(int u)
+{
+    (void)u;
+    if (g_net.tsf_jump_at && g_now >= g_net.tsf_jump_at) return g_now - g_net.tsf_jump_by;
+    return g_now;
+}
+int64_t hv_tsf(int u) { return sim_tsf(u); }
+int64_t hv_uptime(int u) { return g_now - g_boot + 1000000 + (int64_t)u * 1234; }
+int64_t hv_wall_us(int u) { (void)u; return 1764000000LL * 1000000LL + (g_now - T0_TSF); }
+uint32_t hv_rand(int u) { return xs(&g_rng[u < 0 ? HV_UNITS : u]); }
+
+void sim_run(int64_t until)
+{
+    for (;;) {
+        task_t *b = NULL;
+        for (int i = 0; i < NT; i++) {
+            task_t *t = T[i];
+            if (t->st) continue;
+            if (!b || t->wake < b->wake || (t->wake == b->wake && t->ord < b->ord)) b = t;
+        }
+        int64_t nd = net_next(), tb = b ? b->wake : INT64_MAX;
+        int64_t nx = nd < tb ? nd : tb;
+        if (nx > until) { if (until > g_now) g_now = until; return; }
+        if (nd <= tb) { if (nd > g_now) g_now = nd; net_deliver(); continue; }
+        if (tb > g_now) g_now = tb;
+        g_cur = b;
+        swapcontext(&g_sched, &b->uc);
+        g_cur = NULL;
+    }
+}
+void sim_run_for(int64_t us) { sim_run(g_now + us); }
+bool sim_run_until(bool (*cond)(void), int64_t tmo)
+{
+    int64_t end = g_now + tmo;
+    while (g_now < end) {
+        if (cond()) return true;
+        sim_run(g_now + 10000);
+    }
+    return cond();
+}
+
+/* --------------------------------------------------- display + classes */
+static uint8_t g_fb[HV_UNITS][2][12288];
+static int g_bk[HV_UNITS] = { 1, 1, 1 };
+uint64_t fnv64(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ULL;
+    return h;
+}
+#define CT_BITS 17
+static struct { uint64_t k; int id, strip; } g_ct[1 << CT_BITS];
+void cls_reset(void) { memset(g_ct, 0, sizeof(g_ct)); }
+void cls_add(const uint8_t *crop, int id, int strip)
+{
+    uint64_t k = fnv64(crop, 12288) | 1;
+    for (uint32_t i = (uint32_t)k & ((1 << CT_BITS) - 1);; i = (i + 1) & ((1 << CT_BITS) - 1))
+        if (!g_ct[i].k || g_ct[i].k == k) { g_ct[i].k = k; g_ct[i].id = id; g_ct[i].strip = strip; return; }
+}
+int cls_of(const uint8_t *fb, int *strip)
+{
+    *strip = -1;
+    bool uni = true;
+    for (int i = 3; i < 12288 && uni; i += 3)
+        uni = fb[i] == fb[0] && fb[i + 1] == fb[1] && fb[i + 2] == fb[2];
+    if (uni) {
+        if (!fb[0] && !fb[1] && !fb[2]) return CL_BLACK;
+        if (fb[0] == HV_SCR_R && fb[2] == HV_SCR_B) return CL_SCREEN - fb[1];
+        if (fb[0] == HV_PAT_R && fb[2] == HV_PAT_B) return CL_PATTERN - fb[1];
+    }
+    uint64_t k = fnv64(fb, 12288) | 1;
+    for (uint32_t i = (uint32_t)k & ((1 << CT_BITS) - 1); g_ct[i].k; i = (i + 1) & ((1 << CT_BITS) - 1))
+        if (g_ct[i].k == k) { *strip = g_ct[i].strip; return g_ct[i].id; }
+    return CL_GARBAGE;
+}
+uint8_t *hv_back(int u) { return g_fb[u][g_bk[u]]; }
+void hv_flip(int u)
+{
+    g_bk[u] ^= 1;
+    shown_log_t *L = &g_shown[u];
+    if (L->n == L->cap) L->v = realloc(L->v, sizeof(*L->v) * (L->cap = L->cap ? L->cap * 2 : 4096));
+    int strip;
+    int c = cls_of(g_fb[u][g_bk[u] ^ 1], &strip);
+    L->v[L->n++] = (shown_t){ sim_tsf(u), c, strip };
+}
+
+/* -------------------------------------------------------- logs, misc */
+static char *g_log[HV_UNITS];
+static size_t g_logn[HV_UNITS], g_logc[HV_UNITS];
+void hv_log(int u, const char *s)
+{
+    if (u < 0 || u >= HV_UNITS) { fputs(s, stdout); return; }
+    size_t l = strlen(s);
+    if (g_logn[u] + l + 1 > g_logc[u]) g_log[u] = realloc(g_log[u], g_logc[u] = (g_logn[u] + l + 1) * 2);
+    memcpy(g_log[u] + g_logn[u], s, l + 1);
+    g_logn[u] += l;
+    if (getenv("HV_VERBOSE")) printf("[%s %lld] %s%s", k_names[u], (long long)(g_now / 1000),
+                                     s, l && s[l - 1] == '\n' ? "" : "\n");
+}
+const char *sim_log(int u) { return g_log[u] ? g_log[u] : ""; }
+void sim_log_clear(int u) { g_logn[u] = 0; if (g_log[u]) g_log[u][0] = 0; }
+void hv_unexpected(int u, const char *sym)
+{
+    g_unexp++;
+    if (g_unexp < 20) printf("  (unit %d called unstubbed %s)\n", u, sym);
+}
+uint64_t sim_unexpected(void) { return g_unexp; }
+const char *hv_sd_root(int u)
+{
+    static char b[HV_UNITS][600];
+    snprintf(b[u], sizeof(b[u]), "%s/u%d", g_sdroot, u);
+    return b[u];
+}
+void hv_file_hook(int u, const char *op)
+{
+    if (g_cur ? g_cur->crit : g_main_crit) die("file I/O inside a critical section");
+    if (g_hook) g_hook(u, op);
+}
+void sim_set_hook(void (*fn)(int u, const char *op)) { g_hook = fn; }
+
+/* ----------------------------------------------------------- HTTP */
+static hv_dispatch_fn g_disp[HV_UNITS];
+void hv_register_dispatch(int u, hv_dispatch_fn fn) { g_disp[u] = fn; }
+static hv_req_t *g_hq[HV_UNITS][32];
+static int g_hqn[HV_UNITS];
+static task_t *g_hw[HV_UNITS];
+hv_req_t *hv_httpd_wait(int u)
+{
+    while (!g_hqn[u]) { g_hw[u] = g_cur; block(); g_hw[u] = NULL; }
+    hv_req_t *r = g_hq[u][0];
+    memmove(&g_hq[u][0], &g_hq[u][1], sizeof(g_hq[u][0]) * (size_t)--g_hqn[u]);
+    return r;
+}
+void hv_httpd_done(hv_req_t *r) { r->done = true; wake(r->waiter); }
+void hv_resp_append(hv_req_t *r, const void *b, size_t n)
+{
+    if (r->resp_len + n + 1 > r->resp_cap) r->resp = realloc(r->resp, r->resp_cap = (r->resp_len + n + 1) * 2);
+    memcpy(r->resp + r->resp_len, b, n);
+    r->resp_len += n;
+    r->resp[r->resp_len] = 0;
+}
+int sim_http(int u, int method, const char *uri, const uint8_t *body, size_t len,
+             uint32_t client_ip, char *resp, size_t rn)
+{
+    hv_req_t *r = calloc(1, sizeof(*r));
+    r->unit = u; r->method = method;
+    strlcpy(r->uri, uri, sizeof(r->uri));
+    r->body = body; r->body_len = len;
+    r->chunk = 1460;
+    r->client_ip = client_ip;
+    r->waiter = g_cur;
+    if (g_hqn[u] == 32) die("http queue full");
+    g_hq[u][g_hqn[u]++] = r;
+    wake(g_hw[u]);
+    if (g_cur) { while (!r->done) block(); }
+    else {
+        int64_t end = g_now + 30000000;
+        while (!r->done && g_now < end) sim_run(g_now + 1000);
+    }
+    int st = r->done ? r->status : -2;
+    if (resp && rn) {
+        snprintf(resp, rn, "%s", r->resp ? (char *)r->resp : "");
+        size_t l = strlen(resp);
+        while (l && (resp[l - 1] == '\n' || resp[l - 1] == '\r')) resp[--l] = 0;
+    }
+    free(r->resp);
+    free(r);
+    return st;
+}
+static struct { char host[32], path[128]; uint8_t *b; size_t n; } g_fake[16];
+static int g_nfake;
+void sim_fake_server(const char *host, const char *path, const uint8_t *b, size_t n)
+{
+    strlcpy(g_fake[g_nfake].host, host, 32);
+    strlcpy(g_fake[g_nfake].path, path, 128);
+    g_fake[g_nfake].b = malloc(n + 1);
+    memcpy(g_fake[g_nfake].b, b, n);
+    g_fake[g_nfake++].n = n;
+}
+int hv_http_fetch(int u, const char *url, const char *range, hv_req_t *out)
+{
+    (void)u;
+    memset(out, 0, sizeof(*out));
+    const char *h = strstr(url, "://");
+    h = h ? h + 3 : url;
+    const char *sl = strchr(h, '/');
+    char host[64];
+    size_t hl = sl ? (size_t)(sl - h) : strlen(h);
+    if (hl >= sizeof(host)) return -1;
+    memcpy(host, h, hl); host[hl] = 0;
+    char *dot = strstr(host, ".local"); if (dot) *dot = 0;
+    const char *path = sl ? sl : "/";
+    for (int v = 0; v < g_nunits; v++) {
+        if (strcasecmp(host, k_names[v]) || !g_disp[v]) continue;
+        out->unit = v; out->method = 1;
+        strlcpy(out->uri, path, sizeof(out->uri));
+        if (range) strlcpy(out->range, range, sizeof(out->range));
+        g_disp[v](out);
+        return out->status;
+    }
+    for (int i = 0; i < g_nfake; i++) {
+        if (strcasecmp(g_fake[i].host, host) || strcmp(g_fake[i].path, path)) continue;
+        size_t off = 0;
+        if (range && sscanf(range, "bytes=%zu-", &off) == 1 && off < g_fake[i].n) out->status = 206;
+        else { off = 0; out->status = 200; }
+        hv_resp_append(out, g_fake[i].b + off, g_fake[i].n - off);
+        return out->status;
+    }
+    out->status = 404;
+    return 404;
+}
+
+/* -------------------------------------------------------- console */
+static const char *g_cq[HV_UNITS];
+static int g_crc[HV_UNITS];
+static bool g_cdone[HV_UNITS];
+static task_t *g_cw[HV_UNITS], *g_cwait[HV_UNITS];
+const char *hv_console_wait(int u)
+{
+    while (!g_cq[u]) { g_cw[u] = g_cur; block(); g_cw[u] = NULL; }
+    return g_cq[u];
+}
+void hv_console_done(int u, int rc)
+{
+    g_crc[u] = rc; g_cq[u] = NULL; g_cdone[u] = true;
+    wake(g_cwait[u]);
+}
+int sim_console(int u, const char *line)
+{
+    static char buf[HV_UNITS][256];
+    strlcpy(buf[u], line, sizeof(buf[u]));
+    g_cdone[u] = false;
+    g_cq[u] = buf[u];
+    g_cwait[u] = g_cur;
+    wake(g_cw[u]);
+    if (g_cur) { while (!g_cdone[u]) block(); }
+    else { int64_t end = g_now + 30000000; while (!g_cdone[u] && g_now < end) sim_run(g_now + 1000); }
+    g_cwait[u] = NULL;
+    return g_cdone[u] ? g_crc[u] : -99;
+}
+
+/* -------------------------------------------------------- boot */
+static void mkd(const char *p) { mkdir(p, 0777); }
+void sim_reset(int n, const char *sdroot)
+{
+    ufn_setup();
+    g_nunits = n;
+    g_now = T0_TSF;
+    g_boot = g_now;
+    for (int i = 0; i <= HV_UNITS; i++) g_rng[i] = 0x9E3779B9u * (uint32_t)(i + 1) ^ g_net.seed;
+    g_dtim_phase = T0_TSF + (int64_t)(xs(&g_rng[HV_UNITS]) % 307200);
+    snprintf(g_sdroot, sizeof(g_sdroot), "%s", sdroot);
+    mkd(g_sdroot);
+    for (int u = 0; u < n; u++) {
+        char p[700];
+        mkd(hv_sd_root(u));
+        snprintf(p, sizeof(p), "%s/media", hv_sd_root(u));
+        mkd(p);
+    }
+}
+void sim_boot_units(void)
+{
+    for (int u = 0; u < g_nunits; u++) {
+        U[u].hv_unit_init();
+        U[u].whm_settings_set_str("node", k_names[u]);
+        U[u].whm_settings_set_u8("sync_mode", 2);         /* elections */
+        U[u].whm_settings_set_u8("wand_idx", (uint8_t)u);
+        U[u].whm_settings_set_u8("wand_n", (uint8_t)g_nunits);
+        U[u].whm_id_init();
+        U[u].whm_ui_screen_set("home");
+        U[u].whm_http_start();
+        U[u].whm_sync_init();
+        hv_spawn(u, "ui", U[u].hv_ui_loop, NULL);
+        hv_spawn(u, "httpd", U[u].hv_httpd_loop, NULL);
+        hv_spawn(u, "console", U[u].hv_console_loop, NULL);
+        sim_run_for(137000 + 61000 * (int64_t)u);   /* panels never boot together */
+    }
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    return scen_main(argc, argv);
+}

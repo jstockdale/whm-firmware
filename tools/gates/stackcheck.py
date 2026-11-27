@@ -47,8 +47,8 @@ EXTRA = {   # function-pointer edges, from the sources
     "__sfvwrite_r": ["__swrite"],
     "__swrite": ["_write_r"],
     "__sprint_r": ["__sfvwrite_r"],
-    # the console's command table: this gate covers the mp3 verbs
-    "esp_console_run": ["cmd_mp3"],
+    # the console's command table: this gate covers the mp3 and media verbs
+    "esp_console_run": ["cmd_mp3", "cmd_media"],
 }
 DEAD = {"__assert_func", "abort", "esp_system_abort", "panic_abort",
         "esp_panic_handler", "__stack_chk_fail", "_esp_error_check_failed",
