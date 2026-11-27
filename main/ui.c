@@ -5844,19 +5844,21 @@ void whm_ui_music_layout(uint8_t lay, int8_t ovl)
 
 static void music_sync_line(void)
 {
-    bool master, awaiting, locked;
-    int32_t e;
-    float ppm;
-    if (!whm_mp3_show_brief(&master, &awaiting, &locked, &e, &ppm))
-        return;
+    whm_mp3_show_t sh;
+    whm_mp3_show(&sh);
+    if (!sh.active) return;
+    int32_t e = sh.err_us;
+    float ppm = sh.ppm;
     char b[20];
     bool tight = true;
-    if (master) {
+    if (sh.master) {
         snprintf(b, sizeof(b), "M conduct");
-    } else if (awaiting) {
+    } else if (sh.awaiting) {
         snprintf(b, sizeof(b), "S next..");
-    } else if (!locked) {
-        snprintf(b, sizeof(b), "S lock..");
+    } else if (!sh.locked) {
+        /* 0.73.3 (F5): a follower whose beacons STOPPED says so - v4
+           kept a green, stale number on screen while the truth drifted */
+        snprintf(b, sizeof(b), sh.beacons ? "S lost" : "S lock..");
         tight = false;
     } else {
         /* sign printed separately: v3's %+ld of (ms10/10) showed a

@@ -49,6 +49,8 @@ void      whm_mp3_dj_stop(void);
 void      whm_mp3_now_title(char *out, size_t n);
 void      whm_mp3_diag(bool on);
 bool      whm_mp3_dj_active(void);
+/* Mode B follower: true while tuned to a DJ (its name, the stream rate) */
+bool      whm_mp3_b_listening(char *dj, size_t n, uint32_t *rate);
 void      whm_mp3_b_on_pkt(const char *from, uint32_t rate, uint8_t ch,
                            bool playing, const char *title);
 float     whm_mp3_sync_ppm(void);      /* servo rate, +-ppm */

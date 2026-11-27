@@ -36,6 +36,9 @@ void whm_sync_discover_print(void);
 esp_err_t whm_sync_fleet_send(const char *line);
 #define WHM_PLAY_F_STOP   0x01   /* end the show */
 #define WHM_PLAY_F_PAUSE  0x02   /* ...remembering start_us as the spot */
+#define WHM_PLAY_F_NEXT   0x04   /* the conductor's auto-advance: the SAME
+                                    show's next track (a unit that walked
+                                    out stays out) - 0.73.3 */
 esp_err_t whm_sync_play_send(uint8_t flags, int64_t start_tsf,
                              int64_t start_us, const char *name,
                              const char *sha, int shots);

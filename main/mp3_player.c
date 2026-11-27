@@ -134,6 +134,17 @@ static int s_hz = 44100, s_ch = 2;
 #define MA_AWAIT_US      5000000LL   /* follower EOF: wait for next track */
 #define MA_REANNOUNCE_US 5000000LL   /* conductor re-sends the session */
 #define MA_FAST_SKIP     (3 * 1152)  /* header-only skip above this */
+/* 0.73.3 - the adversarial review's safety rails (docs/AUDIT-2026-11-27):
+   a follower whose beacons stop must SAY so; a downbeat further ahead
+   than any real lead is refused; a show whose clock jumps (AP reboot ->
+   TSF restarts; roaming) ENDS, loudly, instead of holding or dropping
+   minutes; a STOP or PAUSE is honoured only while fresh. */
+#define MA_BCN_STALE_US  2000000LL   /* no beacon this long: lock LOST */
+#define MA_AHEAD_MAX_US  2000000LL   /* refuse a downbeat further ahead */
+#define MA_JUMP_BACK_US  1000000LL   /* TSF ran backwards more: jumped */
+#define MA_JUMP_FWD_US  10000000LL   /* ...or forwards between writes */
+#define MA_FAULT_US      2000000.0f  /* |phase| or |error| above: broken */
+#define MA_FRESH_US     10000000LL   /* STOP/PAUSE older/newer: replay */
 
 typedef enum { ENG_OFF, ENG_MASTER, ENG_FOLLOW_A, ENG_FOLLOW_B } eng_mode_t;
 static volatile eng_mode_t s_eng_mode = ENG_OFF;
@@ -145,6 +156,10 @@ typedef struct {
     char    sha[65];
     int64_t epoch;                   /* start_tsf: the downbeat */
     int64_t start_us;                /* track position at the downbeat */
+    bool    cont;                    /* the conductor's auto-advance: its
+                                        packets carry WHM_PLAY_F_NEXT, so
+                                        a unit that walked out of the
+                                        show stays out across tracks */
 } ma_sess_t;
 
 static portMUX_TYPE s_ma_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -152,7 +167,16 @@ static ma_sess_t s_ma;               /* PLAYER TASK ONLY */
 static ma_sess_t s_ma_pub;           /* mirror for other tasks - mux */
 static ma_sess_t s_ma_pend;          /* handover slot - mux */
 static bool s_ma_pend_valid;         /* mux */
-static int64_t s_ma_left_epoch;      /* the show this unit walked out of - mux */
+static struct {                      /* the show this unit walked out of:
+                                        its conductor and the epoch it
+                                        left at. Survives the conductor's
+                                        auto-advance (F_NEXT) and ends at
+                                        that conductor's NEXT explicit
+                                        show or another conductor's - mux */
+    bool valid;
+    char conductor[17];
+    int64_t epoch;
+} s_ma_left;
 static struct { bool valid; char name[64]; int64_t pos_us; }
     s_ma_paused;                     /* fleet pause memory - mux */
 static struct {                      /* newest conductor beacon - mux */
@@ -172,6 +196,9 @@ static struct {                      /* the engine: writer task only */
     float   ema_us, integ;
     int     over_n;
     uint32_t steps;
+    int64_t last_t;                  /* previous measuring instant (TSF) */
+    const char *fault;               /* set by the engine, acted on by the
+                                        player task: the show must end */
 } s_e;
 static int64_t (*s_due_fn)(int64_t now);   /* Mode B: marker-derived */
 static int64_t bf_due(int64_t now);        /* Mode B, defined below */
@@ -221,6 +248,19 @@ static int eng_emit(const int16_t *pcm, int n);          /* below */
 #define DJ_SPAN      4800                 /* samples per marker block */
 #define DJ_RING_S    (48000 * 2 / 3)      /* ~660ms tee ring */
 #define BF_RING_S    (48000 / 2)          /* follower: 500ms */
+#define BF_CHUNK     576                  /* pump write, stereo frames */
+/* PSRAM task stacks, in bytes. THE STACK SCAR (0.73.3): all three ran
+   4096, and bf_pump kept a 2,304 B sample buffer ON its stack - a
+   2,352 B frame before its first call. Any printf the engine reached
+   (a servo step, a resync, the [A] ledger) adds 1.7-2.7 KB of newlib
+   vfprintf: 5,024 B worst case on a 4,096 B stack, measured from the
+   compiled code. Every DJ follower that stepped overran into the PSRAM
+   below its stack and rebooted. The buffer lives with the ring now,
+   and tools/gates/stackcheck.py holds every mp3 task to its stack. */
+#define BF_PUMP_STACK  8192
+#define BF_CLI_STACK   6144
+#define DJ_SRV_STACK   6144
+#define MP3_TASK_STACK 20480
 
 static struct {
     volatile bool on;
@@ -230,15 +270,32 @@ static struct {
     TaskHandle_t srv;
 } s_dj;
 
+/* Mode B follower. ONE OWNER of the speaker and the engine at a time
+   (0.73.3): a stream tunes in only while the player is idle, and the
+   player takes both back (bf_preempt) before it opens anything. Before,
+   either side could open over the other - two writers on one engine,
+   racing the stager's memmove - and the pump closed the speaker on its
+   way out whoever had opened it. */
 static struct {
     volatile bool on;
-    int16_t *ring;
-    volatile int64_t widx, ridx;          /* absolute sample indices */
-    volatile int64_t ref_tsf, ref_idx;    /* latest marker pair */
-    uint32_t rate;
+    int16_t *ring;                        /* PSRAM, BF_RING_S stereo frames */
+    int16_t *pcm;                         /* PSRAM, BF_CHUNK frames: the
+                                             pump's buffer, OFF its stack */
+    int64_t widx;                         /* absolute index; widx, ref_*  */
+    int64_t ref_tsf, ref_idx;             /* and rate under s_bf_mux: 64-  */
+    uint32_t rate;                        /* bit pairs tear across tasks   */
+    int64_t ridx;                         /* pump only */
+    char dj[17];                          /* who this unit is tuned to */
+    char left[17];                        /* walked out of this DJ's set */
     char host[36], title[64];
-    TaskHandle_t cli, pump;
+    volatile bool cli_live, pump_live;    /* set before create, cleared by
+                                             the task itself at exit: never
+                                             a task handle, which
+                                             xTaskCreateWithCaps writes
+                                             AFTER the task may have run
+                                             and gone */
 } s_bf;
+static portMUX_TYPE s_bf_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void dj_tee(const int16_t *pcm, int frames)
 {
@@ -269,6 +326,7 @@ static void dj_server_task(void *arg)
     int16_t *blk = heap_caps_malloc(24 + (size_t)DJ_SPAN * 4,
                                     MALLOC_CAP_SPIRAM);
     printf("dj: stream server on :%d\n", DJ_PORT);
+    int64_t last_ann = 0;
     while (s_dj.on) {
         fd_set rf;
         FD_ZERO(&rf);
@@ -287,13 +345,21 @@ static void dj_server_task(void *arg)
             }
             if (fd >= 0) close(fd);
         }
-        static int reann = 0;
-        if (++reann >= 100) {             /* ~2s: late joiners tune in */
-            reann = 0;
+        /* ANNOUNCE ONCE THE TEE IS LIVE (0.73.3): the track is open, so
+           s_hz and the title are THIS track's; then every 2 s for late
+           joiners. Until 0.73.2 the console announced first, before the
+           track had opened - rate hard-coded 48000, the PREVIOUS title -
+           and a follower tunes on the first announce it hears: a 44.1 kHz
+           track played 8.8% fast, starved, and stepped the servo. */
+        int64_t nu = esp_timer_get_time();
+        if (s_dj.widx > 0 && s_hz > 0 &&
+            (!last_ann || nu - last_ann >= 2000000)) {
+            last_ann = nu;
             char t2[64];
             whm_mp3_now_title(t2, sizeof(t2));
             whm_sync_djb_send(true, (uint32_t)s_hz, 2, t2);
         }
+        if (s_hz <= 0) continue;          /* the marker math divides by it */
         for (int i = 0; i < 3; i++) {
             if (cl[i].fd < 0) continue;
             if (s_dj.widx - cl[i].cur < DJ_SPAN) continue;
@@ -307,7 +373,10 @@ static void dj_server_task(void *arg)
                     (int64_t)s_hz;
             memcpy(hb + 4, &mtsf, 8);
             memcpy(hb + 12, &cl[i].cur, 8);
-            memset(hb + 20, 0, 4);
+            uint32_t hz = (uint32_t)s_hz;     /* the STREAM carries its rate
+                                                 (bytes 20-23, zero before
+                                                 0.73.3) */
+            memcpy(hb + 20, &hz, 4);
             for (int k = 0; k < DJ_SPAN; k++) {
                 int64_t p = (cl[i].cur + k) % DJ_RING_S;
                 blk[12 + 2 * k] = s_dj.ring[2 * p];
@@ -332,8 +401,14 @@ static void dj_server_task(void *arg)
 
 static int64_t bf_due(int64_t now)
 {
-    return s_bf.ref_idx +
-           (now - s_bf.ref_tsf) * (int64_t)s_bf.rate / 1000000LL;
+    int64_t rt, ri;
+    uint32_t rate;
+    portENTER_CRITICAL(&s_bf_mux);
+    rt = s_bf.ref_tsf;
+    ri = s_bf.ref_idx;
+    rate = s_bf.rate;
+    portEXIT_CRITICAL(&s_bf_mux);
+    return ri + (now - rt) * (int64_t)rate / 1000000LL;
 }
 
 static bool rd_full(int fd, uint8_t *b, int n)
@@ -367,9 +442,14 @@ static void bf_client_task(void *arg)
     if (fd < 0) {
         printf("mode B: connect to %s:%d failed\n", s_bf.host, DJ_PORT);
         s_bf.on = false;
+        s_bf.cli_live = false;
         vTaskDelete(NULL);
         return;
     }
+    /* a DJ that goes silent ends the set: this task must never hang in
+       recv, or the next tune-in would wait on it forever */
+    struct timeval rto = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
     printf("mode B: tuned to %s ('%s')\n", s_bf.host, s_bf.title);
     uint8_t hdr[24];
     int16_t *pl = heap_caps_malloc((size_t)DJ_SPAN * 4,
@@ -378,49 +458,82 @@ static void bf_client_task(void *arg)
         if (!rd_full(fd, hdr, 24)) break;
         if (memcmp(hdr, "WHMT", 4) != 0) break;
         int64_t mtsf, midx;
+        uint32_t hz;
         memcpy(&mtsf, hdr + 4, 8);
         memcpy(&midx, hdr + 12, 8);
+        memcpy(&hz, hdr + 20, 4);         /* 0 from a pre-0.73.3 DJ */
         if (!rd_full(fd, (uint8_t *)pl, DJ_SPAN * 4)) break;
-        s_bf.ref_tsf = mtsf;
-        s_bf.ref_idx = midx;
+        if (midx < 0) break;              /* never index the ring negative */
         for (int k = 0; k < DJ_SPAN; k++) {
             int64_t p = (midx + k) % BF_RING_S;
             s_bf.ring[2 * p] = pl[2 * k];
             s_bf.ring[2 * p + 1] = pl[2 * k + 1];
         }
+        portENTER_CRITICAL(&s_bf_mux);    /* publish AFTER the samples land */
+        s_bf.ref_tsf = mtsf;
+        s_bf.ref_idx = midx;
         s_bf.widx = midx + DJ_SPAN;
+        if (hz >= 8000 && hz <= 96000) s_bf.rate = hz;
+        portEXIT_CRITICAL(&s_bf_mux);
     }
     close(fd);
     free(pl);
-    printf("mode B: stream ended\n");
+    printf("mode B: stream from %s ended\n", s_bf.dj);
     s_bf.on = false;
+    s_bf.cli_live = false;
     vTaskDelete(NULL);
 }
 
 static void bf_pump_task(void *arg)
 {
     (void)arg;
-    while (s_bf.on && s_bf.widx - s_bf.ridx <
-                          (int64_t)s_bf.rate * 150 / 1000) {
-        vTaskDelay(pdMS_TO_TICKS(10));   /* prime ~150ms */
-    }
-    if (s_bf.on) {
-        whm_audio_spk_open((int)s_bf.rate, 2, whm_audio_sys_vol());
-        s_hz = (int)s_bf.rate;
-        s_bf.ridx = s_bf.widx - (int64_t)s_bf.rate * 150 / 1000;
+    while (s_bf.on) {                     /* one pass per stream rate */
+        uint32_t rate = 0;
+        int64_t w = 0;
+        while (s_bf.on) {                 /* the first block (~150 ms) */
+            portENTER_CRITICAL(&s_bf_mux);
+            w = s_bf.widx;
+            rate = s_bf.rate;
+            portEXIT_CRITICAL(&s_bf_mux);
+            if (w >= (int64_t)rate * 150 / 1000) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (!s_bf.on) break;
+        if (whm_audio_spk_open(rate, 2, s_vol) != ESP_OK) {
+            whm_lts(); printf("mode B: speaker busy - not tuning in to %s\n",
+                              s_bf.dj);
+            s_bf.on = false;              /* never write to, or close, a
+                                             speaker this task didn't open */
+            break;
+        }
+        s_hz = (int)rate;
+        s_bf.ridx = w - (int64_t)rate * 150 / 1000;
         eng_reset(ENG_FOLLOW_B);          /* engine v4: closed loop */
         s_e.content = s_bf.ridx;          /* the stream's own index */
         s_e.armed = true;
         s_e.waited = true;
         s_e.servo_at = whm_wifi_tsf_now() + MA_SERVO_AT_US;
         s_due_fn = bf_due;
-        printf("mode B: locked, playing\n");
-    }
-    int16_t buf[576 * 2];
-    while (s_bf.on) {
-        int64_t avail = s_bf.widx - s_bf.ridx;
-        int want = avail > 576 ? 576 : (int)avail;
-        if (want <= 0) {                  /* underrun: silence that is NOT
+        whm_lts(); printf("mode B: locked to %s at %u Hz, playing\n",
+                          s_bf.dj, (unsigned)rate);
+        while (s_bf.on) {
+            uint32_t r2;
+            portENTER_CRITICAL(&s_bf_mux);
+            w = s_bf.widx;
+            r2 = s_bf.rate;
+            portEXIT_CRITICAL(&s_bf_mux);
+            if (r2 != rate) {             /* the DJ's next track: re-lock */
+                whm_lts(); printf("mode B: %s now %u Hz - re-locking\n",
+                                  s_bf.dj, (unsigned)r2);
+                break;
+            }
+            int64_t avail = w - s_bf.ridx;
+            if (avail > BF_RING_S - DJ_SPAN) {   /* lapped by the client */
+                s_bf.ridx = w - (int64_t)rate * 150 / 1000;
+                avail = w - s_bf.ridx;
+            }
+            int want = avail > BF_CHUNK ? BF_CHUNK : (int)avail;
+            if (want <= 0) {              /* underrun: silence that is NOT
                                              stream content - v3 fed it to
                                              the engine as 192 phantom
                                              samples per gap. Through the
@@ -431,20 +544,34 @@ static void bf_pump_task(void *arg)
                                              for good - law 3a's premise -
                                              a fixed bias of up to 5 ms
                                              after the first underrun. */
-            eng_emit(NULL, 192);
-            continue;
+                eng_emit(NULL, 192);
+            } else {
+                for (int k = 0; k < want; k++) {
+                    int64_t p = (s_bf.ridx + k) % BF_RING_S;
+                    s_bf.pcm[2 * k] = s_bf.ring[2 * p];
+                    s_bf.pcm[2 * k + 1] = s_bf.ring[2 * p + 1];
+                }
+                s_bf.ridx += want;
+                eng_write(s_bf.pcm, want);
+            }
+            if (s_e.fault) {              /* the engine lost the stream's
+                                             clock: end, never spin */
+                whm_lts(); printf("mode B: %s - leaving %s's stream\n",
+                                  s_e.fault, s_bf.dj);
+                s_bf.on = false;
+            }
+            if (!whm_audio_spk_busy()) {  /* closed under us: never spin a
+                                             prio-7 loop on failing writes */
+                whm_lts(); printf("mode B: speaker taken - leaving %s's "
+                                  "stream\n", s_bf.dj);
+                s_bf.on = false;
+            }
         }
-        for (int k = 0; k < want; k++) {
-            int64_t p = (s_bf.ridx + k) % BF_RING_S;
-            buf[2 * k] = s_bf.ring[2 * p];
-            buf[2 * k + 1] = s_bf.ring[2 * p + 1];
-        }
-        s_bf.ridx += want;
-        eng_write(buf, want);
+        s_eng_mode = ENG_OFF;
+        s_due_fn = NULL;
+        whm_audio_spk_close();            /* ours: opened above */
     }
-    s_eng_mode = ENG_OFF;
-    s_due_fn = NULL;
-    whm_audio_spk_close();
+    s_bf.pump_live = false;               /* bf_preempt waits on this */
     vTaskDelete(NULL);
 }
 
@@ -452,28 +579,110 @@ void whm_mp3_b_on_pkt(const char *from, uint32_t rate, uint8_t ch,
                       bool playing, const char *title)
 {
     (void)ch;
+    char who[17];
+    strlcpy(who, from, sizeof(who));
     if (!playing) {
-        if (s_bf.on) printf("mode B: dj stopped\n");
-        s_bf.on = false;
+        bool mine;
+        portENTER_CRITICAL(&s_bf_mux);
+        if (strncasecmp(s_bf.left, who, 16) == 0)
+            s_bf.left[0] = 0;             /* this DJ's NEXT set re-tunes us */
+        mine = s_bf.on && strncasecmp(s_bf.dj, who, 16) == 0;
+        portEXIT_CRITICAL(&s_bf_mux);
+        if (mine) {
+            printf("mode B: %s stopped\n", who);
+            s_bf.on = false;
+        }
         return;
     }
-    if (s_bf.on || s_dj.on) return;       /* already tuned / I'm the dj */
-    if (!s_bf.ring) {
+    if (s_dj.on) return;                  /* I'm a DJ myself */
+    if (s_bf.on || s_bf.cli_live || s_bf.pump_live)
+        return;                           /* tuned - or the last set's
+                                             tasks are still leaving */
+    bool walked, show;
+    portENTER_CRITICAL(&s_bf_mux);
+    walked = s_bf.left[0] && strncasecmp(s_bf.left, who, 16) == 0;
+    portEXIT_CRITICAL(&s_bf_mux);
+    if (walked) return;                   /* a local verb took this unit
+                                             out of this set (bf_preempt) */
+    portENTER_CRITICAL(&s_ma_mux);
+    show = s_ma_pub.active;
+    portEXIT_CRITICAL(&s_ma_mux);
+    if (s_state != WHM_MP3_STOPPED || show || whm_audio_spk_busy()) {
+        static int64_t last;              /* busy: the player owns the
+                                             speaker - never open over it */
+        int64_t nu = esp_timer_get_time();
+        if (!last || nu - last > 30000000) {
+            last = nu;
+            printf("mode B: %s is on air - this unit is busy "
+                   "('mp3 stop' to listen)\n", who);
+        }
+        return;
+    }
+    if (!s_bf.ring)
         s_bf.ring = heap_caps_malloc((size_t)BF_RING_S * 4,
                                      MALLOC_CAP_SPIRAM);
-        if (!s_bf.ring) return;
-    }
-    snprintf(s_bf.host, sizeof(s_bf.host), "%s.local", from);
+    if (!s_bf.pcm)
+        s_bf.pcm = heap_caps_malloc((size_t)BF_CHUNK * 2 * sizeof(int16_t),
+                                    MALLOC_CAP_SPIRAM);
+    if (!s_bf.ring || !s_bf.pcm) return;
+    portENTER_CRITICAL(&s_bf_mux);
+    strlcpy(s_bf.dj, who, sizeof(s_bf.dj));
+    s_bf.widx = 0;
+    s_bf.ref_tsf = 0;
+    s_bf.ref_idx = 0;
+    s_bf.rate = rate ? rate : 48000;      /* until the stream's header says */
+    portEXIT_CRITICAL(&s_bf_mux);
+    s_bf.ridx = 0;
+    snprintf(s_bf.host, sizeof(s_bf.host), "%s.local", who);
     strlcpy(s_bf.title, title, sizeof(s_bf.title));
-    s_bf.rate = rate ? rate : 48000;
-    s_bf.widx = s_bf.ridx = 0;
     s_bf.on = true;
-    /* RAM AUDIT w1: PSRAM stack - UDP client, no flash ops */
-    xTaskCreateWithCaps(bf_client_task, "bf_cli", 4096, NULL, 6,
-                        &s_bf.cli, MALLOC_CAP_SPIRAM);
-    /* RAM AUDIT w1: PSRAM stack - UDP pump, no flash ops */
-    xTaskCreateWithCaps(bf_pump_task, "bf_pump", 4096, NULL, 7,
-                        &s_bf.pump, MALLOC_CAP_SPIRAM);
+    s_bf.cli_live = true;
+    s_bf.pump_live = true;
+    /* RAM AUDIT w1: PSRAM stacks - TCP client and pump, no flash ops
+       (settings reads ride the broker). Sizes: see BF_PUMP_STACK. */
+    if (xTaskCreateWithCaps(bf_client_task, "bf_cli", BF_CLI_STACK, NULL, 6,
+                            NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_bf.cli_live = false;
+        s_bf.on = false;
+    }
+    if (xTaskCreateWithCaps(bf_pump_task, "bf_pump", BF_PUMP_STACK, NULL, 7,
+                            NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_bf.pump_live = false;
+        s_bf.on = false;
+    }
+}
+
+/* player task: the speaker and the engine come back BEFORE the player
+   opens a track, starts a show, or stops - and the pump has closed its
+   speaker before this returns. A unit taken off a DJ's set this way
+   stays off it until that DJ stops (like a Mode A walk-out). */
+static void bf_preempt(void)
+{
+    if (!s_bf.on && !s_bf.pump_live) return;
+    bool was = s_bf.on;
+    s_bf.on = false;
+    for (int i = 0; s_bf.pump_live && i < 100; i++)
+        vTaskDelay(1);                    /* <= 1 s; a write is ~5 ms */
+    if (s_bf.pump_live) {
+        whm_lts(); printf("mode B: pump still running after 1 s\n");
+    }
+    if (was) {
+        portENTER_CRITICAL(&s_bf_mux);
+        strlcpy(s_bf.left, s_bf.dj, sizeof(s_bf.left));
+        portEXIT_CRITICAL(&s_bf_mux);
+        whm_lts(); printf("mode B: left %s's stream - back when it "
+                          "restarts\n", s_bf.left);
+    }
+}
+
+bool whm_mp3_b_listening(char *dj, size_t n, uint32_t *rate)
+{
+    if (!s_bf.on) return false;
+    portENTER_CRITICAL(&s_bf_mux);
+    if (dj) strlcpy(dj, s_bf.dj, n);
+    if (rate) *rate = s_bf.rate;
+    portEXIT_CRITICAL(&s_bf_mux);
+    return true;
 }
 
 void whm_mp3_now_title(char *out, size_t n)
@@ -500,7 +709,7 @@ esp_err_t whm_mp3_dj_start(int n)
     s_dj.widx = 0;
     s_dj.on = true;
     /* RAM AUDIT w1: PSRAM stack - media logic, broker-mediated */
-    xTaskCreateWithCaps(dj_server_task, "dj_srv", 4096, NULL, 6,
+    xTaskCreateWithCaps(dj_server_task, "dj_srv", DJ_SRV_STACK, NULL, 6,
                         &s_dj.srv, MALLOC_CAP_SPIRAM);
     whm_mp3_play(n);
     return ESP_OK;
@@ -623,17 +832,46 @@ static bool eng_ref_due(int64_t t, int64_t *due)
         *due = s_due_fn(t);
         return true;
     }
-    int64_t ep;
+    int64_t ep, rx;
     int32_t ph;
     uint32_t nb;
     portENTER_CRITICAL(&s_ma_mux);
     ep = s_bcn.epoch;
     ph = s_bcn.phase_us;
     nb = s_bcn.n;
+    rx = s_bcn.rx_us;
     portEXIT_CRITICAL(&s_ma_mux);
     if (!nb || ep != s_ma.epoch) return false;
+    if (esp_timer_get_time() - rx > MA_BCN_STALE_US) {
+        /* STALE (0.73.3): v4 kept steering to - and SHOWING - the last
+           beacon forever: 120 s of loss at +50 ppm left a true 6 ms behind
+           a green ~0 on screen. Lost now: the servo holds its last ppm
+           (the crystal estimate), integrates and steps nothing, and the
+           screen says so until a beacon lands. */
+        if (s_locked) {
+            s_locked = false;
+            whm_lts(); printf("[modeA] lost %s's beacon - holding %+.0f ppm\n",
+                              s_ma.master_name, (double)s_rs_ppm);
+        }
+        return false;
+    }
     *due = s_e.base + ((int64_t)ph + (t - s_ma.epoch)) * s_hz / 1000000LL;
     return true;
+}
+
+/* measuring instants are ~5-26 ms apart: a TSF jump is unmistakable.
+   0.73.3 (the review's F4): an AP reboot restarts TSF near 0, a roam
+   swaps clocks. v4 froze its own timers (t < last_*), showed +312 s, or
+   - with a small TSF base - HELD 267 s of silence and then dropped it.
+   The show ends now, saying why; re-anchoring across a jump is future
+   work (docs/AUDIT-2026-11-27.md). */
+static bool eng_clock_jumped(int64_t t)
+{
+    bool j = s_e.last_t && (t < s_e.last_t - MA_JUMP_BACK_US ||
+                            t > s_e.last_t + MA_JUMP_FWD_US);
+    s_e.last_t = t;
+    if (j) s_e.fault = "the show's clock jumped (AP reboot or roam?)";
+    return j;
 }
 
 static void eng_downbeat(void)
@@ -641,6 +879,13 @@ static void eng_downbeat(void)
     int64_t t;
     while ((t = whm_wifi_tsf_now()) > 0 && t < s_ma.epoch) {
         int64_t left = s_ma.epoch - t;
+        if (left > MA_AHEAD_MAX_US) { /* 0.73.3 (F20): a bad epoch or a
+                                         clock jump parked this task here,
+                                         deaf to its own queue */
+            s_e.fault = "the downbeat is too far ahead (clock jump?)";
+            s_e.waited = true;
+            return;
+        }
         if (left > 25000) {           /* sleep the bulk (100 Hz tick)... */
             vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 15000) / 1000)));
         } else {                      /* ...spin the tail. v3 slept
@@ -664,9 +909,13 @@ static void eng_downbeat(void)
 
 static void eng_master_measure(int64_t t)
 {
-    if (t <= 0 || t < s_e.servo_at) return;
+    if (t <= 0 || eng_clock_jumped(t) || t < s_e.servo_at) return;
     eng_ema((float)(((s_e.content - s_stage_n - s_e.base) * 1000000LL) /
                     s_hz - (t - s_ma.epoch)), t);
+    if (s_e.ema_us > MA_FAULT_US || s_e.ema_us < -MA_FAULT_US) {
+        s_e.fault = "the conductor's phase ran away (clock jump?)";
+        return;                       /* and never (int32_t) a wild float */
+    }
     if (t - s_e.last_bcn_tx >= 500000) {
         s_e.last_bcn_tx = t;
         whm_sync_mab_send(s_ma.epoch, t, (int32_t)s_e.ema_us);
@@ -678,15 +927,17 @@ static void eng_master_measure(int64_t t)
                                          hear the show and chase in; one
                                          shot - this task must not sleep
                                          mid-stream */
-        whm_sync_play_send(0, s_ma.epoch, s_ma.start_us, s_ma.name,
-                           s_ma.sha, 1);
+        whm_sync_play_send(s_ma.cont ? WHM_PLAY_F_NEXT : 0, s_ma.epoch,
+                           s_ma.start_us, s_ma.name, s_ma.sha, 1);
     }
     eng_diag(t);
 }
 
 static void eng_follow_measure(int64_t t)
 {
-    if (t <= 0 || t < s_e.servo_at || s_e.drop || s_e.hold) return;
+    if (t <= 0 || eng_clock_jumped(t) || t < s_e.servo_at || s_e.drop ||
+        s_e.hold)
+        return;
     int64_t due;
     if (!eng_ref_due(t, &due)) {
         eng_diag(t);
@@ -701,6 +952,10 @@ static void eng_follow_measure(int64_t t)
     }
     float e = (float)(((s_e.content - s_stage_n - due - s_e.ref_off) *
                        1000000LL) / s_hz);
+    if (e > MA_FAULT_US || e < -MA_FAULT_US) {
+        s_e.fault = "lost the show's clock (error beyond 2 s)";
+        return;                       /* a step is for ms, never minutes */
+    }
     if (!s_locked) {
         s_locked = true;
         if (s_eng_mode == ENG_FOLLOW_A) {
@@ -753,6 +1008,7 @@ static void eng_write(const int16_t *out, int frames)
         whm_audio_spk_write(out, (size_t)frames * 2 * sizeof(int16_t));
         return;
     }
+    if (s_e.fault) return;            /* the owner task ends the show */
     if (!s_e.armed) {                 /* hz is only known now */
         s_e.armed = true;
         s_e.base = s_ma.start_us * s_hz / 1000000LL;
@@ -778,6 +1034,7 @@ static void eng_write(const int16_t *out, int frames)
         }
         if (s_e.waited) break;
         eng_downbeat();
+        if (s_e.fault) return;
     }
     if (s_e.hold > 0) {               /* law 2: insert silence (through
                                          the stager: whole descriptors,
@@ -1203,6 +1460,8 @@ static void art_load(const track_t *t, const char *path)
 
 static void track_close(void)
 {
+    bf_preempt();                     /* a DJ stream gives the speaker back
+                                         first - never two owners */
     if (s_f) { fclose(s_f); s_f = NULL; }
     whm_audio_spk_close();
 }
@@ -1297,6 +1556,8 @@ static bool pump(void)
         }
         return true;
     }
+    memset(&fi, 0, sizeof(fi));           /* hz != 0 below <=> THIS call
+                                             found a frame header */
     int samples = mp3dec_decode_frame(&s_dec, s_in, s_in_len, s_pcm, &fi);
     if (fi.frame_bytes <= 0) return !s_in_eof;
     memmove(s_in, s_in + fi.frame_bytes, s_in_len - fi.frame_bytes);
@@ -1313,6 +1574,21 @@ static bool pump(void)
         }
         dj_tee(out, samples);
         eng_write(out, samples);
+    } else if (fi.hz > 0 && s_eng_mode != ENG_OFF && s_e.armed) {
+        /* LAW 1 AT THE SEAM (0.73.3 - found by the adversarial review,
+           reproduced on real LAME files): a REAL frame that decoded to
+           nothing - its bit reservoir was skipped header-only by the
+           chase/pre-roll above, or its data was corrupt - still spent
+           its samples of the stream's timeline. v4 consumed it
+           uncounted: content fell a frame behind per such frame, and a
+           late joiner played 26-78 ms AHEAD of what its own counter and
+           screen said. It counts now: a frame of silence through the
+           engine (a pending drop eats it as source). Junk and ID3 bytes
+           find no header, leave hz at 0, and stay uncounted. */
+        int spf = fi.layer == 1 ? 384
+                : (fi.layer == 3 && fi.hz < 32000) ? 576 : 1152;
+        memset(s_pcm, 0, (size_t)spf * 2 * sizeof(int16_t));
+        eng_write(s_pcm, spf);
     }
     return true;
 }
@@ -1348,7 +1624,10 @@ static void sess_leave_solo(void)
         return;
     }
     portENTER_CRITICAL(&s_ma_mux);
-    s_ma_left_epoch = s_ma.epoch;
+    s_ma_left.valid = true;
+    strlcpy(s_ma_left.conductor, s_ma.master_name,
+            sizeof(s_ma_left.conductor));
+    s_ma_left.epoch = s_ma.epoch;
     portEXIT_CRITICAL(&s_ma_mux);
     s_ma.active = false;
     ma_publish();
@@ -1381,10 +1660,12 @@ static void sess_begin(const ma_sess_t *ns, int idx)
     else sess_end("could not open the track");
 }
 
-/* track index -> wire name + sha. With may_hash false this NEVER hashes
-   (the player task must not stall on a first-time SHA-256). */
+/* track index -> wire name + sha. NEVER hashes (0.73.3): only the cached
+   sidecar is read - a first-time SHA-256 is 5-10 s, and every caller is
+   either the player task (must not stall) or a 4-4.6 KB console stack
+   (see whm_mp3_fleet). No sha cached: followers play by name. */
 static bool ma_resolve(int idx, char name[64], char sha[65],
-                       bool may_hash, char *msg, size_t mn)
+                       char *msg, size_t mn)
 {
     if (idx < 0 || idx >= s_count) {
         if (msg) snprintf(msg, mn, "fleet: no track %d ('mp3 list')", idx);
@@ -1398,12 +1679,8 @@ static bool ma_resolve(int idx, char name[64], char sha[65],
     }
     strlcpy(name, s_tracks[idx].fname, 64);
     sha[0] = 0;
-    if (whm_http_media_sha_cached(name, sha) != ESP_OK) {
-        long sz;
-        sha[0] = 0;
-        if (!may_hash || whm_http_media_lookup(name, sha, &sz) != ESP_OK)
-            sha[0] = 0;               /* followers play by name */
-    }
+    if (whm_http_media_sha_cached(name, sha) != ESP_OK)
+        sha[0] = 0;                   /* followers play by name */
     return true;
 }
 
@@ -1411,16 +1688,17 @@ static bool ma_resolve(int idx, char name[64], char sha[65],
 static void ma_conduct_local(int idx)
 {
     char name[64], sha[65], msg[96];
-    if (!ma_resolve(idx, name, sha, false, msg, sizeof(msg))) {
+    if (!ma_resolve(idx, name, sha, msg, sizeof(msg))) {
         sess_end(msg);
         return;
     }
-    ma_sess_t ns = { .active = true, .master = true, .start_us = 0 };
+    ma_sess_t ns = { .active = true, .master = true, .start_us = 0,
+                     .cont = true };  /* same show, next track: F_NEXT */
     ns.epoch = whm_wifi_tsf_now() + MA_LEAD_US;
     strlcpy(ns.master_name, whm_sync_node_name(), sizeof(ns.master_name));
     strlcpy(ns.name, name, sizeof(ns.name));
     strlcpy(ns.sha, sha, sizeof(ns.sha));
-    whm_sync_play_send(0, ns.epoch, 0, name, sha, 3);  /* at EOF: the
+    whm_sync_play_send(WHM_PLAY_F_NEXT, ns.epoch, 0, name, sha, 3);  /* at EOF: the
                                                            120 ms of x3
                                                            costs nothing */
     sess_begin(&ns, idx);
@@ -1448,11 +1726,29 @@ static void track_ended(void)
     }
 }
 
+/* the engine flags a broken show (clock jump, runaway phase, a downbeat
+   no lead produces); the player ends it - and a conductor tells the
+   fleet, in the NEW clock (a STOP stamped in the old one would fail
+   the receivers' freshness check) */
+static void ma_fault_check(void)
+{
+    if (!s_e.fault || s_eng_mode == ENG_FOLLOW_B) return;
+    const char *why = s_e.fault;
+    s_e.fault = NULL;
+    if (s_ma.active && s_ma.master) {
+        int64_t t = whm_wifi_tsf_now();
+        if (t > 0) whm_sync_play_send(WHM_PLAY_F_STOP, t, 0, s_ma.name,
+                                      NULL, 3);
+    }
+    sess_end(why);
+}
+
 static void player_task(void *arg)
 {
     (void)arg;
     cmd_t c;
     for (;;) {
+        ma_fault_check();
         if (s_state == WHM_MP3_STOPPED) {
             TickType_t to = s_awaiting ? pdMS_TO_TICKS(200) : portMAX_DELAY;
             if (xQueueReceive(s_q, &c, to) != pdTRUE) {
@@ -1613,6 +1909,22 @@ void whm_mp3_on_play_pkt(const char *from, uint8_t flags,
                          const char *name, const char *sha)
 {
     bool active, same, older, walked;
+    int64_t now = whm_wifi_tsf_now();
+    if (now > 0 && (flags & WHM_PLAY_F_STOP) &&
+        (start_tsf < now - MA_FRESH_US || start_tsf > now + MA_FRESH_US)) {
+        /* 0.73.3 (F7): a STOP/PAUSE carries its issue time. A captured,
+           sealed one replayed later used to end whatever show was on. */
+        whm_lts(); printf("[modeA] stale %s from %s ignored\n",
+                          (flags & WHM_PLAY_F_PAUSE) ? "PAUSE" : "STOP", from);
+        return;
+    }
+    if (now > 0 && !(flags & WHM_PLAY_F_STOP) &&
+        start_tsf > now + MA_AHEAD_MAX_US) {
+        whm_lts(); printf("[modeA] %s's downbeat is %lld s ahead - refused "
+                          "(clock mismatch?)\n", from,
+                          (long long)((start_tsf - now) / 1000000LL));
+        return;                           /* 0.73.3 (F20) */
+    }
     portENTER_CRITICAL(&s_ma_mux);
     active = s_ma_pub.active;
     int cmp = strncasecmp(from, s_ma_pub.master_name, 16);
@@ -1622,7 +1934,17 @@ void whm_mp3_on_play_pkt(const char *from, uint8_t flags,
        it by name - exactly one of them yields */
     older = active && (start_tsf < s_ma_pub.epoch ||
                        (start_tsf == s_ma_pub.epoch && cmp > 0));
-    walked = start_tsf == s_ma_left_epoch;
+    /* WALKED OUT (0.73.3, F3): v4 matched the left epoch only, and the
+       conductor stamps a new epoch at every auto-advance - so a unit
+       the user had stopped was captured again at the next track. Out
+       now means out of that conductor's SHOW: its re-announces and its
+       auto-advance (F_NEXT) are ignored; its next EXPLICIT show (a new
+       'mp3 fleet' verb), or anyone else's, ends the walk-out. */
+    walked = s_ma_left.valid &&
+             strncasecmp(from, s_ma_left.conductor, 16) == 0 &&
+             (start_tsf == s_ma_left.epoch || (flags & WHM_PLAY_F_NEXT));
+    if (!(flags & WHM_PLAY_F_STOP) && !walked && !same && !older)
+        s_ma_left.valid = false;
     if ((flags & WHM_PLAY_F_STOP) && (flags & WHM_PLAY_F_PAUSE)) {
         s_ma_paused.valid = true;
         strlcpy(s_ma_paused.name, name, sizeof(s_ma_paused.name));
@@ -1636,6 +1958,10 @@ void whm_mp3_on_play_pkt(const char *from, uint8_t flags,
             whm_lts(); printf("[modeA] %s %s the show\n", from,
                    (flags & WHM_PLAY_F_PAUSE) ? "paused" : "stopped");
             post(OP_SESSION_END, (flags & WHM_PLAY_F_PAUSE) ? 1 : 0);
+        } else if (!(flags & WHM_PLAY_F_PAUSE)) {
+            /* 'mp3 fleet stop' means EVERY unit (0.73.3, F6): solo and
+               walked-out units stop too, as they did before v4 */
+            post(OP_SESSION_END, 2);
         }
         return;
     }
@@ -1649,10 +1975,35 @@ void whm_mp3_on_play_pkt(const char *from, uint8_t flags,
     ma_handover(&ns);
 }
 
-/* the conductor's verbs (console / fleet_exec task - may block ~120 ms
-   for the x3 send, and on a first-time hash) */
+/* the conductor's verbs (console / SSH / watch / fleet_exec tasks - may
+   block ~120 ms for the x3 send; never hashes, see below) */
+/* the conductor's new session, written into the pending slot IN PLACE
+   (0.73.3): no ma_sess_t on the caller's 4 KB console stack */
+static void ma_handover_mine(int64_t epoch, int64_t start_us, const char *me,
+                             const char *name, const char *sha)
+{
+    portENTER_CRITICAL(&s_ma_mux);
+    memset(&s_ma_pend, 0, sizeof(s_ma_pend));
+    s_ma_pend.active = true;
+    s_ma_pend.master = true;
+    s_ma_pend.epoch = epoch;
+    s_ma_pend.start_us = start_us;
+    strlcpy(s_ma_pend.master_name, me, sizeof(s_ma_pend.master_name));
+    strlcpy(s_ma_pend.name, name, sizeof(s_ma_pend.name));
+    strlcpy(s_ma_pend.sha, sha, sizeof(s_ma_pend.sha));
+    s_ma_pend_valid = true;
+    s_ma_paused.valid = false;           /* a new show supersedes a pause */
+    s_ma_left.valid = false;             /* conducting: out of no one's show */
+    portEXIT_CRITICAL(&s_ma_mux);
+    post(OP_SESSION, 0);
+}
+
 esp_err_t whm_mp3_fleet(const char *verb, int arg, char *msg, size_t mn)
 {
+    /* A LEAN FRAME (0.73.3): this runs on the serial console's and the
+       watch's 4 KB stacks; with two whole ma_sess_t and three name
+       buffers here, tools/gates/stackcheck.py measured 608 B to spare.
+       The session is written in place and the names share one buffer. */
     msg[0] = 0;
     int64_t t0 = whm_wifi_tsf_now();
     if (t0 <= 0) {
@@ -1660,12 +2011,18 @@ esp_err_t whm_mp3_fleet(const char *verb, int arg, char *msg, size_t mn)
                  "flock first");
         return ESP_ERR_INVALID_STATE;
     }
-    ma_sess_t p;
+    bool active;
+    int64_t p_epoch, p_start;
+    char name[64];                        /* the show's track; then the
+                                             paused one; then ours */
     portENTER_CRITICAL(&s_ma_mux);
-    p = s_ma_pub;
+    active = s_ma_pub.active;
+    p_epoch = s_ma_pub.epoch;
+    p_start = s_ma_pub.start_us;
+    strlcpy(name, s_ma_pub.name, sizeof(name));
     portEXIT_CRITICAL(&s_ma_mux);
     if (!strcmp(verb, "stop")) {
-        whm_sync_play_send(WHM_PLAY_F_STOP, t0, 0, p.name, NULL, 3);
+        whm_sync_play_send(WHM_PLAY_F_STOP, t0, 0, name, NULL, 3);
         portENTER_CRITICAL(&s_ma_mux);
         s_ma_paused.valid = false;
         portEXIT_CRITICAL(&s_ma_mux);
@@ -1674,73 +2031,80 @@ esp_err_t whm_mp3_fleet(const char *verb, int arg, char *msg, size_t mn)
         return ESP_OK;
     }
     if (!strcmp(verb, "pause")) {
-        if (!p.active) {
+        if (!active) {
             snprintf(msg, mn, "fleet: no show playing - nothing to pause");
             return ESP_ERR_INVALID_STATE;
         }
-        int64_t pos = p.start_us + (t0 > p.epoch ? t0 - p.epoch : 0);
+        int64_t pos = p_start + (t0 > p_epoch ? t0 - p_epoch : 0);
         whm_sync_play_send(WHM_PLAY_F_STOP | WHM_PLAY_F_PAUSE, t0, pos,
-                           p.name, NULL, 3);
+                           name, NULL, 3);
         portENTER_CRITICAL(&s_ma_mux);
         s_ma_paused.valid = true;
-        strlcpy(s_ma_paused.name, p.name, sizeof(s_ma_paused.name));
+        strlcpy(s_ma_paused.name, name, sizeof(s_ma_paused.name));
         s_ma_paused.pos_us = pos;
         portEXIT_CRITICAL(&s_ma_mux);
         post(OP_SESSION_END, 3);
         snprintf(msg, mn, "fleet: paused '%.40s' at %d:%02d on every unit "
-                 "- 'mp3 fleet resume'", p.name, (int)(pos / 60000000LL),
+                 "- 'mp3 fleet resume'", name, (int)(pos / 60000000LL),
                  (int)(pos / 1000000LL % 60));
         return ESP_OK;
     }
-    if (s_count == 0) whm_mp3_scan();
+    if (s_count == 0) {                   /* scanning is the CALLER's job
+                                             (0.73.3): the SD mount + walk
+                                             under this frame left a 4 KB
+                                             console stack 32 B */
+        snprintf(msg, mn, "fleet: no tracks indexed yet - 'mp3 scan'");
+        return ESP_ERR_NOT_FOUND;
+    }
     int idx;
     int64_t start_us = 0;
     if (!strcmp(verb, "resume")) {
         bool v;
-        char nm[64];
         int64_t pos;
         portENTER_CRITICAL(&s_ma_mux);
         v = s_ma_paused.valid;
-        strlcpy(nm, s_ma_paused.name, sizeof(nm));
+        strlcpy(name, s_ma_paused.name, sizeof(name));
         pos = s_ma_paused.pos_us;
         portEXIT_CRITICAL(&s_ma_mux);
         if (!v) {
             snprintf(msg, mn, "fleet: nothing paused - 'mp3 fleet play [n]'");
             return ESP_ERR_INVALID_STATE;
         }
-        idx = track_by_fname(nm);
+        idx = track_by_fname(name);
         start_us = pos;
     } else if (!strcmp(verb, "play")) {
-        idx = arg >= 0 ? arg : (p.active ? track_by_fname(p.name) : s_cur);
+        idx = arg >= 0 ? arg : (active ? track_by_fname(name) : s_cur);
         if (idx < 0) idx = 0;
     } else if (!strcmp(verb, "next") || !strcmp(verb, "prev")) {
-        if (!s_count) {
-            snprintf(msg, mn, "fleet: no tracks on this card ('mp3 scan')");
-            return ESP_ERR_NOT_FOUND;
-        }
         bool nx = !strcmp(verb, "next");
-        int cur = p.active ? track_by_fname(p.name) : s_cur;
+        int cur = active ? track_by_fname(name) : s_cur;
         if (cur < 0) cur = nx ? -1 : 0;
         idx = (cur + (nx ? 1 : s_count - 1) + s_count) % s_count;
     } else {
         snprintf(msg, mn, "fleet: unknown verb '%s' ('mp3 help')", verb);
         return ESP_ERR_INVALID_ARG;
     }
-    char name[64], sha[65];
-    if (!ma_resolve(idx, name, sha, true, msg, mn)) return ESP_ERR_NOT_FOUND;
-    ma_sess_t ns = { .active = true, .master = true, .start_us = start_us };
-    ns.epoch = whm_wifi_tsf_now() + MA_LEAD_US;   /* AFTER any hashing:
-                                                     v3 once stamped the
-                                                     downbeat 49 s in the
-                                                     past */
-    strlcpy(ns.master_name, whm_sync_node_name(), sizeof(ns.master_name));
-    strlcpy(ns.name, name, sizeof(ns.name));
-    strlcpy(ns.sha, sha, sizeof(ns.sha));
-    if (whm_sync_play_send(0, ns.epoch, start_us, name, sha, 3) != ESP_OK) {
+    char sha[65];
+    /* NEVER HASH HERE (0.73.3): this runs on the console, SSH, watch and
+       fleet_exec tasks - 4-4.6 KB internal stacks - and a cache miss in
+       whm_http_media_lookup() builds the manifest and SHA-256s the file:
+       a 5-10 s stall and, measured from the compiled code, 4,720 B of
+       stack on fleet_exec's 4,608 (the adversarial review's F21). The
+       sha travels when the cache already has it ('sync media' from this
+       unit fills it); otherwise followers play by name. */
+    if (!ma_resolve(idx, name, sha, msg, mn)) return ESP_ERR_NOT_FOUND;
+    char me[17];
+    strlcpy(me, whm_sync_node_name(), sizeof(me));   /* broker: not under
+                                                         a critical section */
+    int64_t epoch = whm_wifi_tsf_now() + MA_LEAD_US; /* stamped at send:
+                                                         v3 once put the
+                                                         downbeat 49 s in
+                                                         the past */
+    if (whm_sync_play_send(0, epoch, start_us, name, sha, 3) != ESP_OK) {
         snprintf(msg, mn, "fleet: network not up - the show was not sent");
         return ESP_ERR_INVALID_STATE;
     }
-    ma_handover(&ns);
+    ma_handover_mine(epoch, start_us, me, name, sha);
     snprintf(msg, mn, "fleet: [%d] '%.40s'%s on every unit, downbeat in "
              "%dms - this unit conducts", idx, name,
              start_us ? " (resumed)" : "", (int)(MA_LEAD_US / 1000));
@@ -1815,8 +2179,12 @@ void whm_mp3_ui_toggle(void)
     portEXIT_CRITICAL(&s_ma_mux);
     if (whm_mp3_show_brief(NULL, NULL, NULL, NULL, NULL))
         ui_defer("mp3 fleet pause");
-    else if (s_state == WHM_MP3_PAUSED)
-        whm_mp3_toggle();                 /* a solo pause resumes solo */
+    else if (s_state != WHM_MP3_STOPPED)
+        whm_mp3_toggle();                 /* solo playing or paused: solo -
+                                             0.73.3 (F8): v4 checked the
+                                             fleet-pause memory first, so a
+                                             tap on a unit playing SOLO
+                                             resumed the whole fleet */
     else if (paused)
         ui_defer("mp3 fleet resume");
     else
@@ -1864,16 +2232,16 @@ esp_err_t whm_mp3_init(void)
        stays internal (required); SD/I2S/decode are all PSRAM-stack
        safe. */
     static StaticTask_t s_mp3_tcb;
-    StackType_t *stk = heap_caps_malloc(20480,
+    StackType_t *stk = heap_caps_malloc(MP3_TASK_STACK,
                                         MALLOC_CAP_SPIRAM |
                                         MALLOC_CAP_8BIT);
     if (stk) {
         xTaskCreateStaticPinnedToCore(player_task, "whm_mp3",
-                                      20480 / sizeof(StackType_t), NULL,
+                                      MP3_TASK_STACK / sizeof(StackType_t), NULL,
                                       6, stk, &s_mp3_tcb, 0);
     } else {
         ESP_LOGW(TAG, "PSRAM stack alloc failed; internal fallback");
-        xTaskCreatePinnedToCore(player_task, "whm_mp3", 20480, NULL, 6,
+        xTaskCreatePinnedToCore(player_task, "whm_mp3", MP3_TASK_STACK, NULL, 6,
                                 NULL, 0);
     }
     return ESP_OK;

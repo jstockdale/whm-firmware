@@ -277,6 +277,20 @@ static char s_play_seen_from[4][16];
 static uint8_t s_play_seen_w;
 
 static uint32_t s_cmd_seq;
+/* ONE SEQUENCE for every sender task (0.73.3, the review's F23): the
+   console, fleet-exec, player and DJ tasks all stamp packets, and a plain
+   ++ from two of them can mint the same seq - a receiver's (from, seq)
+   dedupe then drops a real STOP as "shot 2 of 3". */
+static portMUX_TYPE s_seq_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t next_seq(void)
+{
+    uint32_t r0 = esp_random() | 1;       /* drawn outside the lock */
+    portENTER_CRITICAL(&s_seq_mux);
+    if (!s_cmd_seq) s_cmd_seq = r0;
+    uint32_t v = ++s_cmd_seq;
+    portEXIT_CRITICAL(&s_seq_mux);
+    return v;
+}
 static uint32_t s_cmd_seen_seq[4];
 static char s_cmd_seen_from[4][16];
 
@@ -1066,6 +1080,8 @@ static void recv_task(void *arg)
         if (rbuf[5] == 6 && n == (int)sizeof(whm_djb_t)) {
             whm_djb_t d;
             memcpy(&d, rbuf, sizeof(d));
+            d.from[15] = 0;             /* 16-char fields: no NUL on wire - */
+            d.title[63] = 0;            /* the follower strlcpy()s both */
             char me3[17] = "";
             my_name(me3, sizeof(me3));
             if (strcmp(d.from, me3) != 0) {
@@ -1477,8 +1493,7 @@ esp_err_t whm_sync_play_send(uint8_t flags, int64_t start_tsf,
     p.ver = 2;
     p.type = 4;
     p.flags = flags;
-    if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
-    p.seq = ++s_cmd_seq;
+    p.seq = next_seq();
     my_name(p.from, sizeof(p.from));
     p.start_tsf = start_tsf;
     p.start_us = start_us;
@@ -1848,8 +1863,7 @@ esp_err_t whm_sync_mab_send(int64_t epoch, int64_t tsf, int32_t phase_us)
     mb.ver = 2;                       /* family version: the door admits
                                          1..2 (see whm_mab_t) */
     mb.type = 8;
-    if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
-    mb.seq = ++s_cmd_seq;
+    mb.seq = next_seq();
     my_name(mb.from, sizeof(mb.from));
     mb.epoch = epoch;
     mb.tsf = tsf;
@@ -1877,8 +1891,7 @@ esp_err_t whm_sync_nye_send(const char *tz, uint16_t year,
     y.ver = 2;
     y.type = 7;
     y.year = year;
-    if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
-    y.seq = ++s_cmd_seq;
+    y.seq = next_seq();
     my_name(y.from, sizeof(y.from));
     strlcpy(y.tz, tz ? tz : "", sizeof(y.tz));
     y.start_tsf = start_tsf;
@@ -1907,8 +1920,7 @@ esp_err_t whm_sync_djb_send(bool playing, uint32_t rate, uint8_t ch,
     d.playing = playing ? 1 : 0;
     d.ch = ch;
     d.rate = rate;
-    if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
-    d.seq = ++s_cmd_seq;
+    d.seq = next_seq();
     my_name(d.from, sizeof(d.from));
     strlcpy(d.title, title ? title : "", sizeof(d.title));
     struct sockaddr_in dst = {
@@ -1994,8 +2006,7 @@ esp_err_t whm_sync_fleet_send_to(const char *target, const char *line)
         }
     }
     if (target && target[0]) strlcpy(c.target, target, sizeof(c.target));
-    if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
-    c.seq = ++s_cmd_seq;
+    c.seq = next_seq();
     my_name(c.from, sizeof(c.from));
     strlcpy(c.line, line, sizeof(c.line));
     struct sockaddr_in dst = {

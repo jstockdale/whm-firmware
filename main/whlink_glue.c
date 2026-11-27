@@ -184,7 +184,10 @@ static QueueHandle_t s_cmd_q;
 static void wl_exec_task(void *arg)
 {
     (void)arg;
-    wl_cmd_t c;
+    static wl_cmd_t c;   /* 0.73.3: OFF this 4 KB stack - the one wl_exec
+                            task owns it; the mp3 fleet verbs it can run
+                            measured 912 B spare with it here, under the
+                            1 KB the stack gate requires */
     for (;;) {
         if (xQueueReceive(s_cmd_q, &c, portMAX_DELAY) != pdTRUE)
             continue;

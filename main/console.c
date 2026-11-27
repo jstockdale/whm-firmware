@@ -660,17 +660,20 @@ static void mp3_usage(void)
 "    mp3 fleet next | prev   move every unit to the next/previous track\n"
 "    mp3 fleet pause         pause every unit (the spot is remembered)\n"
 "    mp3 fleet resume        resume every unit from that spot\n"
-"    mp3 fleet stop          stop every unit\n"
+"    mp3 fleet stop          stop every unit (solo ones too)\n"
 "    mp3 fleet [status]      conductor, sync error, servo, beacons\n"
 "  NOTES:\n"
-"    'fleet mp3 play 3' = 'mp3 fleet play 3': a transport verb sent to\n"
-"    the whole fleet becomes one show, conducted by the sender.\n"
+"    'fleet mp3 play|next|prev' = 'mp3 fleet ...': the sender conducts.\n"
+"    'fleet mp3 stop' stops every unit; 'fleet mp3 pause|resume' act on\n"
+"    the show if one is playing, on each unit solo otherwise.\n"
 "    A solo verb on a unit that is in a show takes that unit out of\n"
-"    the show; on the conductor it ends the show for everyone.\n"
+"    the show (until the conductor's next 'mp3 fleet' verb); on the\n"
+"    conductor it ends the show for everyone.\n"
 "    Followers that boot or join late hear the show (re-announced\n"
 "    every 5 s) and catch up on their own.\n"
-"  ALSO: mp3 dj [n|stop] (Mode B stream) | mp3 diag on|off (1 Hz [A])\n"
-"        mp3 layout full|art|info | mp3 overlay on|off\n");
+"  ALSO: mp3 dj [n|stop] (Mode B stream; idle units tune in)\n"
+"        mp3 diag on|off (1 Hz [A]) | mp3 layout full|art|info\n"
+"        mp3 overlay on|off\n");
 }
 
 static bool mp3_track_arg(const char *s, int *out)
@@ -708,6 +711,10 @@ static void mp3_status(void)
     } else if (sh.active && sh.awaiting) {
         printf("show: following %s - waiting for the next track\n",
                sh.conductor);
+    } else if (sh.active && !sh.locked && sh.beacons) {
+        printf("show: following %s '%s' - BEACON LOST %d ms ago, holding "
+               "%+.0f ppm (not locked)\n", sh.conductor, sh.track,
+               (int)sh.beacon_age_ms, (double)sh.ppm);
     } else if (sh.active && !sh.locked) {
         printf("show: following %s '%s' - waiting for its first beacon\n",
                sh.conductor, sh.track);
@@ -723,11 +730,38 @@ static void mp3_status(void)
     } else {
         printf("show: none - 'mp3 fleet play [n]' starts one ('mp3 help')\n");
     }
+    char dj[17];
+    uint32_t dj_hz = 0;
+    if (whm_mp3_dj_active()) {
+        printf("dj: ON AIR - streaming on :7778\n");
+    } else if (whm_mp3_b_listening(dj, sizeof(dj), &dj_hz)) {
+        printf("dj: listening to %s at %lu Hz ('mp3 stop' leaves)\n", dj,
+               (unsigned long)dj_hz);
+    }
+}
+
+/* its own frame (0.73.3): the two 48 B title buffers used to sit in
+   cmd_mp3's frame under every fleet verb - console stack budget */
+static __attribute__((noinline)) void mp3_list(bool rescan)
+{
+    if (whm_mp3_count() == 0 || rescan) whm_mp3_scan();
+    for (int i = 0; i < whm_mp3_count(); i++) {
+        char t[48], a[48];
+        whm_mp3_track_info(i, t, sizeof(t), a, sizeof(a));
+        printf("  %2d: %s%s%s\n", i, t, a[0] ? " - " : "",
+               a[0] ? a : "");
+    }
+    if (!whm_mp3_count()) printf("  (none - drop .mp3 into /sdcard/media)\n");
 }
 
 static int mp3_fleet_verb(const char *verb, int arg)
 {
-    char msg[160];
+    if (whm_mp3_count() == 0) whm_mp3_scan();   /* HERE, not inside
+                                                    whm_mp3_fleet: the scan
+                                                    returns before that
+                                                    frame is pushed (stack,
+                                                    0.73.3) */
+    char msg[128];                              /* longest message ~110 */
     esp_err_t e = whm_mp3_fleet(verb, arg, msg, sizeof(msg));
     if (msg[0]) printf("%s\n", msg);
     if (e == ESP_OK && strcmp(verb, "stop") && strcmp(verb, "pause"))
@@ -735,21 +769,38 @@ static int mp3_fleet_verb(const char *verb, int arg)
     return e == ESP_OK ? 0 : 1;
 }
 
-/* a solo verb on a unit in a show: say what happens before it does */
-static void mp3_solo_guard(void)
+/* the show's big struct lives and dies in THIS frame, before the guard
+   calls into whm_mp3_fleet (0.73.3, console stack budget) */
+static __attribute__((noinline)) bool mp3_show_role(bool *master, char *who,
+                                                    size_t n)
 {
     whm_mp3_show_t sh;
     whm_mp3_show(&sh);
-    if (!sh.active) return;
-    if (sh.master) {
-        char m[160];
-        whm_mp3_fleet("stop", -1, m, sizeof(m));
-        printf("mp3: this unit was conducting - the show stops on every "
-               "unit; this one goes solo\n");
+    *master = sh.master;
+    strlcpy(who, sh.conductor, n);
+    return sh.active;
+}
+
+/* a solo verb on a unit in a show: say what happens before it does */
+static void mp3_solo_guard(void)
+{
+    bool master;
+    char who[17];
+    if (!mp3_show_role(&master, who, sizeof(who))) return;
+    if (master) {
+        char m[112];
+        if (whm_mp3_fleet("stop", -1, m, sizeof(m)) == ESP_OK) {
+            printf("mp3: this unit was conducting - the show stops on every "
+                   "unit; this one goes solo\n");
+        } else {                          /* 0.73.3 (F18): say what DIDN'T
+                                             happen */
+            printf("mp3: this unit was conducting, but the STOP was not "
+                   "sent (%s) - followers lose its beacon and stop at the "
+                   "end of the track\n", m);
+        }
     } else {
         printf("mp3: leaving %s's show - this unit goes solo "
-               "('mp3 fleet ...' acts on the whole fleet)\n",
-               sh.conductor);
+               "('mp3 fleet ...' acts on the whole fleet)\n", who);
     }
 }
 
@@ -759,6 +810,33 @@ static bool mp3_is_transport(const char *v)
            !strcmp(v, "prev") || !strcmp(v, "stop") ||
            !strcmp(v, "pause") || !strcmp(v, "resume") ||
            !strcmp(v, "toggle");
+}
+
+/* Which BROADCAST lines ('fleet mp3 ...') become the SHOW (0.73.3, F6 +
+   F19). play/next/prev always do: the sender conducts. stop never needs
+   to: every unit stops itself at the deadline, solo ones included (the
+   conductor's own stop ends its show), exactly as before v4. pause /
+   resume / toggle do only when it is a show that would pause or resume
+   - a unit with no show in play acts solo, as before v4. 'fleet mp3
+   fleet <x>' promotes its transport verbs only; status and help run on
+   every unit. */
+static bool mp3_bcast_is_show(int argc, char **argv)
+{
+    const char *v = argc >= 2 ? argv[1] : "status";
+    if (!strcmp(v, "fleet")) {
+        const char *fv = argc >= 3 ? argv[2] : "status";
+        int n;
+        return mp3_is_transport(fv) || mp3_track_arg(fv, &n);
+    }
+    if (!strcmp(v, "play") || !strcmp(v, "next") || !strcmp(v, "prev"))
+        return true;
+    if (!strcmp(v, "pause") || !strcmp(v, "resume") ||
+        !strcmp(v, "toggle")) {
+        whm_mp3_show_t sh;
+        whm_mp3_show(&sh);
+        return sh.active || sh.paused;
+    }
+    return false;                         /* stop, vol, list, ... */
 }
 
 static int cmd_mp3(int argc, char **argv)
@@ -771,7 +849,7 @@ static int cmd_mp3(int argc, char **argv)
     char org[17] = "";
     bool bc = false;
     if (whm_sync_exec_ctx(org, sizeof(org), &bc) && bc &&
-        (mp3_is_transport(v) || !strcmp(v, "fleet"))) {
+        mp3_bcast_is_show(argc, argv)) {
         if (strcasecmp(org, whm_sync_node_name()) != 0) {
             printf("mp3: %s conducts this one - following its show\n", org);
             return 0;
@@ -793,14 +871,7 @@ static int cmd_mp3(int argc, char **argv)
     if (!strcmp(v, "status")) { mp3_status(); return 0; }
     if (!strcmp(v, "help") || !strcmp(v, "?")) { mp3_usage(); return 0; }
     if (!strcmp(v, "scan") || !strcmp(v, "list")) {
-        if (whm_mp3_count() == 0 || !strcmp(v, "scan")) whm_mp3_scan();
-        for (int i = 0; i < whm_mp3_count(); i++) {
-            char t[48], a[48];
-            whm_mp3_track_info(i, t, sizeof(t), a, sizeof(a));
-            printf("  %2d: %s%s%s\n", i, t, a[0] ? " - " : "",
-                   a[0] ? a : "");
-        }
-        if (!whm_mp3_count()) printf("  (none - drop .mp3 into /sdcard/media)\n");
+        mp3_list(!strcmp(v, "scan"));
         return 0;
     }
     if (!strcmp(v, "fleet")) {
@@ -855,15 +926,26 @@ static int cmd_mp3(int argc, char **argv)
             printf("dj: stopped (followers released)\n");
             return 0;
         }
-        int n = argc >= 3 ? atoi(argv[2]) : 0;
+        int n = 0;
+        if (argc >= 3 && !mp3_track_arg(argv[2], &n)) {
+            printf("mp3: '%s' is not a track number ('mp3 list')\n",
+                   argv[2]);
+            return 1;
+        }
+        mp3_solo_guard();                 /* 0.73.3 (F18): a conductor that
+                                             starts a DJ set ends its show
+                                             for everyone, like any solo
+                                             verb */
         if (whm_mp3_dj_start(n) != ESP_OK) {
             printf("dj: start failed\n");
             return 1;
         }
-        char t[64] = "";
-        whm_mp3_now_title(t, sizeof(t));
-        whm_sync_djb_send(true, 48000, 2, t);
-        printf("dj: serving '%s' on :7778 - followers tuning in\n", t);
+        /* no announce from here (0.73.3): the track has not opened yet,
+           so s_hz and the title would be the PREVIOUS track's - and a
+           follower tunes on the first announce it hears. The DJ server
+           announces as soon as the tee is live, then every 2 s. */
+        printf("dj: serving track %d on :7778 - followers tune in when the "
+               "first announce goes out\n", n);
         return 0;
     }
     if (!strcmp(v, "diag")) {

@@ -9,7 +9,7 @@
 SP=${SP:-$(mktemp -d)}            # scratch for harness output
 R=0
 need() { command -v "$1" > /dev/null 2>&1 || { echo "MISSING dependency: $1"; R=2; }; }
-for d in python3 strings sha256sum cc sh grep git; do need "$d"; done
+for d in python3 strings sha256sum cc sh grep git ffmpeg; do need "$d"; done
 [ -f version.txt ] && [ -f main/sync.c ] || { echo "run from the repo root"; R=2; }
 [ -f build/whm_bringup.bin ] || { echo "no build/whm_bringup.bin - build first"; R=2; }
 if [ "$R" = 2 ]; then echo "GATES: NOT RUN (dependencies)"; exit 2; fi
@@ -18,6 +18,53 @@ g() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; R=1; fi; }
 
 g "version $V in binary (version.txt sole source)" \
   '[ "$(strings build/whm_bringup.bin | grep -c "^$V\$")" -ge 1 ]'
+
+# ---- 0.73.3: the DJ crash and the adversarial review -------------------
+# behavioural - each run against the code it cures and failed there:
+g "STACK: mp3, DJ and console tasks fit with 1 KB (compiled code)" \
+  'python3 -I tools/gates/stackcheck.py > "$SP/stack.txt" 2>&1'
+g "LAW 1 on real MP3s (shipped playback path, 48 runs)" \
+  'sh tools/modea/run_law1_harness.sh > "$SP/law1.txt" 2>&1'
+g "FAULT SUITE: beacon loss, clock jumps, joins (two real engines)" \
+  'sh tools/modea/faults/run_fault_suite.sh > "$SP/faults.txt" 2>&1'
+# structural - the cure is present where the behaviour lives:
+g "DJ: one speaker owner (tune in idle; player preempts; pump owns its own)" 'python3 -I - <<PY
+import sys
+s = open("main/mp3_player.c").read()
+def body(sig):
+    i = s.index(sig); j = s.index("\n}\n", i); return s[i:j]
+pump = body("static void bf_pump_task(void *arg)")
+tc = body("static void track_close(void)")
+rx = body("void whm_mp3_b_on_pkt(")
+ok = ("if (whm_audio_spk_open(rate, 2, s_vol) != ESP_OK)" in pump
+      and tc.index("bf_preempt();") < tc.index("whm_audio_spk_close();")
+      and "s_state != WHM_MP3_STOPPED || show || whm_audio_spk_busy()" in rx
+      and "s_bf.cli_live || s_bf.pump_live" in rx
+      and "int16_t buf[" not in pump)
+sys.exit(0 if ok else 1)
+PY'
+g "DJ: the stream carries its own rate; no premature announce" \
+  'grep -q "memcpy(hb + 20, &hz, 4);" main/mp3_player.c && grep -q "memcpy(&hz, hdr + 20, 4);" main/mp3_player.c && ! grep -q "whm_sync_djb_send(true, 48000" main/console.c'
+g "F2: a real frame that decodes to nothing still counts (law 1)" \
+  'grep -q "} else if (fi.hz > 0 && s_eng_mode != ENG_OFF && s_e.armed) {" main/mp3_player.c'
+g "F3: a walk-out survives the conductor's auto-advance" \
+  'grep -q "(start_tsf == s_ma_left.epoch || (flags & WHM_PLAY_F_NEXT))" main/mp3_player.c && grep -q "s_ma.cont ? WHM_PLAY_F_NEXT : 0" main/mp3_player.c && grep -q "WHM_PLAY_F_NEXT   0x04" main/sync.h'
+g "F4/F20: clock jumps end the show; no far-future downbeat" \
+  'grep -q "t <= 0 || eng_clock_jumped(t) || t < s_e.servo_at)" main/mp3_player.c && grep -q "if (left > MA_AHEAD_MAX_US)" main/mp3_player.c && grep -q "start_tsf > now + MA_AHEAD_MAX_US" main/mp3_player.c && grep -q "        ma_fault_check();" main/mp3_player.c'
+g "F5: a stale beacon unlocks (S lost)" \
+  'grep -q "if (esp_timer_get_time() - rx > MA_BCN_STALE_US) {" main/mp3_player.c && grep -q "sh.beacons ? \"S lost\" : \"S lock..\"" main/ui.c'
+g "F6/F7: fleet STOP reaches solo units; STOP/PAUSE only while fresh" \
+  'grep -q "start_tsf < now - MA_FRESH_US || start_tsf > now + MA_FRESH_US" main/mp3_player.c && grep -A3 "} else if (!(flags & WHM_PLAY_F_PAUSE)) {" main/mp3_player.c | grep -q "post(OP_SESSION_END, 2);"'
+g "F8: tap-2 pauses a solo unit before any fleet resume" 'python3 -I - <<PY
+import sys
+s = open("main/mp3_player.c").read()
+f = s[s.index("void whm_mp3_ui_toggle(void)"):]; f = f[:f.index("\n}\n")]
+sys.exit(0 if f.index("else if (s_state != WHM_MP3_STOPPED)") < f.index("else if (paused)") else 1)
+PY'
+g "F21: no hashing on a console stack; scan outside the fleet verb" \
+  '! grep -qE "whm_http_media_lookup\([a-z_]" main/mp3_player.c && grep -q "if (whm_mp3_count() == 0) whm_mp3_scan();   /\* HERE" main/console.c'
+g "F23: one atomic packet sequence" \
+  '! grep -q "\.seq = ++s_cmd_seq" main/sync.c && grep -q "static uint32_t next_seq(void)" main/sync.c'
 
 # ---- 0.73.2: the door and the stager ---------------------------------
 g "DOOR: every sender's ver is admitted by the rx door" 'python3 -I - <<PY

@@ -72,7 +72,7 @@ Key already on card from your session (ed25519).
 3. Live lane: browser → http://<One>/live → share screen 30 s.
    PASS: both panels show the same frames at the same instant
    (film both, frame-step the video). Note FPS + any tearing.
-4. Mode B DJ: start stream; verdict on latency/quality.
+4. Mode B DJ: the full check is T13.
 
 ## T6 — monitors (10 min)
 1. Ordered player: upd/s ≈ drawn/s on both boards during walker.
@@ -145,8 +145,9 @@ PASS = zero shear on all three; any tear reopens the round.
    SPI push (~21 ms) exceeds one scan: expect REDUCED tear
    (fewer seams), not zero - physics, noted in-source.
 
-## T12 - the fleet SHOW (Mode A v4, ~40 min incl. soak)
-Both panels flashed 0.73.0 (mixed versions never form a show).
+## T12 - the fleet SHOW (Mode A v4, ~45 min incl. soak)
+Both panels flashed 0.73.3 (mixed versions never form a show; 0.73.0
+and 0.73.1 never lock - their beacons die at the receive door).
 1. Grammar: `mp3 help` prints the solo/fleet model. On One:
    `mp3 fleet play 3` -> BOTH play track 3 ([3] in the reply);
    `mp3 fleet next` -> both on 4; `mp3 fleet prev` -> both on 3.
@@ -166,11 +167,41 @@ Both panels flashed 0.73.0 (mixed versions never form a show).
 6. Pause/resume: `mp3 fleet pause` -> both stop, reply names the spot;
    `mp3 fleet resume` -> both resume from it together.
 7. Solo exits: on Two `mp3 next` -> "leaving One's show"; Two plays
-   solo and is NOT pulled back 5 s later. On One (conductor) `mp3 stop`
+   solo and is NOT pulled back - not 5 s later, and not when One's
+   track ends and the show auto-advances (0.73.3). A NEW `mp3 fleet
+   play` on One brings Two back in. On One (conductor) `mp3 stop`
    -> "the show stops on every unit".
 8. Panel gestures (music screen) in a show: tap-2 pauses the fleet,
-   tap-2 again resumes it; hold = fleet next.
-9. Stop: `mp3 fleet stop` from either unit -> both silent.
+   tap-2 again resumes it; hold = fleet next. On a unit playing SOLO
+   after a fleet pause, tap-2 pauses that unit only.
+9. Stop: `mp3 fleet stop` from either unit -> both silent, including a
+   unit that walked out and is playing solo.
+10. Beacon lost (0.73.3): mid-show, power off One. Within ~2 s Two's
+   music screen reads `S lost` (not green) and `mp3` says BEACON LOST
+   ... holding N ppm; at track end Two waits 5 s, then "show over".
+11. Clock jump (0.73.3, optional): reboot the access point mid-show.
+   Both units print "[modeA] show over: the show's clock jumped" within
+   a second of rejoining - no long silence, no runaway. Restart the
+   show by hand.
+
+## T13 - the DJ stream (Mode B, ~15 min) - the 0.73.3 crash fix
+Both panels flashed 0.73.3; use a **44.1 kHz** track (most MP3s are).
+1. On One: `mp3 dj 0`. Two prints "mode B: tuned to One.local ...",
+   then "locked to One at 44100 Hz, playing" (0.72-0.73.2 claimed
+   48000 and played 8.8% fast). PASS: correct pitch, in step by ear.
+2. Soak 10 min across a track change on One: Two keeps playing and
+   never reboots (0.72-0.73.2 overflowed the pump stack on the first
+   servo step). `mp3` on Two: "dj: listening to One at 44100 Hz".
+3. Busy follower: on Two `mp3 play 2` BEFORE starting the DJ -> Two
+   prints "One is on air - this unit is busy ('mp3 stop' to listen)"
+   and keeps its own track; `mp3 stop` on Two -> it tunes in within ~2 s.
+4. Walk-out: while Two listens, `mp3 play 1` on Two -> "left One's
+   stream - back when it restarts"; Two plays track 1 cleanly (no
+   garble: two writers on one engine was 0.73.2's other crash path).
+5. `mp3 dj stop` on One -> Two prints "One stopped"; `mp3 dj 0` again
+   -> Two (now idle) tunes back in.
+6. Kill One's power mid-stream -> Two prints "stream from One ended"
+   within ~2 s and goes quiet (never a hang).
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

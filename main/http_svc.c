@@ -543,14 +543,28 @@ esp_err_t whm_http_start(void)
    this: v3 called media_lookup from the sync rx task, and the first
    call after boot rebuilt the whole manifest (hashing anything without
    a sidecar) - long enough to miss the 750 ms downbeat. */
+/* "<mount>[/media]/<name>" without the printf engine (0.73.3): this runs
+   under the mp3 fleet verbs on 4 KB console stacks, and snprintf drags in
+   _svfprintf_r's 800 B frame and its float path - the deepest leaf there,
+   measured by tools/gates/stackcheck.py. A truncated path is refused, not
+   stat()ed. */
+static bool media_path(char *out, size_t n, bool in_media, const char *name)
+{
+    strlcpy(out, WHM_SD_MOUNT, n);
+    if (in_media) strlcat(out, "/media", n);
+    strlcat(out, "/", n);
+    return strlcat(out, name, n) < n;
+}
+
 esp_err_t whm_http_media_sha_cached(const char *name, char sha_out[65])
 {
     char path[176];
     struct stat st;
-    snprintf(path, sizeof(path), "%s/media/%s", WHM_SD_MOUNT, name);
-    if (stat(path, &st) != 0) {
-        snprintf(path, sizeof(path), "%s/%s", WHM_SD_MOUNT, name);
-        if (stat(path, &st) != 0) return ESP_ERR_NOT_FOUND;
+    if (!media_path(path, sizeof(path), true, name) ||
+        stat(path, &st) != 0) {
+        if (!media_path(path, sizeof(path), false, name) ||
+            stat(path, &st) != 0)
+            return ESP_ERR_NOT_FOUND;
     }
     return hc_get(name, (long)st.st_size, sha_out) ? ESP_OK
                                                    : ESP_ERR_NOT_FOUND;
