@@ -35,6 +35,8 @@ g "version $V in binary (version.txt sole source)" \
 # copy fails its tag), lead, takeover A/B (one lane), routing (text comes
 # back), in-draw SD reads, blip (a TSF dropout holds the frame); tools:
 # the token over ssh, the preflight, a 401 that refetches; the page: #t=.
+g "DEFER: the display task's console - every line whole and in order when the console keeps up; when it stalls, whole lines dropped and counted (host threads, TSan)" \
+  'sh tools/gates/defer_test.sh > "$SP/defer.txt" 2>&1'
 # structural - the cure is present where the behaviour lives:
 g "FS-5: the walker draws ahead of its line and flips AT it; the display task's console never holds a frame" \
   'grep -q "int64_t tf = ui_frame_wait_ex(1, UI_AHEAD_US);" main/ui.c && grep -q "ui_present_ex(tf, true);" main/ui.c && grep -q "if (at_line) ui_line_wait(t);" main/ui.c && grep -q "if (!whm_defer_stdout())" main/ui.c && grep -q "stdout = f;                         /\* this task.s, and only this task.s \*/" main/whm_defer.c'

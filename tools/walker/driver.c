@@ -371,6 +371,9 @@ typedef struct {
     uint8_t pix_a[3], pix_b[3];
     double unp_first_s;
     int unp_fx, unp_fy, unp_unit;
+    long ride_in[2], base_in[2];   /* 0.74.2: entries into the ride and
+                                      the door, per panel, as drawn */
+    int pst[2];
 } res_t;
 
 static int same_pose(const hx_state_t *a, const hx_state_t *b)
@@ -519,6 +522,7 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
     res_t r = { 0 };
     r.first_bad_frame = -1;
     r.pix_first_s = r.unp_first_s = -1;
+    r.pst[0] = r.pst[1] = -1;
     int64_t bad_since = -1;
     g_net = c->net;
     g_rng = seed * 0x9E3779B97F4A7C15ull + 1;
@@ -599,6 +603,11 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
             if (u == 0) { u0_hx_frame(G); u0_hx_state(&s[0]); }
             else        { u1_hx_frame(G); u1_hx_state(&s[1]); }
             g_unit = -1;
+            if (s[u].st != r.pst[u]) {            /* the egg's states */
+                if (s[u].st == 24) r.ride_in[u]++;   /* WK_RIDE */
+                if (s[u].st == 15) r.base_in[u]++;   /* WK_BASE */
+                r.pst[u] = s[u].st;
+            }
             {   /* every pixel must be painted, every frame */
                 int fx = 0, fy = 0, n = fb_unpainted(u, &fx, &fy);
                 if (n && getenv("HX_UTRACE"))
@@ -876,8 +885,15 @@ static int report(const scen_t *c, int seed, const res_t *r)
                (r->cam_bad == 0 && r->pose_bad == 0 && r->drawn_bad == 0));
     int pix = r->unpainted_max == 0 && r->pix_bad_outside == 0 &&
               (c->inputs || r->pix_bad == 0);
-    int ok = lock && pix && g_snap_outside == 0 && odiv == 0 && cs == 0 &&
-             hand > 0 && r->or_ok > 0 &&
+    /* THE ASKS TAKE (0.74.2): the egg script asks for two rides (20 s; at
+       200 s from B and again from A - one ride) and the door (60 s): both
+       panels must DRAW each - lockstep alone passed on a tree that ignored
+       the asks */
+    int egg = c->inputs != 6 ||
+              (r->ride_in[0] >= 2 && r->ride_in[1] >= 2 &&
+               r->base_in[0] >= 1 && r->base_in[1] >= 1);
+    int ok = lock && pix && egg && g_snap_outside == 0 && odiv == 0 &&
+             cs == 0 && hand > 0 && r->or_ok > 0 &&
              g_c[0].unexpected + g_c[1].unexpected == 0;
     printf("%s seed %d | frames %ld | out of step %ld (camera %ld, pose %ld; "
            "outside an input's heal %ld, longest %.2f s) | cam max %.3f px | "
@@ -896,6 +912,10 @@ static int report(const scen_t *c, int seed, const res_t *r)
         printf(" first @%.2fs (%d,%d) %u/%u/%u vs %u/%u/%u", r->pix_first_s,
                r->pix_fx, r->pix_fy, r->pix_a[0], r->pix_a[1], r->pix_a[2],
                r->pix_b[0], r->pix_b[1], r->pix_b[2]);
+    if (c->inputs == 6)
+        printf(" | rides %ld/%ld doors %ld/%ld%s", r->ride_in[0],
+               r->ride_in[1], r->base_in[0], r->base_in[1],
+               egg ? "" : " (ASKS NOT TAKEN)");
     printf(" | unpainted %ld", r->unpainted_max);
     if (r->unp_first_s >= 0)
         printf(" (first @%.2fs %c at %d,%d)", r->unp_first_s,

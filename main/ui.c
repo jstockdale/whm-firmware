@@ -1659,12 +1659,16 @@ static void wk_step(int64_t t, uint8_t n)
             } else if (fy <= WK_GROUND - 26 &&
                        wk_base_clear(s_wk.x, fy, s_wk.dir) &&
                        (up_ask || (wk_base_top(fy) &&
-                                   (wk_rnd(0xD1u) % 12) == 0))) {
+                                   (wk_rnd(0xD1u) % 10) == 0))) {
                 /* THE CANOPY: top level + clear air below - once
                    in a while (stateless rarity, no cooldown byte
                    to leak) he commits to the door. 'walk base'
                    (0.74.2) commits him at the first high edge with
-                   clear air below, top level or not. */
+                   clear air below, top level or not. 1 in 10 since
+                   0.74.2 (the owner): precise motion reaches the
+                   top-level edges less often than 0.74.0's 0.5 px
+                   steps at a 92-day TSF did, and 1 in 12 fell from
+                   ~1 per 6.3 h to ~1 per 7.7 h of walker. */
                 s_wk_egg &= (uint8_t)~2u;
                 s_wk.st = WK_BASE;
                 s_wk.phase = 0;
@@ -4929,7 +4933,7 @@ void whm_ui_walk_seen(void)
                ago % 60);
     }
     printf("  (a base jump needs a top-level edge with clear air below and "
-           "a 1-in-12 roll there: about once per 8 h of walker)\n");
+           "a 1-in-10 roll there: about once per 6-7 h of walker)\n");
 }
 
 static void pat_walker(int64_t t)
