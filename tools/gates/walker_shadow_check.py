@@ -33,8 +33,10 @@ PURE_LOCAL_STATICS = set()    # "func:name" - none today
 # any other outside call must sit under the !s_wk_shadowing guard
 PURE_EXTERN = {
     "fabsf", "floorf", "lroundf", "roundf", "sqrtf", "sinf", "cosf",
-    "fmodf", "fminf", "fmaxf", "memset", "esp_timer_get_time",
-    "gettimeofday", "localtime_r",
+    "fmodf", "fminf", "fmaxf", "memset", "memcpy", "gmtime_r",
+    # 0.74.2: no clock reads in the step any more (the sky clock is read
+    # by wk_sky_prime() before the sim); esp_timer_get_time, gettimeofday
+    # and localtime_r left this list - a clock read in the step is a leak
 }
 NOT_CALLS = {"if", "for", "while", "switch", "return", "sizeof",
              "__typeof__", "typeof", "__builtin_expect"}
@@ -252,16 +254,40 @@ def main():
     blk = pw[max(0, i - 3000):k if k > 0 else j + 3000]
     after = pw[j:k if k > 0 else j + 3000]
     restored = set()
-    for m in re.finditer(r"(?<![\w.>])(s_[a-z0-9_]+)\s*=\s*(?:sv_\w+|save)\b",
-                         after):
-        restored.add(m.group(1))
-    for m in re.finditer(r"memcpy\s*\(\s*(s_[a-z0-9_]+)\s*,\s*sv_", after):
-        restored.add(m.group(1))
     saved = set()
-    for m in re.finditer(r"=\s*(s_[a-z0-9_]+)\s*[;,]", blk):
-        saved.add(m.group(1))
-    for m in re.finditer(r"memcpy\s*\(\s*sv_\w+\s*,\s*(s_[a-z0-9_]+)", blk):
-        saved.add(m.group(1))
+    if "wk_world_load" in fns and "wk_world_save" in fns:
+        # 0.74.2: the shadow saves and restores THE WORLD RECORD - the same
+        # record the rollback ring keeps and the WORLD packet carries; what
+        # it restores is what wk_world_load() assigns, what it saves is
+        # what wk_world_save() reads
+        if not re.search(r"\bwk_world_save\s*\(", blk[:blk.find(
+                "s_wk_shadowing = true")]) or \
+           not re.search(r"\bwk_world_load\s*\(", after):
+            print("anchor gone: the shadow must wk_world_save() before "
+                  "and wk_world_load() after its loop")
+            return 2
+        la, lb = fns["wk_world_load"]
+        for m in re.finditer(r"(?<![\w.>])(s_[a-z0-9_]+)\s*=\s*w->", s[la:lb]):
+            restored.add(m.group(1))
+        for m in re.finditer(r"memcpy\s*\(\s*(s_[a-z0-9_]+)\s*,\s*w->",
+                             s[la:lb]):
+            restored.add(m.group(1))
+        sa, sb = fns["wk_world_save"]
+        for m in re.finditer(r"w->\w+\s*=\s*(s_[a-z0-9_]+)\b", s[sa:sb]):
+            saved.add(m.group(1))
+        for m in re.finditer(r"memcpy\s*\(\s*w->\w+\s*,\s*(s_[a-z0-9_]+)",
+                             s[sa:sb]):
+            saved.add(m.group(1))
+    else:
+        for m in re.finditer(r"(?<![\w.>])(s_[a-z0-9_]+)\s*=\s*(?:sv_\w+|save)\b",
+                             after):
+            restored.add(m.group(1))
+        for m in re.finditer(r"memcpy\s*\(\s*(s_[a-z0-9_]+)\s*,\s*sv_", after):
+            restored.add(m.group(1))
+        for m in re.finditer(r"=\s*(s_[a-z0-9_]+)\s*[;,]", blk):
+            saved.add(m.group(1))
+        for m in re.finditer(r"memcpy\s*\(\s*sv_\w+\s*,\s*(s_[a-z0-9_]+)", blk):
+            saved.add(m.group(1))
 
     bad = []
     for name in sorted(writes):

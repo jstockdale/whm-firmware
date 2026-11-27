@@ -369,8 +369,7 @@ static esp_err_t h_walk_api(httpd_req_t *r)
         httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "verb?");
         return ESP_FAIL;
     }
-    uint32_t ex = whm_ui_walk_step() + 1;
-    whm_sync_walk_input_send(act, ex, 0.0f);
+    uint32_t ex = whm_ui_walk_send(act, 0.0f);
     char js[64];
     snprintf(js, sizeof js, "{\"ok\":1,\"act\":%u,\"step\":%lu}",
              act, (unsigned long)ex);

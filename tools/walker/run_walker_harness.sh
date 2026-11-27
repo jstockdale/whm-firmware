@@ -18,10 +18,12 @@ trap 'rm -rf "$OUT"' EXIT
 CAM_V2=0
 grep -q "void whm_ui_cam_set(int64_t anchor, uint32_t step, float c)" \
     "$SRC/ui.c" && CAM_V2=1
+WK_V3=0                 # 0.74.2: windowed inputs, WORLD, rollback
+grep -q "^void whm_ui_walk_input_rx2" "$SRC/ui.c" && WK_V3=1
 CF="-std=gnu11 -O1 -w -fno-builtin -fno-stack-protector -fno-common \
     -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
 INC="-I tools/walker -I tools/walker/stubinc -I $SRC"
-cc $CF $INC -c tools/walker/unit.c -o "$OUT/unit.o" ||
+cc $CF $INC -DWK_V3=$WK_V3 -c tools/walker/unit.c -o "$OUT/unit.o" ||
     { echo "panel build failed"; exit 2; }
 LIBC=$(cc -print-file-name=libc.so.6)
 LIBM=$(cc -print-file-name=libm.so.6)
@@ -58,7 +60,7 @@ open(out + "/undef", "w").write("\n".join(undef) + "\n")
 PY
 for U in 0 1; do
     objcopy --redefine-syms="$OUT/map$U" "$OUT/unit.o" "$OUT/unit$U.o" &&
-    cc $CF $INC -DUNIT=$U -DCAM_V2=$CAM_V2 -c tools/walker/stubs.c \
+    cc $CF $INC -DUNIT=$U -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -c tools/walker/stubs.c \
         -o "$OUT/stubs$U.o" || { echo "stub build failed"; exit 2; }
     # everything else the panel references: a loud zero (the driver
     # reports any that the walker path actually calls)
@@ -78,10 +80,12 @@ with open("%s/gen%d.c" % (out, u), "w") as f:
 PY
     cc $CF -c "$OUT/gen$U.c" -o "$OUT/gen$U.o" || { echo "gen failed"; exit 2; }
 done
-cc $CF -I tools/walker -DCAM_V2=$CAM_V2 -c tools/walker/driver.c \
+cc $CF -I tools/walker -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -c tools/walker/driver.c \
     -o "$OUT/driver.o" &&
 cc -o "$OUT/walker" "$OUT/driver.o" "$OUT/unit0.o" "$OUT/unit1.o" \
     "$OUT/stubs0.o" "$OUT/stubs1.o" "$OUT/gen0.o" "$OUT/gen1.o" -lm ||
     { echo "harness link failed"; exit 2; }
-echo "walker harness: $SRC/ui.c (camera belt v$((CAM_V2 + 1))), ${SECS} s per run"
+if [ "$WK_V3" = 1 ]; then API="world v3: windowed inputs, WORLD, rollback"
+else API="camera belt v$((CAM_V2 + 1))"; fi
+echo "walker harness: $SRC/ui.c ($API), ${SECS} s per run"
 TZ=UTC "$OUT/walker" "$SECS"

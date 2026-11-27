@@ -147,8 +147,7 @@ void app_main(void)
     {
         extern void whpad_set_inject(void (*)(uint8_t));
         void pad_inj(uint8_t act) {
-            whm_sync_walk_input_send(act, whm_ui_walk_step() + 1,
-                                     0.0f);
+            whm_ui_walk_send(act, 0.0f);
         }
         whpad_set_inject(pad_inj);
     }

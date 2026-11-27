@@ -20,7 +20,13 @@ bool        whm_ui_ota_active(void);
 void        whm_ui_walk_params_poke(void);
 uint32_t    whm_ui_walk_step(void);
 void        whm_ui_walk_input_rx(uint8_t act, uint32_t exec_step,
-                                 float arg);
+                                 float arg);       /* v2 wire: no window */
+void        whm_ui_walk_input_rx2(uint8_t act, int64_t anchor,
+                                  uint32_t exec_step, float arg);
+/* every walker input enters here (0.74.2): stamped from the shared clock
+   (a fleet line: from its deadline), sent fleet-wide, applied here;
+   returns the step it lands on */
+uint32_t    whm_ui_walk_send(uint8_t act, float arg);
 void        whm_ui_sas_show(const char *digits);
 void        whm_ui_sas_done(bool ok);
 void        whm_ui_walk_pure(bool on);
@@ -39,6 +45,14 @@ void        whm_ui_nye_join(const char *from, const char *tz,
 void        whm_ui_fw_test(int mode, int fast);
 void        whm_ui_fw_sparkle(int secs);
 void        whm_ui_cam_set(int64_t anchor, uint32_t step, float c);
+/* WORLD rx (0.74.2): the sync task posts; the render task compares/adopts */
+void        whm_ui_world_rx(int64_t anchor, uint8_t owner, uint16_t n_in,
+                            const void *w, uint16_t len);
+/* the fleet sky clock (0.74.1): the anchor's (UTC - TSF) and its zone */
+void        whm_ui_sky_offset(int64_t utc_minus_tsf_us);
+void        whm_ui_sky_tz(int tz_min);
+int         whm_ui_sky_tz_get(void);
+void        whm_ui_sky_dayclock(uint16_t minod);
 void        whm_ui_oracle_rx(uint32_t step, uint8_t a8,
                              uint64_t h, uint16_t hs);
 void        whm_ui_scroll_q8(uint8_t *now8, uint8_t *tgt8);

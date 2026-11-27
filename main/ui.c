@@ -242,8 +242,17 @@ static void pat_wander(int64_t t)
 
 static bool wall_now(struct tm *lt, suseconds_t *usec);
 static bool s_fw_hold;                    /* fireworks: chair hold */
-static int64_t s_fw_sparkle_until;        /* 'fw sparkle': bg-only test */
-static int64_t s_fw_sparkle_last;
+/* THE RUNNING SHOW, AS THE SIM KNOWS IT (0.74.2): world state - set and
+   ended inside the step (wk_show_eval), from the shared clock alone */
+enum { WKS_NONE, WKS_NIGHT, WKS_NYE };
+static struct __attribute__((packed)) {
+    int64_t start;          /* T0 on the shared clock; 0 = none */
+    int32_t year;           /* NYE: the new year; 0 = the nightly */
+    float scene_x0;         /* the stage, relative world x */
+    uint8_t kind;           /* WKS_* */
+    uint8_t fast, test, has_scene;
+} s_wks;
+_Static_assert(sizeof(s_wks) == 20, "show state: packed");
 /* WALKER OWNERSHIP: exactly one unit simulates; everyone renders the
  * beacon pose. Transfer is edge-triggered by containment in the
  * MOVING strip windows (scroll itself hands him off); a 1.2s
@@ -293,7 +302,6 @@ static bool wk_i_own(void)
 }
 static bool wk_nye_window(int32_t chunk);
 static float s_wk_scroll = 1.0f;          /* current (slewed) */
-static float s_wk_tgt_scroll = 1.0f;      /* target: console + NYE */
 static bool s_wk_alt_scarf;               /* friend wears teal */
 static void wk_sprite(int lx, int y, int64_t t);
 
@@ -308,6 +316,11 @@ static void wk_sprite(int lx, int y, int64_t t);
 #define WK_TICK_US   33000LL
 #define WK_ANCHOR_US 600000000LL
 #define WK_CAM_SPD   1.0f
+/* the camera's advance per step at scroll 1.0 (0.74.2): WK_CAM_SPD px/s
+   at WK_TICK_US - 0.033 px. It was written 0.0333: 18181 steps per
+   window then summed to 605.4 px against the 600 px the next window's
+   origin moves, and every window turn jumped the world 5.4 px BACK. */
+#define WK_CAM_PX    ((double)WK_CAM_SPD * (double)WK_TICK_US / 1e6)
 #define WK_GROUND    57
 #define WK_REACH     21
 
@@ -356,10 +369,82 @@ typedef struct {
     wsli_t  s[2]; uint8_t ns;
     int32_t gap_x; uint8_t gap_w;        /* 0 = no gap */
     bool bridged;
-    int32_t house_x;                     /* <0 = none */
+    int32_t house_x;                     /* WK_NOHOUSE = none */
 } wchunk_t;
 static wchunk_t s_wch[6];
 static const wchunk_t *wk_chunk(int32_t id);
+/* RELATIVE WORLD COORDINATES (0.74.2, the architecture review's FS-11).
+   The world used to be measured from px 0 at TSF 0: the window origin
+   was anchor * 600 px, so on a router up 92 days every walker x was a
+   float near 8e6 - 0.5 px apart. He walked at 77% pace (x + 0.65 rounded
+   to x + 0.5), and past 2^23 s (97 days) at 154% (rounded to x + 1); at
+   2^24 (194 days) a step of 0.65 rounded to nothing and he FROZE. Now
+   every sim coordinate - walker, camera, fire, hammock, stage, particles
+   - is relative to the window's origin and stays within a few thousand
+   px of 0. The terrain is still the absolute world (chunk ids absolute,
+   positions relative), so the land is the same land, the viewers and
+   the monitors see the same world, and the wire still says absolute. */
+#define WK_NOHOUSE INT32_MIN                 /* chunk without a house */
+static int64_t s_org_abs;                    /* window origin, absolute px */
+static int32_t s_org_id, s_org_off;          /* = s_org_id*64 + s_org_off */
+static inline int32_t wk_cid(float x)        /* relative x -> chunk id */
+{
+    return (int32_t)floorf((x + (float)s_org_off) / 64.0f) + s_org_id;
+}
+static inline int32_t wk_cbase(int32_t id)   /* chunk id -> relative x */
+{
+    return (id - s_org_id) * 64 - s_org_off;
+}
+static void wk_origin_set(int64_t anchor)
+{
+    s_org_abs = (int64_t)llround((double)anchor *
+                                 ((double)WK_ANCHOR_US / 1e6) *
+                                 (double)WK_CAM_SPD);
+    s_org_id = (int32_t)(s_org_abs / 64);
+    s_org_off = (int32_t)(s_org_abs - (int64_t)s_org_id * 64);
+    memset(s_wch, 0, sizeof(s_wch));   /* cached positions are relative */
+}
+
+/* THE WINDOW MODEL (0.74.2): which world a TSF instant belongs to. One
+   definition for the render task, the input stamp and the receivers, so
+   a show can hold its window open past the 600 s turn (wk_show_hold). */
+static int64_t wk_show_hold(int64_t a);        /* defined with the shows */
+static int64_t wk_window_end(int64_t a)        /* first TSF past window a */
+{
+    int64_t e = (a + 1) * WK_ANCHOR_US;
+    int64_t h = wk_show_hold(a);
+    return h > e ? h : e;
+}
+static int64_t wk_window_of(int64_t t)
+{
+    int64_t a = t / WK_ANCHOR_US;
+    /* a held window owns the slots it overruns (at most a few) */
+    for (int k = 1; k <= 4 && a - k >= 0; k++)
+        if (wk_show_hold(a - k) > t) return a - k;
+    return a;
+}
+/* the last step counter window a ever runs: ts(S) = base + (S+1)*tick
+   must fall before the window's end */
+static uint32_t wk_last_counter(int64_t a)
+{
+    int64_t span = wk_window_end(a) - a * WK_ANCHOR_US;
+    return (uint32_t)((span + WK_TICK_US - 1) / WK_TICK_US) - 2u;
+}
+/* the input stamp: the counter that runs 1-2 steps after 'at' (~50 ms,
+   the lead) in whatever window that is - past a window's last counter
+   it is the next window's first (0.74.0 dropped those: R9) */
+static void wk_stamp_at(int64_t at, int64_t *anchor, uint32_t *step)
+{
+    int64_t tt = at + WK_TICK_US;
+    int64_t a = wk_window_of(tt);
+    uint32_t st = (uint32_t)((tt - a * WK_ANCHOR_US) / WK_TICK_US);
+    if (st > wk_last_counter(a)) {
+        a = wk_window_of(wk_window_end(a));
+        st = 0;
+    }
+    *anchor = a;
+    *step = st;
+}
 static int wk_ham_pick(float near_x, float *pax, float *pbx)
 {
     /* Robin's hammock, v1 anchors: LADDERS (ground-reaching)
@@ -370,13 +455,13 @@ static int wk_ham_pick(float near_x, float *pax, float *pbx)
        to the midpoint, so every consumer's nearest-pick has
        distance zero to the same pair. */
     float ax[24]; int n = 0;
-    int32_t r0 = (int32_t)floorf((near_x - 40.0f) / 64.0f);
+    int32_t r0 = wk_cid(near_x - 40.0f);
     for (int ci = r0; ci <= r0 + 2 && n < 24; ci++) {
         const wchunk_t *c = wk_chunk(ci);
         for (int k = 0; k < c->nl && n < 24; k++)
             if (c->l[k].ybot >= WK_GROUND - 2)
                 ax[n++] = (float)c->l[k].x;
-        if (c->house_x >= 0 && n < 24)
+        if (c->house_x != WK_NOHOUSE && n < 24)
             ax[n++] = (float)c->house_x + 2.0f;
     }
     float bd = 1e9f; int found = 0;
@@ -394,17 +479,18 @@ static int wk_ham_pick(float near_x, float *pax, float *pbx)
     return found && bd < 45.0f;
 }
 
-static struct {
-    float x, y, vy, vx;
+static struct {             /* NO PADDING (0.74.2): the world snapshot */
+    float x, y, vy, vx;      /* compares raw bytes - fields are ordered */
+    float tgt;               /* widest first, and the size is asserted  */
+    float spd;               /* strolling pace, chosen at turns */
+    uint16_t timer;
     int8_t dir;
     uint8_t st, phase;
-    uint16_t timer;
-    float tgt;
     int8_t sdir;
     uint8_t turn_cd;         /* deliberate turns: no chattering */
-    float spd;               /* strolling pace, chosen at turns */
     uint8_t fresh;           /* just claimed somewhere new */
 } s_wk;
+_Static_assert(sizeof(s_wk) == 32, "walker pose: no padding");
 static uint32_t wk_h(uint32_t s);          /* defined just below */
 static uint32_t s_wk_steps;
 /* P1 input spine: control block + step-stamped event log. The log
@@ -412,8 +498,10 @@ static uint32_t s_wk_steps;
  * replay are the same consumer - one mechanism (doctrine 15 made
  * flesh). USER mode expires after 300 steps (10 s) of silence and
  * the walker shakes off and wanders. */
-static struct { uint8_t mode; uint32_t until; int8_t vx;
-                uint8_t jump; uint8_t seek; float seekx; } s_wkc;
+static struct { uint32_t until; float seekx; uint8_t mode; int8_t vx;
+                uint8_t jump; uint8_t seek; } s_wkc;    /* no padding */
+_Static_assert(sizeof(s_wkc) == 12, "control block: no padding");
+#define WKI_N 48
 static struct { uint32_t step; uint8_t act; float arg;
                 uint32_t stamp;            /* the SENDER's step (0.74.0):
                                               a late copy applies at the
@@ -428,9 +516,16 @@ static struct { uint32_t step; uint8_t act; float arg;
                                               the same step in EVERY later
                                               window */
                 uint8_t done;              /* applied by a LIVE step */
-                volatile uint8_t valid; } s_wki[32];
-static int64_t s_wk_ripple_us;        /* R2 ack: last input APPLY */
-static uint8_t s_wki_w;
+                volatile uint8_t valid; } s_wki[WKI_N];   /* WKI_N: the
+                                              render task's own (0.74.2) */
+static uint16_t s_wk_n_in;            /* inputs this window's sim applied */
+static float s_spd_user = 1.0f;       /* the speed the user set (act 6) -
+                                         a show hands the world back at it */
+static int64_t s_wk_ripple_ts;        /* R2 ack: the TSF of the step that
+                                         applied the last input (0.74.2:
+                                         it was esp_timer time, drawn
+                                         against the TSF frame clock -
+                                         the ripple never showed) */
 static volatile bool s_wkp_poke;   /* new subscriber wants params */
 
 static int64_t s_wk_anchor = -1;
@@ -442,7 +537,9 @@ static int64_t s_wk_anchor = -1;
  * watching the world go by always pays best. Fleet-deterministic -
  * built purely from the shared step stream, reset at each anchor. */
 #define WK_SEEN_N 48
-static struct { int32_t key; uint8_t visits; } s_wk_seen[WK_SEEN_N];
+static struct __attribute__((packed)) { int32_t key; uint8_t visits; }
+    s_wk_seen[WK_SEEN_N];                   /* packed: snapshot bytes */
+_Static_assert(sizeof(s_wk_seen) == 5 * WK_SEEN_N, "seen ring: packed");
 static uint8_t s_wk_seen_wr;
 
 /* ============= THE ORACLE: state-hash ladder =============
@@ -519,6 +616,16 @@ static void wk_oracle_judge(int i)
         s_orx[i].valid = 0; return;
     }
 }
+/* a re-run (rollback / WORLD) rewrote a rung: keep the ladder true */
+static void wk_oracle_rung_fix(void)
+{
+    for (int q = 0; q < 8; q++)
+        if (s_or_step[q] == s_wk_steps &&
+            s_or_a8[q] == (uint8_t)s_wk_anchor) {
+            wk_oracle_hash(&s_or_h[q], &s_or_hs[q]);
+            return;
+        }
+}
 void whm_ui_oracle_rx(uint32_t step, uint8_t a8, uint64_t h,
                       uint16_t hs)
 {
@@ -533,9 +640,12 @@ void whm_ui_oracle_rx(uint32_t step, uint8_t a8, uint64_t h,
         }
     }
     if (sl2 < 0) sl2 = oi2;
+    s_orx[sl2].valid = 0;
     s_orx[sl2].step = step; s_orx[sl2].a8 = a8;
-    s_orx[sl2].h = h; s_orx[sl2].hs = hs; s_orx[sl2].valid = 1;
-    wk_oracle_judge(sl2);
+    s_orx[sl2].h = h; s_orx[sl2].hs = hs;
+    __atomic_store_n(&s_orx[sl2].valid, 1, __ATOMIC_RELEASE);
+    /* judged by the render task at its next rung (0.74.2): judging here,
+       on the sync task, read rungs the render task was writing */
 }
 static uint8_t wk_visits(int32_t key)
 {
@@ -579,7 +689,7 @@ static float wk_scout(float x, int8_t dir)
 {
     if (s_wk_pure) return 0.0f;      /* bisection: no reward pull */
     float score = 0.0f;
-    int32_t id = (int32_t)floorf(x / 64.0f);
+    int32_t id = wk_cid(x);
     for (int d = -2; d <= 2; d++) {
         const wchunk_t *c = wk_chunk(id + d);
         for (int k = 0; k < c->np; k++) {
@@ -595,12 +705,12 @@ static float wk_scout(float x, int8_t dir)
 }
 
 
-static float wk_daylight(void);        /* defined below */
+static float wk_daylight_at(int64_t t);   /* defined below */
 
 /* CANOPY eligibility - both pure f(chunk geometry) */
 static bool wk_base_top(int fy)
 {
-    int32_t id = (int32_t)floorf(s_wk.x / 64.0f);
+    int32_t id = wk_cid(s_wk.x);
     for (int d = -1; d <= 1; d++) {
         const wchunk_t *c = wk_chunk(id + d);
         for (int k = 0; k < c->np; k++)
@@ -610,7 +720,7 @@ static bool wk_base_top(int fy)
 }
 static bool wk_base_clear(float x0, int fy, int8_t dir)
 {
-    int32_t id = (int32_t)floorf(x0 / 64.0f);
+    int32_t id = wk_cid(x0);
     for (int d = -1; d <= 1; d++) {
         const wchunk_t *c = wk_chunk(id + d);
         for (int k = 0; k < c->np; k++) {
@@ -662,12 +772,13 @@ static const wchunk_t *wk_chunk(int32_t id)
     if (wk_nye_window(id)) {
         memset(c, 0, sizeof(*c));
         c->id = id;
+        c->house_x = WK_NOHOUSE;  /* 0 is a real (relative) x now */
         return c;                 /* open ground under the party */
     }
     if (c->id == id && c->np) return c;
     uint32_t r = wk_h((uint32_t)id * 2654435761u + 0xB16B00B5u);
     c->id = id;
-    int32_t base = id * 64;
+    int32_t base = wk_cbase(id);        /* relative (FS-11) */
     c->np = (uint8_t)(3 + (r % 3));       /* 3-5: denser, taller */
     for (int k = 0; k < c->np; k++) {
         r = wk_h(r);
@@ -690,11 +801,11 @@ static const wchunk_t *wk_chunk(int32_t id)
     /* a house, sometimes (scenery; he strolls in front) */
     uint32_t hr = wk_h((uint32_t)id * 31337u);
     c->house_x = ((hr & 3) == 1)
-        ? base + 4 + (int32_t)((hr >> 4) % 44) : -1;
-    if (c->house_x >= 0 && c->gap_w &&
+        ? base + 4 + (int32_t)((hr >> 4) % 44) : WK_NOHOUSE;
+    if (c->house_x != WK_NOHOUSE && c->gap_w &&
         c->house_x + 14 > c->gap_x &&
         c->house_x < c->gap_x + c->gap_w + 2) {
-        c->house_x = -1;                  /* no houses over pits */
+        c->house_x = WK_NOHOUSE;          /* no houses over pits */
     }
     /* ladders + slides; ladder FEET must rest on something */
     c->nl = 0;
@@ -748,7 +859,7 @@ static const wchunk_t *wk_chunk(int32_t id)
 
 static bool wk_in_open_gap(float x)
 {
-    int32_t id = (int32_t)floorf(x / 64.0f);
+    int32_t id = wk_cid(x);
     for (int d = -1; d <= 1; d++) {
         const wchunk_t *c = wk_chunk(id + d);
         if (c->gap_w && !c->bridged &&
@@ -765,7 +876,7 @@ static bool wk_in_open_gap(float x)
    attempts what he cannot make. Pure f(chunks, x, dir). */
 static int wk_hop_scan(float x, int fy, int dir)
 {
-    int32_t rid = (int32_t)floorf((x + 250.0f) / 64.0f);
+    int32_t rid = wk_cid(x + 250.0f);
     int best = -1;
     for (int d = -1; d <= 1; d++) {
         const wchunk_t *c = wk_chunk(rid + d);
@@ -785,7 +896,7 @@ static int wk_hop_scan(float x, int fy, int dir)
 static bool wk_support(float x, int footy)
 {
     if (footy >= WK_GROUND) return !wk_in_open_gap(x);
-    int32_t id = (int32_t)floorf(x / 64.0f);
+    int32_t id = wk_cid(x);
     for (int d = -1; d <= 1; d++) {
         const wchunk_t *c = wk_chunk(id + d);
         for (int k = 0; k < c->np; k++) {
@@ -800,7 +911,7 @@ static bool wk_support(float x, int footy)
 
 static const wlad_t *wk_ladder_at(float x, int footy, bool from_top)
 {
-    int32_t id = (int32_t)floorf(x / 64.0f);
+    int32_t id = wk_cid(x);
     for (int d = -1; d <= 1; d++) {
         const wchunk_t *c = wk_chunk(id + d);
         for (int k = 0; k < c->nl; k++) {
@@ -814,7 +925,7 @@ static const wlad_t *wk_ladder_at(float x, int footy, bool from_top)
 
 static const wsli_t *wk_slide_at(float x, int footy)
 {
-    int32_t id = (int32_t)floorf(x / 64.0f);
+    int32_t id = wk_cid(x);
     for (int d = -1; d <= 1; d++) {
         const wchunk_t *c = wk_chunk(id + d);
         for (int k = 0; k < c->ns; k++) {
@@ -852,13 +963,16 @@ static float wk_cam(int64_t t)
     (void)t;
     return (float)s_cam_acc;
 }
+/* the camera on the ABSOLUTE world (FS-11): for the wire, the readouts
+   and the parallax layers, which were drawn against it all along */
+static double wk_cam_abs(void) { return (double)s_org_abs + s_cam_acc; }
 
 void whm_ui_walk_status(uint32_t *step, int *own, float *cam2,
                         float *x2)
 {
     *step = s_wk_steps;
     *own = wk_i_own() ? 1 : 0;
-    *cam2 = (float)s_cam_acc;
+    *cam2 = (float)wk_cam_abs();
     *x2 = s_wk.x;
 }
 
@@ -870,37 +984,17 @@ void whm_ui_scroll_q8(uint8_t *now8, uint8_t *tgt8)
                                                  : s_scr_to * 256.0f);
 }
 
-/* THE CAMERA BELT, STEP-ALIGNED (0.74.0 - field-caught on 0.73.3, and my
-   own regression: 0.73.1's B-1 fix made this handler run for the first
-   time). It wrote the owner's camera into the follower ON ARRIVAL, from
-   the network task: the camera as of SENDING, rounded to a 32-bit float -
-   0.5 px at the owner's 92-day router TSF. Every ~0.67 s the follower's
-   whole world was re-offset by the packet's flight (most broadcasts on
-   his Wi-Fi land >170 ms late) plus the rounding: +0.05..-0.8 px off its
-   own exact sum, scroll ticks up to ~1 s apart, now and then BACKWARDS.
-   The camera is pure f(anchor, step, shared scroll events), identical on
-   every replica by construction; the belt is only for a REAL divergence
-   (a scroll event one unit missed - FS-4). So the network task only
-   posts the packet here; the render task (wk_cam_belt) compares it with
-   its OWN camera at the packet's step, in the packet's window, and acts
-   only on a gap wider than 1.5 px and the float's own spacing. A healthy
-   follower's camera is never written: bit-identical to the owner's. */
-static struct {
-    volatile uint32_t seq;      /* seqlock: odd while the writer is in */
-    int64_t anchor;
-    uint32_t step;              /* camera increments summed into cam */
-    float cam;
-} s_camx;
-
+/* THE CAMERA BELT (0.74.0 - 0.74.1), RETIRED (0.74.2). The type-10
+   camera corrected a follower whose camera had drifted from the owner's
+   by more than 1.5 px - and only that: the correction came from a float
+   (0.25 px coarse on a 92-day router), anything under the dead band was
+   left alone, and the scroll ramp that caused the drift was never fixed,
+   so the 0.74.0 review left two panels a column apart in 26-86% of frames
+   after a single correction. The WORLD packet now carries the camera, its
+   progress mark and the ramp exactly; type 10 is for the viewers. */
 void whm_ui_cam_set(int64_t anchor, uint32_t step, float c)
 {
-    uint32_t q = s_camx.seq + 1u;      /* one writer: the sync rx task */
-    __atomic_store_n(&s_camx.seq, q, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    s_camx.anchor = anchor;
-    s_camx.step = step;
-    s_camx.cam = c;
-    __atomic_store_n(&s_camx.seq, q + 1u, __ATOMIC_RELEASE);
+    (void)anchor; (void)step; (void)c;
 }
 
 static void wk_respawn(int64_t t, uint8_t n)
@@ -960,6 +1054,10 @@ static void wk_respawn(int64_t t, uint8_t n)
        he stayed user-driven. The replay re-applies this window's inputs
        from the (window-tagged) log. */
     memset(&s_wkc, 0, sizeof(s_wkc));
+    s_wk_n_in = 0;
+    s_wk_ripple_ts = 0;
+    memset(&s_wks, 0, sizeof(s_wks));   /* a show is re-found by its step */
+    s_fw_hold = false;
 }
 
 static int32_t s_wk_last_chunk = INT32_MIN;
@@ -988,7 +1086,6 @@ static void wk_scroll_target(float v)
     s_scr_from = wk_scroll_at(s_wk_steps);
     s_scr_to = v;
     s_scr_step = s_wk_steps;
-    s_wk_tgt_scroll = v;               /* legacy readers */
 }
 
 /* THE EDGE LAW (owner's spec, verbatim in mechanism): the walker
@@ -1009,6 +1106,88 @@ static int wk_own_strip(float x, float cam2, int n)
    shadow's future step made the next live call see the counter run
    backwards, take it for a window turn, and re-sum from step 0 */
 static uint32_t s_cam_done;
+
+/* THE WORLD (0.74.2): everything one step of the sim reads and writes
+   that outlives the step, in one packed, padding-free record. The shadow
+   sim saves and restores it, the rollback ring keeps one per step, and
+   the owner's WORLD packet carries it byte for byte - so "two panels
+   agree" is memcmp. tools/gates/walker_shadow_check.py proves every
+   static that wk_advance_one() can write is in here (or a pure cache, or
+   bookkeeping written only outside the shadow). */
+typedef struct __attribute__((packed)) {
+    double cam;                  /* s_cam_acc: the relative camera */
+    int64_t ripple_ts;
+    __typeof__(s_wk) wk;
+    __typeof__(s_wkc) wkc;
+    uint32_t steps;
+    int32_t last_chunk;
+    uint32_t cam_done;
+    float scroll;                /* s_wk_scroll readout */
+    float scr_from, scr_to;      /* the scroll ramp (FS-4) */
+    uint32_t scr_step;
+    float fire_x, ham_ax, ham_bx;
+    uint8_t fire_done, fw_hold, pure, seen_wr;
+    uint16_t n_in;               /* inputs applied this window */
+    float spd_user;              /* the speed the user set (act 6) */
+    __typeof__(s_wks) wks;       /* the running show (FS-8) */
+    __typeof__(s_wk_seen) seen;
+} wk_world_t;
+
+static void wk_world_save(wk_world_t *w)
+{
+    memset(w, 0, sizeof(*w));
+    w->cam = s_cam_acc;
+    w->ripple_ts = s_wk_ripple_ts;
+    w->wk = s_wk;
+    w->wkc = s_wkc;
+    w->steps = s_wk_steps;
+    w->last_chunk = s_wk_last_chunk;
+    w->cam_done = s_cam_done;
+    w->scroll = s_wk_scroll;
+    w->scr_from = s_scr_from;
+    w->scr_to = s_scr_to;
+    w->scr_step = s_scr_step;
+    w->fire_x = s_fire_x;
+    w->ham_ax = s_ham_ax;
+    w->ham_bx = s_ham_bx;
+    w->fire_done = s_fire_done ? 1 : 0;
+    w->fw_hold = s_fw_hold ? 1 : 0;
+    w->pure = s_wk_pure ? 1 : 0;
+    w->seen_wr = s_wk_seen_wr;
+    w->n_in = s_wk_n_in;
+    w->spd_user = s_spd_user;
+    w->wks = s_wks;
+    memcpy(w->seen, s_wk_seen, sizeof(s_wk_seen));
+}
+
+static void wk_world_load(const wk_world_t *w)
+{
+    s_cam_acc = w->cam;
+    s_wk_ripple_ts = w->ripple_ts;
+    s_wk = w->wk;
+    s_wkc = w->wkc;
+    s_wk_steps = w->steps;
+    s_wk_last_chunk = w->last_chunk;
+    s_cam_done = w->cam_done;
+    s_wk_scroll = w->scroll;
+    s_scr_from = w->scr_from;
+    s_scr_to = w->scr_to;
+    s_scr_step = w->scr_step;
+    s_fire_x = w->fire_x;
+    s_ham_ax = w->ham_ax;
+    s_ham_bx = w->ham_bx;
+    s_fire_done = w->fire_done != 0;
+    s_fw_hold = w->fw_hold != 0;
+    s_wk_pure = w->pure != 0;
+    s_wk_seen_wr = w->seen_wr;
+    s_wk_n_in = w->n_in;
+    s_spd_user = w->spd_user;
+    s_wks = w->wks;
+    memcpy(s_wk_seen, w->seen, sizeof(s_wk_seen));
+}
+
+static wk_world_t s_wk_shadow_sv;       /* the shadow's saved present */
+
 static void wk_cam_sync(void)
 {
     /* ONE CAMERA, per-step and pure: advance only for steps this
@@ -1017,44 +1196,10 @@ static void wk_cam_sync(void)
        identical sum in the identical order - by construction. */
     if (s_wk_steps < s_cam_done) s_cam_done = 0;   /* window turned */
     for (uint32_t s = s_cam_done; s < s_wk_steps; s++)
-        s_cam_acc += 0.0333 * (double)WK_CAM_SPD *
+        s_cam_acc += WK_CAM_PX *
                      (double)wk_scroll_at(s + 1);
     s_cam_done = s_wk_steps;
     s_wk_scroll = wk_scroll_at(s_wk_steps);
-}
-
-/* The belt's reader (see s_camx above): render task, after the step
-   loop. 'step' on the wire is the number of camera increments in 'cam'
-   (the sender's s_cam_done), so both sides compare like with like. */
-static uint32_t s_camx_done;            /* last packet consumed (seq) */
-static void wk_cam_belt(void)
-{
-    uint32_t q = __atomic_load_n(&s_camx.seq, __ATOMIC_ACQUIRE);
-    if (q == s_camx_done || (q & 1u)) return;    /* nothing new / mid-write */
-    int64_t an = s_camx.anchor;
-    uint32_t st = s_camx.step;
-    float c = s_camx.cam;
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&s_camx.seq, __ATOMIC_RELAXED) != q)
-        return;                                  /* torn: take the next */
-    s_camx_done = q;
-    if (wk_i_own() || s_wk_replaying || an != s_wk_anchor) return;
-    /* MY camera at the packet's step: unwind or project my own sum from
-       my mark - at most 2 s of steps, where my scroll profile is exact */
-    if (st + 60u < s_cam_done || st > s_cam_done + 60u) return;
-    double mine = s_cam_acc;
-    for (uint32_t s = st; s < s_cam_done; s++)
-        mine -= 0.0333 * (double)WK_CAM_SPD * (double)wk_scroll_at(s + 1);
-    for (uint32_t s = s_cam_done; s < st; s++)
-        mine += 0.0333 * (double)WK_CAM_SPD * (double)wk_scroll_at(s + 1);
-    double gap = (double)c - mine;
-    double sp = fabs((double)c) * (1.0 / 8388608.0);  /* >= float spacing */
-    double lim = 2.0 * sp > 1.5 ? 2.0 * sp : 1.5;
-    if (gap <= lim && gap >= -lim) return;           /* healthy: untouched */
-    s_cam_acc += gap;                                /* real divergence */
-    whm_lts();
-    printf("walker: CAM SNAP %+.2f px @%lu (cameras diverged - a missed "
-           "scroll event?)\n", gap, (unsigned long)st);
 }
 
 static void wk_step(int64_t t, uint8_t n);
@@ -1078,28 +1223,243 @@ static void wk_advance_one(int64_t ts, uint8_t n)
     wk_cam_sync();                     /* exact to this step */
 }
 
+/* ---- THE PAST, KEPT (0.74.2): rollback and exact healing -------------
+   Every panel keeps the last WKR_N worlds (one per step, saved before the
+   step runs). Two things rewrite the past from there:
+   - an input that arrives after its step already ran (the 0.74.0 "late
+     path" applied it a step or more late - on THIS panel only, so the
+     panels then held different worlds): the panel reloads the world at
+     the input's step and re-runs to now, the input in its place;
+   - the owner's WORLD packet: the owner's complete world at a step. A
+     follower compares it with its own world at that step, byte for byte,
+     and on any difference adopts it and re-runs to now. Nothing is ever
+     corrected by a delta or a threshold again.
+   Re-running is quiet (s_wk_replaying): no keyframe, no oracle, no WORLD,
+   no console line; an input applied for the first time still acks. */
+#define WKR_N 64                              /* 2.1 s of steps */
+EXT_RAM_BSS_ATTR static wk_world_t s_wkr[WKR_N];
+static int64_t s_wkr_an[WKR_N];               /* the window of each */
+static uint32_t s_wk_rollbacks, s_wk_resyncs, s_wk_wld_ok, s_wk_wld_defer,
+                s_wk_wld_stale;
+static void wk_ring_put(void)
+{
+    int i = (int)(s_wk_steps % WKR_N);
+    wk_world_save(&s_wkr[i]);
+    s_wkr_an[i] = s_wk_anchor;
+}
+static const wk_world_t *wk_ring_get(uint32_t st)
+{
+    int i = (int)(st % WKR_N);
+    if (s_wkr_an[i] != s_wk_anchor || s_wkr[i].steps != st) return NULL;
+    return &s_wkr[i];
+}
+static void wk_oracle_rung_fix(void);
+/* re-run from the world now loaded (state s_wk_steps) up to state 'to' */
+static void wk_resim(uint32_t to, uint8_t n)
+{
+    bool rp = s_wk_replaying;
+    s_wk_replaying = true;
+    while (s_wk_steps < to) {
+        int64_t ts = s_wk_anchor * WK_ANCHOR_US +
+                     (int64_t)(s_wk_steps + 1) * WK_TICK_US;
+        wk_ring_put();
+        wk_advance_one(ts, n);
+        if ((s_wk_steps % 32u) == 0u) wk_oracle_rung_fix();
+        s_wk_steps++;
+    }
+    s_wk_replaying = rp;
+}
+/* an input whose step this sim already ran: back to that step */
+static bool wk_rollback(uint8_t n)
+{
+    uint32_t s0 = UINT32_MAX;
+    for (int ii = 0; ii < WKI_N; ii++) {
+        if (s_wki[ii].valid && !s_wki[ii].done &&
+            s_wki[ii].anchor == s_wk_anchor &&
+            s_wki[ii].step < s_wk_steps && s_wki[ii].step < s0)
+            s0 = s_wki[ii].step;
+    }
+    if (s0 == UINT32_MAX) return false;
+    const wk_world_t *w = wk_ring_get(s0);
+    if (!w) return false;                     /* past the horizon */
+    uint32_t to = s_wk_steps;
+    wk_world_load(w);
+    wk_resim(to, n);
+    s_wk_rollbacks++;
+    return true;
+}
+
+/* the owner's WORLD, posted by the sync task (seqlock: one writer) */
+static struct {
+    volatile uint32_t seq;
+    int64_t anchor;
+    uint8_t owner;
+    uint16_t n_in;
+    wk_world_t w;
+} s_wldx;
+static uint32_t s_wldx_done;
+static struct { int64_t anchor; uint8_t owner; uint16_t n_in; bool on;
+                wk_world_t w; } s_wld_in;     /* taken, waiting its step */
+static bool s_wk_world_poke;                  /* owner: send one now */
+static int64_t s_wki_last_rx;                 /* TSF of the newest input */
+
+void whm_ui_world_rx(int64_t anchor, uint8_t owner, uint16_t n_in,
+                     const void *w, uint16_t len)
+{
+    if (len != sizeof(wk_world_t)) return;    /* another layout: ignore */
+    uint32_t q = s_wldx.seq + 1u;
+    __atomic_store_n(&s_wldx.seq, q, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    s_wldx.anchor = anchor;
+    s_wldx.owner = owner;
+    s_wldx.n_in = n_in;
+    memcpy(&s_wldx.w, w, sizeof(wk_world_t));
+    __atomic_store_n(&s_wldx.seq, q + 1u, __ATOMIC_RELEASE);
+}
+
+static void wk_world_take(void)
+{
+    uint32_t q = __atomic_load_n(&s_wldx.seq, __ATOMIC_ACQUIRE);
+    if (q == s_wldx_done || (q & 1u)) return;
+    s_wld_in.anchor = s_wldx.anchor;
+    s_wld_in.owner = s_wldx.owner;
+    s_wld_in.n_in = s_wldx.n_in;
+    memcpy(&s_wld_in.w, &s_wldx.w, sizeof(wk_world_t));
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&s_wldx.seq, __ATOMIC_RELAXED) != q) return;
+    s_wldx_done = q;
+    s_wld_in.on = true;
+}
+
+/* render task, after the step loop: judge the owner's world at its step */
+static void wk_world_judge(uint8_t n)
+{
+    wk_world_take();
+    if (!s_wld_in.on) return;
+    if (s_wld_in.anchor != s_wk_anchor || wk_i_own() ||
+        s_wld_in.owner >= s_w_n ||
+        (s_wko.owner != s_wld_in.owner && s_wko.owner != 0xFF)) {
+        s_wld_in.on = false;                  /* not my world's owner */
+        return;
+    }
+    uint32_t st = s_wld_in.w.steps;
+    if (st > s_wk_steps) return;              /* ahead of me: wait */
+    s_wld_in.on = false;
+    static wk_world_t now9;
+    const wk_world_t *mine;
+    if (st == s_wk_steps) { wk_world_save(&now9); mine = &now9; }
+    else mine = wk_ring_get(st);
+    if (!mine) { s_wk_wld_stale++; return; }  /* older than my past */
+    if (memcmp(mine, &s_wld_in.w, sizeof(wk_world_t)) == 0) {
+        s_wk_wld_ok++;
+        return;
+    }
+    /* I hold an input the owner hasn't applied yet (it is in flight):
+       its next WORLD will carry it - don't throw mine away for ~2 s */
+    int64_t now = whm_wifi_tsf_now();
+    if (mine->n_in > s_wld_in.w.n_in && s_wki_last_rx > 0 &&
+        now - s_wki_last_rx < (int64_t)WKR_N * WK_TICK_US) {
+        s_wk_wld_defer++;
+        return;
+    }
+    uint32_t to = s_wk_steps;
+    wk_world_load(&s_wld_in.w);
+    wk_resim(to, n);
+    s_wk_resyncs++;
+    whm_lts();
+    printf("walker: RESYNC @%lu - adopted the owner's world (%lu steps "
+           "re-run)\n", (unsigned long)st, (unsigned long)(to - st));
+}
+
+/* the owner, after the step loop: its world every 16 steps, and at once
+   after an input or a rewrite of the past */
+static void wk_world_send(void)
+{
+    static uint32_t last;
+    static int64_t last_an = -1;
+    if (s_w_n <= 1 || !wk_i_own() || s_wk_replaying) return;
+    if (!s_wk_world_poke && last_an == s_wk_anchor &&
+        s_wk_steps / 16u == last / 16u) return;
+    s_wk_world_poke = false;
+    last = s_wk_steps;
+    last_an = s_wk_anchor;
+    static wk_world_t w9;
+    wk_world_save(&w9);
+    whm_sync_world_send(s_wk_anchor, s_w_idx, w9.n_in, &w9,
+                        (uint16_t)sizeof(w9));
+}
+
+static void wk_show_eval(int64_t ts);         /* with the shows */
+/* the canonical input order: act, the argument's bits, the stamp */
+static bool wk_in_less(int i, int j)
+{
+    if (s_wki[i].act != s_wki[j].act) return s_wki[i].act < s_wki[j].act;
+    float fi = s_wki[i].arg, fj = s_wki[j].arg;
+    uint32_t ai, aj;
+    memcpy(&ai, &fi, 4);
+    memcpy(&aj, &fj, 4);
+    if (ai != aj) return ai < aj;
+    return s_wki[i].stamp < s_wki[j].stamp;
+}
+
 static void wk_step(int64_t t, uint8_t n)
 {
     uint8_t st_in = (uint8_t)s_wk.st;
-    for (int ii = 0; ii < 32; ii++) {        /* input log: apply at
-                                                the stamped step */
+    /* THE INPUTS OF THIS STEP, IN ONE ORDER ON EVERY PANEL (0.74.2): by
+       act, then the argument's bits, then the stamp. They used to apply
+       in log-slot order - each panel's log fills in its own arrival order
+       - and the last one applied won: 'left' on one panel and 'right' on
+       the other 50 ms apart left the two worlds apart for up to 17 s (the
+       0.74.0 review's R2). At most 16 a step: the 16 first in this order,
+       the same 16 everywhere. */
+    int ord[16], no = 0;
+    for (int ii = 0; ii < WKI_N; ii++) {
         if (!s_wki[ii].valid || s_wki[ii].step != s_wk_steps ||
             s_wki[ii].anchor != s_wk_anchor)
             continue;
+        if (no == 16 && !wk_in_less(ii, ord[15])) continue;
+        int j = no < 16 ? no++ : 15;
+        while (j > 0 && wk_in_less(ii, ord[j - 1])) {
+            ord[j] = ord[j - 1];
+            j--;
+        }
+        ord[j] = ii;
+    }
+    for (int k = 0; k < no; k++) {
+        int ii = ord[k];
         uint8_t a = s_wki[ii].act;
-        if (!s_wk_shadowing) {               /* FUTURES DON'T ACK (0.74.0,
-                                                FS-7): the shadow applied
-                                                an input steps early - the
-                                                ripple fired before the
-                                                walker moved and 'walk lat'
-                                                timed the shadow */
-            s_wk_ripple_us = esp_timer_get_time();   /* ack ripple */
+        s_wk_ripple_ts = t;                  /* ack ripple: world state */
+        s_wk_n_in++;
+        if (!s_wk_shadowing) {
+            s_wk_world_poke = true;                  /* owner: tell */
+        }
+        if (!s_wk_shadowing && !s_wki[ii].done) {   /* FUTURES DON'T ACK
+                                                (0.74.0, FS-7): the shadow
+                                                applied an input steps
+                                                early and 'walk lat' timed
+                                                the shadow; a re-simulated
+                                                past (0.74.2) acks once */
             extern void whm_sync_lat_apply(void);
             whm_sync_lat_apply();                    /* 25ms-law ring */
             s_wki[ii].done = 1;              /* the late path's ledger */
         }
+        if (a == 6) {                        /* WORLD SPEED (FS-4): a step
+                                                event like any other - it
+                                                used to stamp the ramp at
+                                                whatever step each unit's
+                                                fleet task happened to see
+                                                (R1: split for good) */
+            s_spd_user = s_wki[ii].arg;
+            wk_scroll_target(s_spd_user);
+            continue;
+        }
+        if (a == 8) { s_wk_pure = s_wki[ii].arg != 0.0f; continue; }
+        if (a == 7) continue;        /* a test show: the schedule holds it
+                                        (wk_inputs_drain), the step only
+                                        counts it - and a late one still
+                                        re-runs the past from its step */
         if (a == 0) { s_wkc.mode = 0; }
-        else {
+        else if (a <= 5) {
             s_wkc.mode = 1;
             s_wkc.until = s_wki[ii].stamp + 300;
             if (a == 1) s_wkc.vx = -1;
@@ -1108,9 +1468,14 @@ static void wk_step(int64_t t, uint8_t n)
             else if (a == 4) s_wkc.jump = 1;
             else if (a == 5) {           /* SEEK world-x: the visit
                                             verb - steer-to-edge is
-                                            just an input */
+                                            just an input. The x is
+                                            the ABSOLUTE world's
+                                            (FS-11): made relative
+                                            here, the same on every
+                                            panel */
                 s_wkc.seek = 1;
-                s_wkc.seekx = s_wki[ii].arg;
+                s_wkc.seekx = (float)((double)s_wki[ii].arg -
+                                      (double)s_org_abs);
             }
             if (a != 5 && a != 4) s_wkc.seek = 0;
         }
@@ -1119,13 +1484,14 @@ static void wk_step(int64_t t, uint8_t n)
         s_wkc.mode = 0;          /* shakes off, wanders again */
         s_wkc.jump = 0;
     }
+    wk_show_eval(t);             /* the show takes the world (FS-8) */
     /* STEP-TIME GENERATOR (doctrine 13): reward marks are a pure
        function of the trajectory - one mark per chunk ENTRY, inside
        the step, so a late entrant's replay produces the identical
        seen[] a continuous runner built. The 0.32.0 wall-clock beacon
        marks made replay != continuous: the -21px entry drift. */
     {
-        int32_t ch = (int32_t)floorf(s_wk.x / 64.0f);
+        int32_t ch = wk_cid(s_wk.x);
         if (ch != s_wk_last_chunk) {
             s_wk_last_chunk = ch;
             wk_mark(ch);
@@ -1203,7 +1569,7 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.tgt = (float)ld->ybot;
             break;
         }
-        int32_t id = (int32_t)floorf(s_wk.x / 64.0f);
+        int32_t id = wk_cid(s_wk.x);
         for (int d = -1; d <= 1 && s_wk.st == WK_WALK; d++) {
             const wchunk_t *c = wk_chunk(id + d);
             for (int k = 0; k < c->np; k++) {
@@ -1274,7 +1640,7 @@ static void wk_step(int64_t t, uint8_t n)
             }
             break;
         }
-        if (wk_daylight() > 0.5f) s_fire_done = false;
+        if (wk_daylight_at(t) > 0.5f) s_fire_done = false;
         float off = s_wk.x - center;
         bool away = (off > 0 && s_wk.dir > 0) ||
                     (off < 0 && s_wk.dir < 0);
@@ -1289,7 +1655,7 @@ static void wk_step(int64_t t, uint8_t n)
                 s_wk.st = WK_GOCHAIR;
             s_wk.turn_cd = 90;
         } else if (fy >= WK_GROUND && !s_wk.turn_cd &&
-                   wk_daylight() < 0.12f && !s_fire_done &&
+                   wk_daylight_at(t) < 0.12f && !s_fire_done &&
                    r % 2200 == 7) {        /* Robin's campfire */
             float fx9 = s_wk.x + 14.0f;
             for (int g9 = 0; g9 < 6 &&
@@ -1431,7 +1797,7 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.timer = 10;
             /* THE PARASOL: daytime + a pure roll -> phase=1 rides
                the Whole Pose wire for free (SIT never used it). */
-            s_wk.phase = (wk_daylight() > 0.55f &&
+            s_wk.phase = (wk_daylight_at(t) > 0.55f &&
                           (wk_rnd(0xD2u) % 100) < 22) ? 1 : 0;
         }
         break;
@@ -1558,7 +1924,7 @@ static void wk_step(int64_t t, uint8_t n)
         s_wk.phase++;
         s_wk.y -= 0.5f;
         int fy2 = (int)lroundf(s_wk.y);
-        int32_t rid = (int32_t)floorf((s_wk.x + 250.0f) / 64.0f);
+        int32_t rid = wk_cid(s_wk.x + 250.0f);
         for (int d = 0; d <= 1 && s_wk.st == WK_SHIMMY; d++) {
             const wchunk_t *c = wk_chunk(rid + d);
             for (int k = 0; k < c->np; k++) {
@@ -1689,12 +2055,139 @@ static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
     }
 }
 
-/* daylight factor from the REAL wall clock: 0 = night, 1 = day */
-static bool wall_now(struct tm *lt, suseconds_t *usec);   /* fwd */
-static float wk_daylight(void)
+/* THE FLEET SKY CLOCK (0.74.1, FS-6): the walker's world - daylight, the
+   campfire's night, the synth sky, the sun, the comets, the wonders, the
+   midnight show - read each panel's OWN wall clock at the moment it ran:
+   two SNTP clocks tens of ms apart, two time zones if one was set wrong.
+   At every threshold (20:00, 06:00, 03:00, 05:00, midnight) the panels
+   crossed it frames apart - a different sky, and a campfire lit on one
+   panel only (the sim forked). Now the world's time is a pure function
+   of the TSF time it is drawn or stepped for: t + the fleet's (UTC - TSF)
+   offset in whole seconds, read off the anchor's own announce (sticky:
+   it moves only on a real clock step, > 1.5 s), shown in the anchor's
+   zone (learned from its dayclock, to the quarter hour). Every panel
+   computes the same second for the same t. Alone, a panel uses its own
+   offset and zone - the same rules, with nobody to disagree with. */
+static int64_t s_sky_off_s = INT64_MIN;     /* UTC - TSF, whole seconds */
+static int16_t s_sky_tz = INT16_MIN;        /* local - UTC, minutes     */
+static portMUX_TYPE s_sky_mux = portMUX_INITIALIZER_UNLOCKED;
+/* the render task's copies, taken once per frame (wk_sky_prime): the sim
+   reads only these - stable for the frame and for any re-run, and the
+   64-bit offset can't tear under the sync task's writes (0.74.2) */
+static int64_t s_sky_off_ui = INT64_MIN;
+static int16_t s_sky_tz_ui = INT16_MIN, s_sky_own_ui;
+
+static int64_t sky_round_s(int64_t us)
+{
+    return (us >= 0 ? us + 500000 : us - 499999) / 1000000;
+}
+
+void whm_ui_sky_offset(int64_t utc_minus_tsf_us)
+{
+    portENTER_CRITICAL(&s_sky_mux);
+    if (s_sky_off_s == INT64_MIN ||
+        llabs(utc_minus_tsf_us - s_sky_off_s * 1000000) > 1500000)
+        s_sky_off_s = sky_round_s(utc_minus_tsf_us);
+    portEXIT_CRITICAL(&s_sky_mux);
+}
+
+void whm_ui_sky_tz(int tz_min)
+{
+    int q = (int)lroundf((float)tz_min / 15.0f) * 15;   /* quarter hours */
+    if (q < -720 || q > 840) return;
+    portENTER_CRITICAL(&s_sky_mux);
+    s_sky_tz = (int16_t)q;
+    portEXIT_CRITICAL(&s_sky_mux);
+}
+
+int whm_ui_sky_tz_get(void)
+{
+    portENTER_CRITICAL(&s_sky_mux);
+    int z = s_sky_tz == INT16_MIN ? 0 : s_sky_tz;
+    portEXIT_CRITICAL(&s_sky_mux);
+    return z;
+}
+
+static int sky_own_tz(void);
+/* the anchor's dayclock carries ITS sky's minute of day: against our
+   shared UTC that is its zone. +13 and -11 are the same minute of day -
+   take the candidate nearest our own zone (the usual case: the same). */
+void whm_ui_sky_dayclock(uint16_t minod)
+{
+    portENTER_CRITICAL(&s_sky_mux);
+    int64_t off = s_sky_off_s;
+    portEXIT_CRITICAL(&s_sky_mux);
+    if (off == INT64_MIN || minod >= 1440) return;
+    int64_t tsf = whm_wifi_tsf_now();
+    if (tsf <= 0) return;
+    int64_t utc = tsf / 1000000 + off;
+    int utc_mod = (int)(((utc / 60) % 1440 + 1440) % 1440);
+    int d = (((int)minod - utc_mod) % 1440 + 1440) % 1440;   /* 0..1439 */
+    int own = sky_own_tz();
+    int alt = d - 1440;
+    int pick = abs(d - own) <= abs(alt - own) ? d : alt;
+    whm_ui_sky_tz(pick);
+}
+
+static int sky_own_tz(void)
+{
+    time_t now = time(NULL);
+    struct tm lt, gt;
+    localtime_r(&now, &lt);
+    gmtime_r(&now, &gt);
+    int dd = lt.tm_yday - gt.tm_yday;         /* portable gmtoff */
+    if (dd > 1) dd = -1; else if (dd < -1) dd = 1;
+    int m = (dd * 24 + lt.tm_hour - gt.tm_hour) * 60 +
+            (lt.tm_min - gt.tm_min);
+    return (int)lroundf((float)m / 15.0f) * 15;
+}
+
+/* render task, once per frame, BEFORE the sim: a panel alone takes its
+   own clock's offset, and the sim's copies of the sky clock are taken */
+static void wk_sky_prime(void)
+{
+    static int64_t last_own;
+    int64_t up = esp_timer_get_time();
+    if (s_sky_off_ui == INT64_MIN || up - last_own > 1000000 ||
+        last_own == 0) {
+        last_own = up;
+        portENTER_CRITICAL(&s_sky_mux);
+        bool unset = s_sky_off_s == INT64_MIN;
+        portEXIT_CRITICAL(&s_sky_mux);
+        if (unset) {                          /* alone: my own offset */
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            int64_t tsf = whm_wifi_tsf_now();
+            if (tsf > 0 && tv.tv_sec >= 1735689600LL)
+                whm_ui_sky_offset((int64_t)tv.tv_sec * 1000000 +
+                                  tv.tv_usec - tsf);
+        }
+        s_sky_own_ui = (int16_t)sky_own_tz();
+    }
+    portENTER_CRITICAL(&s_sky_mux);
+    s_sky_off_ui = s_sky_off_s;
+    s_sky_tz_ui = s_sky_tz;
+    portEXIT_CRITICAL(&s_sky_mux);
+}
+
+/* the world's local time at TSF time t; false = no valid time yet. Pure:
+   the render task's copies of the fleet sky clock, nothing else */
+static bool wk_wall_tm(int64_t t, struct tm *lt)
+{
+    if (t <= 0 || s_sky_off_ui == INT64_MIN) return false;
+    int64_t utc = t / 1000000 + s_sky_off_ui;
+    if (utc < 1735689600LL) return false;     /* pre-2025: not a time */
+    int tz = s_sky_tz_ui == INT16_MIN ? s_sky_own_ui : s_sky_tz_ui;
+    time_t loc = (time_t)(utc + (int64_t)tz * 60);
+    gmtime_r(&loc, lt);
+    return true;
+}
+
+/* daylight factor at TSF time t: 0 = night, 1 = day */
+static float wk_daylight_at(int64_t t)
 {
     struct tm lt;
-    if (!wall_now(&lt, NULL)) return 1.0f;
+    if (!wk_wall_tm(t, &lt)) return 1.0f;
     float hm = (float)lt.tm_hour + (float)lt.tm_min / 60.0f;
     if (hm < 6.0f || hm >= 20.0f) return 0.0f;
     if (hm < 8.0f)  return (hm - 6.0f) / 2.0f;
@@ -1712,35 +2205,32 @@ static float wk_daylight(void)
  * cross-fade to solid text with the incoming year. Choreography is
  * seeded by that year: palettes, petal counts, rhythms - a different
  * show every year, forever. Hidden 'fw' command tests it all. */
-#define FW_MAX   220   /* midnight is a celebration (owner) */
+#define FW_MAX   600   /* midnight is a celebration (owner); 0.74.2: every
+                          panel now flies every strip's countdown bursts */
 #define FWD_MAX  240
 typedef struct { float x, y, vx, vy; uint8_t r, g, b;
                  uint16_t age, life; uint8_t kind; } fwp_t;
 EXT_RAM_BSS_ATTR static fwp_t s_fw[FW_MAX];   /* s_fw_hold hoisted to top (WK_SIT) */
 static int s_fwn;
-EXT_RAM_BSS_ATTR static struct { uint8_t x, y, r, g, b; int32_t born_ms; } s_fwd[FWD_MAX];
+EXT_RAM_BSS_ATTR static struct { uint8_t x, y, r, g, b, burst;
+                                  int32_t born_ms; } s_fwd[FWD_MAX];
 static int s_fwdn;
+/* the sky's particle clock (0.74.2): a fixed 60 Hz from the show's T0 -
+   every panel takes the same particle steps, whatever its frames did */
+#define FW_DT_US 16667LL
 static struct {
-    uint8_t phase;        /* 0 off 1 stage 2 show 3 linger 4 nye */
-    uint8_t test, fast, nye;
-    uint8_t fleet, initiator;
-    int64_t t0;           /* esp us at phase start (test) */
-    int64_t start_tsf;    /* fleet: show T0 on the shared clock */
-    int64_t last_ann;
-    int year;
-    char tz[8];
+    int64_t start;        /* the show (or sparkle) the particles belong to */
+    uint8_t kind;         /* WKS_* of it; 0xFF = a sparkle */
+    uint32_t k;           /* particle steps taken since T0 */
+    int32_t last_launch, cd_last;
     uint32_t seed;
-    int32_t last_launch_ms, ms_in, cd_last;
-    float scene_x0;       /* plaza world-x; <0 = none */
-    float banner;         /* hoist fraction 0..1 */
-    struct { float x; int8_t dir; uint8_t on; } friendw;
-} s_show;
+} s_fwr;
 static bool wk_nye_window(int32_t chunk)
 {
-    if (s_show.phase != 4 || s_show.scene_x0 < 0) return false;
-    float c0 = (float)chunk * 64.0f;
-    return c0 + 64.0f > s_show.scene_x0 - 8.0f &&
-           c0 < s_show.scene_x0 + 136.0f;
+    if (!s_wks.kind || !s_wks.has_scene) return false;
+    float c0 = (float)wk_cbase(chunk);
+    return c0 + 64.0f > s_wks.scene_x0 - 8.0f &&
+           c0 < s_wks.scene_x0 + 136.0f;
 }
 static uint32_t fw_rnd(uint32_t *st)
 {
@@ -1808,46 +2298,166 @@ void whm_ui_walk_params_poke(void) { s_wkp_poke = true; }
 
 uint32_t whm_ui_walk_step(void) { return s_wk_steps; }
 
-void whm_ui_walk_input_rx(uint8_t act, uint32_t exec_step, float arg)
+/* ---- THE INPUT SPINE'S FRONT DOOR (0.74.2) ------------------------------
+   Producers - the console, HTTP, the pad, the sync task - only queue here,
+   under a lock (five of them used to write the render task's log with
+   none). The render task drains the queue into its own log at the top of
+   every walker frame (wk_inputs_drain), where the same input arriving
+   twice (three copies on the wire; every unit running one fleet line)
+   becomes one entry. */
+static portMUX_TYPE s_wkq_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct { int64_t anchor; uint32_t step; float arg; uint8_t act; }
+    s_wkq[32];
+static uint8_t s_wkq_w, s_wkq_n;
+/* the newest speed inputs heard (any screen): the speed a window starts
+   at when this panel re-enters it without having run the one before */
+static struct { int64_t anchor; uint32_t step; float v; } s_spdh[4];
+static uint8_t s_spdh_n;
+
+void whm_ui_walk_input_rx2(uint8_t act, int64_t anchor, uint32_t exec_step,
+                           float arg)
 {
-    /* the window and step it lands in come from the shared clock, not
-       from this unit's UI state (which may be another screen) */
+    if (anchor < 0) return;
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) now = esp_timer_get_time();
-    int64_t anchor = now / WK_ANCHOR_US;
+    portENTER_CRITICAL(&s_wkq_mux);
+    uint8_t w = (uint8_t)((s_wkq_w + s_wkq_n) & 31);
+    if (s_wkq_n == 32) s_wkq_w = (uint8_t)((s_wkq_w + 1) & 31);  /* full:
+                                                     the oldest goes */
+    else s_wkq_n++;
+    s_wkq[w].anchor = anchor;
+    s_wkq[w].step = exec_step;
+    s_wkq[w].arg = arg;
+    s_wkq[w].act = act;
+    if (act == 6) {
+        int k = 0;                       /* keep the 4 latest by (a, step) */
+        for (; k < s_spdh_n; k++)
+            if (s_spdh[k].anchor == anchor && s_spdh[k].step == exec_step)
+                break;
+        if (k == s_spdh_n) {
+            if (s_spdh_n < 4) s_spdh_n++;
+            else {                       /* replace the oldest */
+                k = 0;
+                for (int j = 1; j < 4; j++)
+                    if (s_spdh[j].anchor < s_spdh[k].anchor ||
+                        (s_spdh[j].anchor == s_spdh[k].anchor &&
+                         s_spdh[j].step < s_spdh[k].step)) k = j;
+            }
+            s_spdh[k].anchor = anchor;
+            s_spdh[k].step = exec_step;
+            s_spdh[k].v = arg;
+        }
+    }
+    s_wki_last_rx = now;
+    portEXIT_CRITICAL(&s_wkq_mux);
+}
+
+/* the v2 wire carries no window: guess it from the shared clock (the old
+   receive rule, on the window model) */
+void whm_ui_walk_input_rx(uint8_t act, uint32_t exec_step, float arg)
+{
+    int64_t now = whm_wifi_tsf_now();
+    if (now <= 0) now = esp_timer_get_time();
+    int64_t anchor = wk_window_of(now);
     uint32_t cur = (uint32_t)((now - anchor * WK_ANCHOR_US) / WK_TICK_US);
     uint32_t win = (uint32_t)(WK_ANCHOR_US / WK_TICK_US);
-    if (exec_step > cur + win / 2)
-        anchor--;                         /* stamped in the window just
-                                             turned: never fires here */
+    if (exec_step > cur + win / 2 && anchor > 0)
+        anchor = wk_window_of(anchor * WK_ANCHOR_US - 1);  /* the last */
     else if (exec_step + win / 2 < cur)
-        anchor++;                         /* the sender has turned and we
-                                             have not: it belongs to the
-                                             NEXT window, not this one's
-                                             last steps */
-    /* A LATE input - its step already stepped here - is no longer this
-       task's call (0.74.0, B-11). The old path set resync, which only
-       JUMPED the counter: the input was dropped, while the comment said
-       the replay would apply it. Deciding "late" here, on TSF, was wrong
-       too: between two frames the step TSF names is often not yet
-       stepped, so an on-time input moved one step - on the sender as
-       well. The render task re-stamps what it truly missed (pat_walker:
-       THE LATE PATH) and applies it at its next step, as the watch
-       contract says: "applies IMMEDIATELY". */
-    uint8_t w = s_wki_w;
-    s_wki[w].valid = 0;                   /* the UI task reads entries
-                                             lock-free: publish last */
-    s_wki[w].stamp = exec_step;
-    s_wki[w].step = exec_step;
-    s_wki[w].act = act;
-    s_wki[w].arg = arg;
-    s_wki[w].anchor = anchor;
-    s_wki[w].done = 0;
-    __atomic_store_n(&s_wki[w].valid, 1, __ATOMIC_RELEASE);
-    s_wki_w = (uint8_t)((w + 1) & 31);
-    for (int i = 0; i < WKF_N; i++)       /* input invalidates the
-                                             future (doctrine 15) */
-        s_wkf[i].valid = 0;
+        anchor = wk_window_of(wk_window_end(anchor));      /* the next */
+    whm_ui_walk_input_rx2(act, anchor, exec_step, arg);
+}
+
+/* the speed in force where window 'a' begins: the newest speed input
+   heard from an earlier window (1.0 if none) */
+static float wk_speed_before(int64_t a)
+{
+    float v = 1.0f;
+    int64_t ba = -1; uint32_t bs = 0;
+    portENTER_CRITICAL(&s_wkq_mux);
+    for (int k = 0; k < s_spdh_n; k++)
+        if (s_spdh[k].anchor < a &&
+            (s_spdh[k].anchor > ba ||
+             (s_spdh[k].anchor == ba && s_spdh[k].step >= bs))) {
+            ba = s_spdh[k].anchor; bs = s_spdh[k].step; v = s_spdh[k].v;
+        }
+    portEXIT_CRITICAL(&s_wkq_mux);
+    return v;
+}
+
+uint32_t whm_ui_walk_send(uint8_t act, float arg)
+{
+    if (act == 6) {                       /* world speed: -2..2 */
+        if (!(arg >= -2.0f)) arg = -2.0f;  /* (NaN included) */
+        if (arg > 2.0f) arg = 2.0f;
+    }
+    /* a fleet line runs on every unit at one deadline: stamp from THAT
+       (each unit runs it 0-10 ms late, on its own poll - stamping from
+       each one's clock split 'fleet walk speed' across a step: R1) */
+    int64_t at = whm_sync_exec_deadline();
+    bool every = false;
+    if (at > 0) {
+        char org[16];
+        whm_sync_exec_ctx(org, sizeof(org), &every);
+    } else {
+        at = whm_wifi_tsf_now();
+        if (at <= 0) at = esp_timer_get_time();
+    }
+    int64_t a; uint32_t st;
+    wk_stamp_at(at, &a, &st);
+    if (every)
+        whm_ui_walk_input_rx2(act, a, st, arg);   /* each unit: its own */
+    else
+        whm_sync_walk_input_send(act, a, st, arg);
+    return st;
+}
+
+/* render task: the queue into the log (dedup by window, stamp, act, arg) */
+static void wk_show_test_set(int64_t anchor, uint32_t step, float arg);
+static void wk_inputs_drain(void)
+{
+    struct { int64_t anchor; uint32_t step; float arg; uint8_t act; } q[32];
+    int nq = 0;
+    portENTER_CRITICAL(&s_wkq_mux);
+    for (; nq < s_wkq_n; nq++) {
+        int r = (s_wkq_w + nq) & 31;
+        q[nq].anchor = s_wkq[r].anchor;
+        q[nq].step = s_wkq[r].step;
+        q[nq].arg = s_wkq[r].arg;
+        q[nq].act = s_wkq[r].act;
+    }
+    s_wkq_w = (uint8_t)((s_wkq_w + s_wkq_n) & 31);
+    s_wkq_n = 0;
+    portEXIT_CRITICAL(&s_wkq_mux);
+    for (int k = 0; k < nq; k++) {
+        uint32_t ab; memcpy(&ab, &q[k].arg, 4);
+        bool dup = false;
+        int slot = -1;
+        for (int i = 0; i < WKI_N && !dup; i++) {
+            if (!s_wki[i].valid) { if (slot < 0) slot = i; continue; }
+            uint32_t bb; memcpy(&bb, &s_wki[i].arg, 4);
+            dup = s_wki[i].anchor == q[k].anchor &&
+                  s_wki[i].stamp == q[k].step &&
+                  s_wki[i].act == q[k].act && bb == ab;
+        }
+        if (dup) continue;
+        if (slot < 0) {                   /* full: drop the stalest - an
+                                             old window first */
+            slot = 0;
+            for (int i = 1; i < WKI_N; i++)
+                if (s_wki[i].anchor < s_wki[slot].anchor ||
+                    (s_wki[i].anchor == s_wki[slot].anchor &&
+                     s_wki[i].stamp < s_wki[slot].stamp)) slot = i;
+        }
+        s_wki[slot].stamp = q[k].step;
+        s_wki[slot].step = q[k].step;
+        s_wki[slot].act = q[k].act;
+        s_wki[slot].arg = q[k].arg;
+        s_wki[slot].anchor = q[k].anchor;
+        s_wki[slot].done = 0;
+        s_wki[slot].valid = 1;
+        if (q[k].act == 7) wk_show_test_set(q[k].anchor, q[k].step, q[k].arg);
+    }
 }
 
 void whm_ui_ota_progress(uint32_t kb) { s_otui.got_kb = kb; }
@@ -2157,10 +2767,11 @@ static void fw_text_dots(const char *s, int y0, int32_t born_ms,
                     if (s_fwdn < FWD_MAX) {
                         s_fwd[s_fwdn].x = (uint8_t)(x + rx);
                         s_fwd[s_fwdn].y = (uint8_t)(y0 + ry);
-                        uint32_t st = s_show.seed + (uint32_t)s_fwdn;
+                        uint32_t st = s_fwr.seed + (uint32_t)s_fwdn;
                         fw_pal(&st, &s_fwd[s_fwdn].r,
                                &s_fwd[s_fwdn].g, &s_fwd[s_fwdn].b);
                         s_fwd[s_fwdn].born_ms = bm;
+                        s_fwd[s_fwdn].burst = 0;
                         s_fwdn++;
                     }
                 }
@@ -2175,15 +2786,10 @@ static void fw_dots_render(int32_t ms, int64_t t, float fade)
         if (a < 0) continue;
         float k;
         if (a < 500) {
-            k = (float)a / 500.0f;             /* bloom */
-            if (a < 120 && s_fwn < FW_MAX - 4) {
-                fw_burst((float)s_fwd[i].x +
-                             (float)lround(s_cam_acc) +
-                             (float)(s_w_idx * 64),
-                         (float)s_fwd[i].y, 6, 0,
-                         s_fwd[i].r, s_fwd[i].g, s_fwd[i].b);
-                s_fwd[i].born_ms -= 1;          /* burst once trick */
-            }
+            k = (float)a / 500.0f;             /* bloom (its burst: fired
+                                                  by the particle clock,
+                                                  fw_show_step - drawing
+                                                  never spawns, 0.74.2) */
         } else {
             k = 0.75f + 0.25f * sinf((float)t / 2.2e5f + (float)i);
         }
@@ -2193,239 +2799,360 @@ static void fw_dots_render(int32_t ms, int64_t t, float fade)
     }
 }
 
-/* virtual wall-seconds into the show day; test modes synthesize */
-static bool fw_clock(int64_t t, int *sec_of_day, struct tm *lt)
+/* ---- THE SHOWS, ON THE SHARED CLOCK (0.74.2: FS-8, FS-14, B-10) --------
+   Until 0.74.1 a show was a state machine on the render path. A panel's
+   own 23:55 made it the INITIATOR; it broadcast a T0 read off a live clock
+   (render time, not the frame's) and every panel restarted on any newer
+   one. The walker was marched to his chair from the render task, so a
+   follower moved him at a different step from the owner. The particles
+   integrated whatever dt each panel's frames had (the nightly stepped
+   them twice a frame), and the countdown's bursts fired at each panel's
+   OWN digits only: two panels drew two different skies (the harness: 895
+   of 4500 midnight frames apart). And a 20-minute NYE always crossed a
+   600 s window turn, where the Cold Open respawned the walker mid-show.
+   Now a show is a pure function of the shared clock:
+   - the SCHEDULE (wks_wall_from): the nightly at the world's 23:59:40 for
+     49 s; NYE from Dec 31 23:55:00 to 00:15:05; T0 exact to the
+     microsecond on the TSF (the fleet sky clock). A test show (fw test /
+     fw nye) is a walker input (act 7) with its own exact T0;
+   - the WORLD (wk_show_eval, inside the step): the freeze, the chair, the
+     stage and the hand-back are world state - rolled back and carried by
+     WORLD like the rest;
+   - the WINDOW (wk_show_hold): a show holds its window open past the turn
+     until it is over;
+   - the SKY (fw_frame): particles step on a fixed 60 Hz clock counted
+     from T0, the same steps on every panel, and the countdown's bursts
+     fire at every strip's digits on every panel.
+   The conductor still announces a show (type 7): for its zone label. */
+#define WKS_NIGHT_US   49000000LL     /* the script's 44 s + 5 s of linger */
+#define WKS_NYE_US   1205000000LL     /* 23:55:00 -> 00:15:05 */
+typedef struct { int64_t start, end; int32_t year; uint8_t kind, fast, test; }
+    wk_sched_t;
+
+/* the test show: act 7's register (the render task writes it, under
+   s_sky_mux; the window model reads it from any task) */
+static struct { int64_t start, end; int32_t year; uint8_t kind, fast; }
+    s_show_test;
+
+static int64_t wks_dur(uint8_t kind, uint8_t fast)
 {
-    if (s_show.test) {
-        int32_t el = (int32_t)((t - s_show.t0) / 1000000LL);
-        if (s_show.fast) el *= 10;
-        *sec_of_day = (s_show.nye ? (23 * 3600 + 55 * 60 - 20)
-                                  : (23 * 3600 + 59 * 60 + 48 - 8))
-                      + el;
-        lt->tm_mon = 11; lt->tm_mday = 31;
-        lt->tm_year = s_show.year - 1901;
-        return true;
-    }
-    if (!wall_now(lt, NULL)) return false;
-    *sec_of_day = lt->tm_hour * 3600 + lt->tm_min * 60 + lt->tm_sec;
-    return true;
+    int64_t d = kind == WKS_NYE ? WKS_NYE_US : WKS_NIGHT_US;
+    return fast ? d / 10 : d;
 }
 
-static void fw_choreo_nye(int32_t ms);
-static void fw_tick(int64_t t)
+/* the first wall-clock show whose end is past T, on sky clock (off, tz) */
+static bool wks_wall_from(int64_t T, int64_t off, int tz, wk_sched_t *o)
 {
-    static int64_t last_t;
-    int dt = last_t ? (int)((t - last_t) / 1000) : 16;
-    if (dt > 66) dt = 66;
-    last_t = t;
-    struct tm lt;
-    int sod;
-    if (!fw_clock(t, &sod, &lt)) return;
-    bool nye_day = (lt.tm_mon == 11 && lt.tm_mday == 31) ||
-                   s_show.nye;
-    int32_t mid = 24 * 3600;
-    switch (s_show.phase) {
-    case 0:
-        if (nye_day && sod >= mid - 5 * 60 && sod < mid + 600) {
-            /* INITIATOR: my local 23:55 - take the whole fleet */
-            s_show.year = s_show.test ? s_show.year
-                                      : lt.tm_year + 1900 + 1;
-            char lbl[8] = "";
-            whm_settings_get_str("tz_lbl", lbl, sizeof(lbl));
-            if (!lbl[0]) strftime(lbl, sizeof(lbl), "%Z", &lt);
-            int64_t tsf0 = whm_wifi_tsf_now() -
-                           (int64_t)(sod - (mid - 300)) * 1000000LL;
-            whm_ui_nye_join("", lbl, s_show.year, tsf0);
-            s_show.initiator = 1;
-            whm_sync_nye_send(lbl, (uint16_t)s_show.year, tsf0);
-        } else if (sod >= mid - 22 && sod < mid - 12) {
-            /* NIGHTLY = fleet mini-takeover (year 0): local-clock
-               st-forcing hard-forked replicas across timezones every
-               midnight; now ONE initiator broadcasts and every
-               replica runs the identical TSF-locked 25 s script. */
-            int64_t tsf0 = whm_wifi_tsf_now() -
-                           (int64_t)(sod - (mid - 20)) * 1000000LL;
-            whm_ui_nye_join("", "", 0, tsf0);
-            s_show.initiator = 1;
-            whm_sync_nye_send("", 0, tsf0);
+    if (off == INT64_MIN || T <= 0) return false;
+    int64_t L = T / 1000000 + off + (int64_t)tz * 60;   /* local seconds */
+    if (L < 1735689600LL) return false;                 /* not a time yet */
+    int64_t day = L / 86400;
+    for (int64_t D = day - 1; D <= day + 1; D++) {      /* last night's,
+                                                           tonight's, the
+                                                           next */
+        time_t dt = (time_t)(D * 86400);
+        struct tm g;
+        gmtime_r(&dt, &g);
+        bool nye = g.tm_mon == 11 && g.tm_mday == 31;
+        int64_t sl = D * 86400 + (nye ? 86100 : 86380); /* 23:55:00 or
+                                                           23:59:40 */
+        int64_t st = (sl - (int64_t)tz * 60 - off) * 1000000;
+        int64_t en = st + (nye ? WKS_NYE_US : WKS_NIGHT_US);
+        if (en > T) {
+            o->start = st;
+            o->end = en;
+            o->kind = nye ? WKS_NYE : WKS_NIGHT;
+            o->year = nye ? g.tm_year + 1900 + 1 : 0;
+            o->fast = 0;
+            o->test = 0;
+            return true;
         }
-        break;
-    case 1:
-        if (nye_day && sod >= mid - 5 * 60) {
-            s_show.phase = 4;
-            s_show.ms_in = 0;
-            s_fwdn = 0;
-        } else if (!nye_day && (sod >= mid || sod < 2)) {
-            s_show.phase = 2;
-            s_show.ms_in = 0;
-        }
-        break;
-    case 2: {                                  /* nightly: 10s
-        TOMBSTONE: unreachable legacy (no path sets phase=1/2 since
-        the unified year-0 script in case 4). Its absolute 8..56
-        launch x is the pre-unification relic - if ever revived,
-        anchor to scene_x0 first. */
-        s_show.ms_in += dt;
-        uint32_t st = s_show.seed + (uint32_t)(s_show.ms_in / 1400);
-        if (s_show.ms_in - s_show.last_launch_ms >
-                (int32_t)(900 + fw_rnd(&st) % 700) &&
-            s_show.ms_in < 8500) {
-            s_show.last_launch_ms = s_show.ms_in;
-            uint8_t r, g, b;
-            fw_pal(&st, &r, &g, &b);
-            fw_launch(s_show.scene_x0 - 8.0f +
-                          (float)(fw_rnd(&st) % (64u * (s_w_n ? s_w_n : 1))),
-                      (int)(fw_rnd(&st) % 3u), r, g, b,
-                      (float)(fw_rnd(&st) % 8u));
-        }
-        if (s_show.ms_in > 10000 && s_fwn == 0) {
-            s_show.phase = 3;
-            s_show.ms_in = 0;
-        }
-        break;
     }
-    case 3:
-        s_show.ms_in += dt;
-        if (s_show.ms_in > 5000) {
+    return false;
+}
+
+/* the sim's question: the show running at step time ts, if any - on the
+   render task's sky copies, the same ones daylight uses */
+static bool wk_show_at(int64_t ts, wk_sched_t *o)
+{
+    if (s_show_test.kind && ts >= s_show_test.start &&
+        ts < s_show_test.end) {
+        o->start = s_show_test.start;
+        o->end = s_show_test.end;
+        o->year = s_show_test.year;
+        o->kind = s_show_test.kind;
+        o->fast = s_show_test.fast;
+        o->test = 1;
+        return true;
+    }
+    int tz = s_sky_tz_ui == INT16_MIN ? s_sky_own_ui : s_sky_tz_ui;
+    if (!wks_wall_from(ts, s_sky_off_ui, tz, o)) return false;
+    return ts >= o->start;
+}
+
+/* THE HELD WINDOW: a show that starts in window a and outlasts it holds
+   the window open to the first natural turn after the show (any task) */
+static int64_t wk_show_hold(int64_t a)
+{
+    int64_t w0 = a * WK_ANCHOR_US, w1 = w0 + WK_ANCHOR_US, end = 0;
+    portENTER_CRITICAL(&s_sky_mux);
+    int64_t off = s_sky_off_s;
+    int tz = s_sky_tz == INT16_MIN ? s_sky_own_ui : s_sky_tz;
+    int64_t ts0 = s_show_test.kind ? s_show_test.start : 0;
+    int64_t ts1 = s_show_test.end;
+    portEXIT_CRITICAL(&s_sky_mux);
+    wk_sched_t sh;
+    if (wks_wall_from(w0, off, tz, &sh) &&
+        (sh.start >= w0 || wks_wall_from(sh.end, off, tz, &sh)) &&
+        sh.start >= w0 && sh.start < w1 && sh.end > w1)
+        end = sh.end;
+    if (ts0 >= w0 && ts0 < w1 && ts1 > w1 && ts1 > end) end = ts1;
+    if (!end) return 0;
+    return ((end + WK_ANCHOR_US - 1) / WK_ANCHOR_US) * WK_ANCHOR_US;
+}
+
+static int32_t wks_ms(int64_t t)        /* ms into the running show at t */
+{
+    int64_t el = t - s_wks.start;
+    if (s_wks.fast) el *= 10;
+    return (int32_t)(el / 1000);
+}
+/* NYE's world speed: sail on, freeze at 23:58, ease back from 00:12 */
+static float wks_nye_scroll(int32_t ms)
+{
+    return ms < 175000 ? 1.0f
+         : ms < 180000 ? (float)(180000 - ms) / 5000.0f
+         : ms < 1020000 ? 0.0f
+         : ms < 1080000 ? (float)(ms - 1020000) / 60000.0f
+         : 1.0f;
+}
+/* how far that schedule carries the camera from T0 (px) - where the stage
+   sits for a panel that first sees the show after its T0 */
+static double wks_nye_sail(int32_t ms)
+{
+    double px = 0.0, x;
+    x = ms < 175000 ? ms : 175000;            px += x / 1000.0;
+    if (ms > 175000) { x = ms < 180000 ? ms - 175000 : 5000;
+                       px += (x - x * x / 10000.0) / 1000.0; }
+    if (ms > 1020000) { x = ms < 1080000 ? ms - 1020000 : 60000;
+                        px += x * x / 120000.0 / 1000.0; }
+    if (ms > 1080000) px += (ms - 1080000) / 1000.0;
+    return px * (double)WK_CAM_SPD;
+}
+
+/* INSIDE THE STEP (after the inputs): the show takes the world, and hands
+   it back - at the same step on every panel */
+static void wk_show_eval(int64_t ts)
+{
+    wk_sched_t sh;
+    uint8_t kind = wk_show_at(ts, &sh) ? sh.kind : WKS_NONE;
+    if (kind != s_wks.kind || (kind && sh.start != s_wks.start)) {
+        if (s_wks.kind) {                     /* over: back to the world */
             s_fw_hold = false;
-            s_show.phase = 0;
-            s_show.test = 0;
-            s_show.fleet = 0;
-            s_show.initiator = 0;
-            s_show.scene_x0 = -1.0f;
-            wk_scroll_target(1.0f);
+            wk_scroll_target(s_spd_user);     /* the speed the user set */
             if (s_wk.st == WK_SIT) { s_wk.st = WK_PACK; s_wk.timer = 8; }
         }
-        break;
-    case 4: {
-        if (s_show.fleet) {
-            int64_t el = whm_wifi_tsf_now() - s_show.start_tsf;
-            if (s_show.test && s_show.fast) el *= 10;
-            s_show.ms_in = (int32_t)(el / 1000);
-        } else {
-            s_show.ms_in += dt * (s_show.fast ? 10 : 1);
+        if (!s_wk_shadowing && !s_wk_replaying) {
+            whm_lts();
+            printf("walker: %s%s @%lu\n",
+                   kind == WKS_NYE ? "the NYE show begins"
+                   : kind ? "the nightly show begins" : "the show is over",
+                   kind && sh.test ? " (test)" : "",
+                   (unsigned long)s_wk_steps);
         }
-        int32_t ms = s_show.ms_in;
-        if (s_show.year == 0) {             /* NIGHTLY mini-script */
-            if (ms >= 2000 && s_wk.st < WK_GOCHAIR) {
-                s_fw_hold = true;
-                /* THE CHAIR WITH NO ADDRESS (bench, twice): force-
-                   entry skipped the state's entry contract - tgt is
-                   a REUSED field, and GOCHAIR read a stale ladder-Y
-                   as its X, marching him off-screen toward world
-                   x~30 deterministically. Stage anchors to the
-                   start-derived camera now (TSF-shared in fleet
-                   mode, per-unit in test: identical replicas either
-                   way). */
-                /* THIRD CONVICTION (owner, twice-burned): phase-3
-                   RESTORES tgt_scroll=1.0 - a freeze NOTHING in
-                   the nightly ever applied (only NYE freezes, at
-                   175 s). The 0.44.2 fix anchored chair+bursts to
-                   the trigger camera... which then sailed on: he
-                   marched to a fixed point drifting out of view,
-                   and the bursts fired 1-2 screens behind. The
-                   world now holds still for its own show. */
-                wk_scroll_target(0.0f);
-                if (s_show.scene_x0 < 0.0f)
-                    s_show.scene_x0 =
-                        wk_cam(whm_wifi_tsf_now()) + 8.0f;
-                s_wk.tgt = s_show.scene_x0 + 30.0f;
-                s_wk.dir = (s_wk.tgt > s_wk.x) ? 1 : -1;
-                s_wk.st = WK_GOCHAIR;
+        memset(&s_wks, 0, sizeof(s_wks));
+        if (kind) {
+            s_wks.start = sh.start;
+            s_wks.year = sh.year;
+            s_wks.kind = kind;
+            s_wks.fast = sh.fast;
+            s_wks.test = sh.test;
+            if (kind == WKS_NYE) {            /* the plaza: 2.3 screens
+                                                 ahead of the T0 camera */
+                s_wks.scene_x0 = (float)(s_cam_acc -
+                                         wks_nye_sail(wks_ms(ts))) + 148.0f;
+                s_wks.has_scene = 1;
             }
-            uint32_t st2 = s_show.seed + (uint32_t)(ms / 1400);
-            if (ms >= 8000 && ms < 8000 + 30000 &&
-                ms - s_show.last_launch_ms >
-                    (int32_t)((ms < 9500 ? 190 : 300) +
-                              fw_rnd(&st2) % 240)) {
-                s_show.last_launch_ms = ms;
-                uint8_t r, g, b;
-                fw_pal(&st2, &r, &g, &b);
-                /* pre-unification relic: 8..56 was the world's
-                   ORIGIN - the shows have been firing faithfully
-                   behind everyone since the camera first scrolled.
-                   Bursts now span the fleet over the stage. */
-                fw_launch(s_show.scene_x0 - 8.0f +
-                              (float)(fw_rnd(&st2) %
-                                  (uint32_t)(64u *
-                                      (s_w_n ? s_w_n : 1))),
-                          (int)(fw_rnd(&st2) % 6u), r, g, b,
-                          (float)(fw_rnd(&st2) % 8u));
-            }
-            if (s_show.initiator && !s_show.test &&
-                t - s_show.last_ann > 5000000LL) {
-                s_show.last_ann = t;
-                whm_sync_nye_send("", 0, s_show.start_tsf);
-            }
-            fw_step(dt);
-            if (ms > 44000) {
-                s_show.phase = 3;
-                s_show.ms_in = 0;
-            }
-            break;
         }
-        if (s_show.initiator && !s_show.test &&
-            t - s_show.last_ann > 5000000LL) {
-            s_show.last_ann = t;
-            whm_sync_nye_send(s_show.tz, (uint16_t)s_show.year,
-                              s_show.start_tsf);
+    }
+    if (!s_wks.kind) return;
+    int32_t ms = wks_ms(ts);
+    if (s_wks.kind == WKS_NIGHT) {
+        if (ms < 2000) return;
+        /* the world holds still for its own show (THIRD CONVICTION, 0.44):
+           now from 2 s on, whatever he is doing - the stage used to be set
+           only when he was free to be marched to it */
+        if (s_scr_to != 0.0f) wk_scroll_target(0.0f);
+        if (!s_wks.has_scene) {
+            s_wks.scene_x0 = (float)s_cam_acc + 8.0f;
+            s_wks.has_scene = 1;
         }
-        /* world speed: normal -> freeze at 23:58 -> ease back 12:12+ */
-        wk_scroll_target(ms < 175000 ? 1.0f
-                    : ms < 180000 ? (float)(180000 - ms) / 5000.0f
-                    : ms < 1020000 ? 0.0f
-                    : ms < 1080000 ? (float)(ms - 1020000) / 60000.0f
-                    : 1.0f);
-        if (ms >= 170000 && s_wk.st < WK_GOCHAIR) {
+        if (s_wk.st < WK_GOCHAIR) {
+            /* THE CHAIR WITH NO ADDRESS: force-entry sets the state's whole
+               entry contract - tgt is a reused field */
             s_fw_hold = true;
-            if (s_show.scene_x0 < 0.0f)
-                s_show.scene_x0 = wk_cam(whm_wifi_tsf_now()) + 8.0f;
+            s_wk.tgt = s_wks.scene_x0 + 30.0f;
+            s_wk.dir = (s_wk.tgt > s_wk.x) ? 1 : -1;
             s_wk.st = WK_GOCHAIR;
         }
-        /* countdown: 23:59:50..:59, ember digits */
-        if (ms >= 290000 && ms < 300000) {
-            int n = 10 - (ms - 290000) / 1000;
-            if (n != (int)s_show.cd_last) {
-                s_show.cd_last = n;
+        return;
+    }
+    float v = wks_nye_scroll(ms);
+    if (s_scr_to != v) wk_scroll_target(v);
+    if (ms >= 170000 && s_wk.st < WK_GOCHAIR) {
+        /* NYE marched him to his chair with tgt left from whatever he did
+           last (the nightly's own CHAIR WITH NO ADDRESS, never fixed here):
+           the chair is under the garland, between the poles */
+        s_fw_hold = true;
+        s_wk.tgt = s_wks.scene_x0 + 64.0f;
+        s_wk.dir = (s_wk.tgt > s_wk.x) ? 1 : -1;
+        s_wk.st = WK_GOCHAIR;
+    }
+}
+
+/* ---- THE SKY: render task, from the world's show and the frame's t ----- */
+static void fw_choreo_nye(int32_t ms);
+static void fw_sky_reset(void)
+{
+    s_fwn = 0;
+    s_fwdn = 0;
+    memset(&s_fwr, 0, sizeof(s_fwr));
+}
+/* the next ms at which this show can launch or show anything */
+static int32_t wks_next_act(uint8_t kind, int32_t ms)
+{
+    int32_t a0 = kind == WKS_NIGHT ? 8000 : 290000;
+    int32_t a1 = kind == WKS_NIGHT ? 38000 : 330000;
+    if (ms < a0) return a0;
+    if (ms < a1) return ms;
+    return INT32_MAX;
+}
+/* ONE STEP OF THE SKY at show time ms (60 Hz from T0) */
+static void fw_show_step(int32_t ms)
+{
+    uint32_t n = s_w_n ? s_w_n : 1;
+    if (s_fwr.kind == WKS_NIGHT) {
+        uint32_t st2 = s_fwr.seed + (uint32_t)(ms / 1400);
+        if (ms >= 8000 && ms < 8000 + 30000 &&
+            ms - s_fwr.last_launch >
+                (int32_t)((ms < 9500 ? 190 : 300) + fw_rnd(&st2) % 240)) {
+            s_fwr.last_launch = ms;
+            uint8_t r, g, b;
+            fw_pal(&st2, &r, &g, &b);
+            fw_launch(s_wks.scene_x0 - 8.0f +
+                          (float)(fw_rnd(&st2) % (64u * n)),
+                      (int)(fw_rnd(&st2) % 6u), r, g, b,
+                      (float)(fw_rnd(&st2) % 8u));
+        }
+    } else if (s_fwr.kind == WKS_NYE) {
+        if (ms >= 290000 && ms < 300000) {     /* 23:59:50..:59, embers */
+            int dn = 10 - (ms - 290000) / 1000;
+            if (dn != (int)s_fwr.cd_last) {
+                s_fwr.cd_last = dn;
                 s_fwdn = 0;
                 char d[3];
-                snprintf(d, sizeof(d), "%d", n);
-                fw_text_dots(d, 20, ms, 0);
+                snprintf(d, sizeof(d), "%d", dn);
+                fw_text_dots(d, 20, 290000 + (10 - dn) * 1000, 0);
             }
         }
-        if (ms >= 300000 && s_show.cd_last) {
-            s_show.cd_last = 0;
+        if (ms >= 300000 && s_fwr.cd_last) {
+            s_fwr.cd_last = 0;
             s_fwdn = 0;
         }
         fw_choreo_nye(ms);
-        /* friend script: on at 00:10:05, exits stage left by 00:11:50 */
-        if (ms >= 905000 && ms < 1010000 && !s_show.friendw.on) {
-            s_show.friendw.on = 1;
-            s_show.friendw.x = -6.0f;
-            s_show.friendw.dir = 1;
+    }
+    /* each digit's bloom bursts once - at EVERY strip's copy of the digit
+       (each panel draws the digits on its own glass; the bursts fly in the
+       one shared sky, so every panel must fly all of them) */
+    for (int i = 0; i < s_fwdn; i++) {
+        if (s_fwd[i].burst || ms < s_fwd[i].born_ms) continue;
+        s_fwd[i].burst = 1;
+        for (uint32_t k = 0; k < n && s_fwn < FW_MAX - 4; k++)
+            fw_burst((float)s_fwd[i].x + (float)lround(s_cam_acc) +
+                         (float)(k * 64u),
+                     (float)s_fwd[i].y, 6, 0,
+                     s_fwd[i].r, s_fwd[i].g, s_fwd[i].b);
+    }
+    fw_step(16);                              /* the field's 16 ms beat */
+}
+
+/* 'fw sparkle': background bursts over the live scene, on the TSF (a fleet
+   line starts it on every unit at its deadline); written by the console
+   task under s_sky_mux */
+static struct { int64_t start, until; } s_spk;
+
+/* the camera at TSF time t: the step it falls in, from the kept past */
+static double wk_cam_at(int64_t t)
+{
+    if (s_wk_anchor < 0) return s_cam_acc;
+    int64_t rel = t - s_wk_anchor * WK_ANCHOR_US;
+    if (rel < WK_TICK_US) return s_cam_acc;
+    uint32_t st = (uint32_t)(rel / WK_TICK_US);      /* state index */
+    if (st >= s_wk_steps) return s_cam_acc;
+    const wk_world_t *w = wk_ring_get(st);
+    return w ? w->cam : s_cam_acc;
+}
+
+static void fw_frame(int64_t t)
+{
+    uint8_t want = s_wks.kind;
+    int64_t t0 = s_wks.start;
+    portENTER_CRITICAL(&s_sky_mux);
+    int64_t sp0 = s_spk.start, sp1 = s_spk.until;
+    portEXIT_CRITICAL(&s_sky_mux);
+    if (!want && sp0 && t >= sp0 && t < sp1 + 3000000) {
+        want = 0xFF;                          /* a sparkle (no show on) */
+        t0 = sp0;
+    }
+    if (want != s_fwr.kind || t0 != s_fwr.start) {
+        fw_sky_reset();
+        s_fwr.kind = want;
+        s_fwr.start = t0;
+        s_fwr.last_launch = INT32_MIN / 2;
+        s_fwr.seed = s_wks.year ? (uint32_t)s_wks.year * 2654435761u
+                                : (uint32_t)(t0 / 86400000000LL) * 977u;
+    }
+    if (!s_fwr.kind) return;
+    int64_t el = t - s_fwr.start;
+    if (s_fwr.kind != 0xFF && s_wks.fast) el *= 10;
+    if (el < 0) return;
+    uint32_t kt = (uint32_t)(el / FW_DT_US);
+    while (s_fwr.k < kt) {
+        int32_t ms = (int32_t)(((int64_t)s_fwr.k * FW_DT_US) / 1000);
+        if (s_fwr.kind == 0xFF) {             /* sparkle: a burst / 750 ms */
+            int64_t at = s_fwr.start + (int64_t)ms * 1000;
+            if (at < sp1 && ms / 750 != s_fwr.last_launch) {
+                s_fwr.last_launch = ms / 750;
+                uint32_t sr = (uint32_t)(s_fwr.start / 1000) +
+                              (uint32_t)(ms / 750) * 2654435761u;
+                uint8_t r2, g2, b2;
+                fw_pal(&sr, &r2, &g2, &b2);
+                fw_launch((float)wk_cam_at(at) + 4.0f +
+                              (float)(fw_rnd(&sr) %
+                                  (uint32_t)(64u * (s_w_n ? s_w_n : 1u) - 8u)),
+                          (int)(fw_rnd(&sr) % 3u), r2, g2, b2,
+                          (float)(fw_rnd(&sr) % 8u));
+            }
+            fw_step(16);
+            s_fwr.k++;
+            continue;
         }
-        if (s_show.friendw.on) {
-            float *fx = &s_show.friendw.x;
-            if (ms < 925000) {                 /* walk in to pole */
-                if (*fx < 6.0f) *fx += (float)dt * 0.010f;
-            } else if (ms < 1000000) {         /* hoist together */
-                if (s_show.banner < 1.0f)
-                    s_show.banner += (float)dt / 20000.0f;
-            } else {                           /* wave, exit left */
-                s_show.friendw.dir = -1;
-                *fx -= (float)dt * 0.012f;
-                if (*fx < -8.0f) s_show.friendw.on = 0;
+        if (s_fwn == 0) {                     /* nothing in the sky: skip
+                                                 to the next act (exact -
+                                                 an empty step changes
+                                                 nothing) */
+            int32_t nx = wks_next_act(s_fwr.kind, ms);
+            if (nx > ms) {
+                uint32_t kn = nx == INT32_MAX ? kt
+                    : (uint32_t)(((int64_t)nx * 1000 + FW_DT_US - 1) /
+                                 FW_DT_US);
+                s_fwr.k = kn < kt ? kn : kt;
+                continue;
             }
         }
-        if (ms > 1200000) {                    /* 00:15 - lights up */
-            s_show.phase = 3;
-            s_show.ms_in = 0;
-            s_fwdn = 0;
-        }
-        break;
+        fw_show_step(ms);
+        s_fwr.k++;
     }
-    }
-    fw_step(dt);
 }
 
 static void fw_choreo_nye(int32_t ms)
@@ -2434,18 +3161,18 @@ static void fw_choreo_nye(int32_t ms)
        freeze, countdown, banner, friend - but SHELLS fly ONLY from
        midnight to midnight+30 s, dense, a celebration. No warmup
        singles; silence after :30 while the lights carry the night. */
-    uint32_t st = s_show.seed + (uint32_t)(ms / 250);
+    uint32_t st = s_fwr.seed + (uint32_t)(ms / 250);
     if (ms < 300000 || ms >= 330000) return;
     int32_t in9 = ms - 300000;
     int32_t gap = 300 - in9 / 220;             /* 300 -> ~165 ms */
     if (in9 > 25000) gap = 120;                /* the last-5s wall */
     if (gap < 110) gap = 110;
-    if (ms - s_show.last_launch_ms > gap) {
-        s_show.last_launch_ms = ms;
+    if (ms - s_fwr.last_launch > gap) {
+        s_fwr.last_launch = ms;
         uint8_t r, g, b;
         fw_pal(&st, &r, &g, &b);
         int style = (int)(fw_rnd(&st) % 6u);
-        float x9 = s_show.scene_x0 - 8.0f +
+        float x9 = s_wks.scene_x0 - 8.0f +
                    (float)(fw_rnd(&st) % 136u);
         fw_launch(x9, style, r, g, b,
                   (float)(fw_rnd(&st) % 9u));
@@ -2460,17 +3187,15 @@ static void fw_choreo_nye(int32_t ms)
 
 static void fw_render_all(int64_t t)
 {
-    if (s_show.phase == 0) return;
-    if (s_show.phase == 4 || s_fwdn) {
-        float fade = 1.0f;
-        if (s_show.nye || s_show.fleet) {
-            if (s_show.ms_in > 400000) {
-                fade = 1.0f - (float)(s_show.ms_in - 400000) / 50000.0f;
-                if (fade < 0) fade = 0;
-            }
-        }
-        fw_dots_render(s_show.ms_in, t, fade);
+    if (!s_fwr.kind || s_fwr.kind == 0xFF) return;   /* sparkle: drawn
+                                                        behind the land */
+    float fade = 1.0f;
+    int32_t ms = wks_ms(t);
+    if (ms > 400000) {
+        fade = 1.0f - (float)(ms - 400000) / 50000.0f;
+        if (fade < 0) fade = 0;
     }
+    if (s_fwdn) fw_dots_render(ms, t, fade);
     fw_render();
 }
 
@@ -2486,50 +3211,89 @@ static void fw_draw_text(const char *s, int x, int y, uint8_t r,
     }
 }
 
+/* THE ANNOUNCE (type 7), a MAILBOX (0.74.2, B-10): the sync task used to
+   run this from the network - memset the show, reset the particles and
+   rewrite the stage while the render task drew them. A show no longer
+   comes from the network at all (the shared clock makes every panel start
+   it at T0 by itself); the conductor's announce carries its zone label. */
+static struct { volatile uint32_t seq; int64_t start; char tz[8]; } s_nyex;
 void whm_ui_nye_join(const char *from, const char *tz, int year,
                      int64_t start_tsf)
 {
-    if (s_show.phase == 4 && s_show.fleet &&
-        s_show.start_tsf == start_tsf) return;       /* dupe */
-    bool keep_test = s_show.test && !from[0];
-    memset(&s_show, 0, sizeof(s_show));
-    s_fwn = 0;
-    s_fwdn = 0;
-    s_show.phase = 4;
-    s_show.fleet = 1;
-    s_show.nye = 1;
-    s_show.test = keep_test ? 1 : 0;
-    s_show.start_tsf = start_tsf;
-    s_show.year = year;                 /* year 0 = the NIGHTLY */
-    strlcpy(s_show.tz, tz && tz[0] ? tz : "LOCAL", sizeof(s_show.tz));
-    s_show.seed = year ? (uint32_t)year * 2654435761u
-                       : (uint32_t)(start_tsf / 86400000000LL) * 977u;
-    int64_t el = whm_wifi_tsf_now() - start_tsf;
-    float cam_t0 = wk_cam(whm_wifi_tsf_now()) -
-                   (float)((double)el / 1e6) * WK_CAM_SPD;
-    /* THE STAGE COMES HOME (field: walker exits panel 2 right and
-       sits offstage; zero fireworks visible). +148 is NYE geometry:
-       a stage 2.3 screens ahead that the SAILING camera reaches
-       over 175s. The nightly FREEZES the camera at ms~2000 - and
-       then used the NYE stage anyway: chair at fleet-x +178 (50px
-       past panel 2), every burst at +140..+268. All offstage right,
-       forever. The mini-script has always carried the correct
-       anchor (live cam + 8, guarded by scene_x0 < 0) - dead-coded
-       by this pre-set. Year 0 now leaves the stage unset so the
-       script anchors where the frozen camera actually is; NYE
-       keeps its far stage and its long walk. */
-    s_show.scene_x0 = (year == 0) ? -1.0f : cam_t0 + 148.0f;
-    s_show.banner = 0;
-    if (from[0]) whm_lts();
-    if (from[0]) printf("NYE takeover from %s (%s %d) - joining the "
-                        "show\n", from, s_show.tz, year);
+    (void)from; (void)year;
+    uint32_t q = s_nyex.seq + 1u;
+    __atomic_store_n(&s_nyex.seq, q, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    s_nyex.start = start_tsf;
+    strlcpy(s_nyex.tz, tz ? tz : "", sizeof(s_nyex.tz));
+    __atomic_store_n(&s_nyex.seq, q + 1u, __ATOMIC_RELEASE);
+}
+
+/* the show's zone label: the conductor's (from its announce), else this
+   unit's own ('tz_lbl', else the zone's abbreviation) */
+static char s_lbl_net[8], s_lbl_own[8];
+static int64_t s_lbl_net_for, s_lbl_own_for = -1;
+static const char *wk_label_own(int64_t start)
+{
+    if (s_lbl_own_for != start) {
+        s_lbl_own_for = start;
+        s_lbl_own[0] = 0;
+        whm_settings_get_str("tz_lbl", s_lbl_own, sizeof(s_lbl_own));
+        if (!s_lbl_own[0]) {
+            struct tm lt;
+            if (wk_wall_tm(start, &lt))
+                strftime(s_lbl_own, sizeof(s_lbl_own), "%Z", &lt);
+        }
+        if (!s_lbl_own[0]) strlcpy(s_lbl_own, "LOCAL", sizeof(s_lbl_own));
+    }
+    return s_lbl_own;
+}
+static const char *wk_show_label(void)
+{
+    static uint32_t done;
+    uint32_t q = __atomic_load_n(&s_nyex.seq, __ATOMIC_ACQUIRE);
+    if (q != done && !(q & 1u)) {
+        int64_t st = s_nyex.start;
+        char tz[8];
+        memcpy(tz, s_nyex.tz, sizeof(tz));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&s_nyex.seq, __ATOMIC_RELAXED) == q) {
+            done = q;
+            tz[7] = 0;
+            if (tz[0]) { memcpy(s_lbl_net, tz, 8); s_lbl_net_for = st; }
+        }
+    }
+    if (s_wks.test) return "TEST";
+    if (s_wks.kind == WKS_NIGHT) return "LOCAL";
+    if (!whm_sync_is_conductor() && s_lbl_net[0] &&
+        llabs(s_lbl_net_for - s_wks.start) < 2000000)
+        return s_lbl_net;
+    return wk_label_own(s_wks.start);
+}
+
+/* the conductor tells the fleet its label: from a minute before T0 to the
+   end, every 5 s */
+static void wk_show_announce(int64_t t)
+{
+    static int64_t last;
+    int64_t up = esp_timer_get_time();
+    if (!whm_sync_is_conductor() || (last && up - last < 5000000)) return;
+    wk_sched_t sh;
+    int tz = s_sky_tz_ui == INT16_MIN ? s_sky_own_ui : s_sky_tz_ui;
+    if (!wks_wall_from(t, s_sky_off_ui, tz, &sh) || sh.kind != WKS_NYE ||
+        t < sh.start - 60000000LL) return;
+    last = up;
+    char l8[8];
+    strlcpy(l8, wk_label_own(sh.start), sizeof(l8));
+    whm_sync_nye_send(l8, (uint16_t)sh.year, sh.start);
 }
 
 static void wk_nye_scene(float cam, int64_t t)
 {
-    if (s_show.phase != 4 || s_show.scene_x0 < 0) return;
-    int p1 = (int)(s_show.scene_x0 + 34.0f - cam);
-    int p2 = (int)(s_show.scene_x0 + 94.0f - cam);
+    if (!s_wks.kind || !s_wks.has_scene) return;
+    int32_t ms = wks_ms(t);                   /* the FRAME's show time */
+    int p1 = (int)(s_wks.scene_x0 + 34.0f - cam);
+    int p2 = (int)(s_wks.scene_x0 + 94.0f - cam);
     if (p2 < -4 || p1 > 68) return;
     for (int y = 18; y < WK_GROUND; y++) {           /* poles */
         wk_px(p1, y, 96, 66, 30);
@@ -2544,7 +3308,7 @@ static void wk_nye_scene(float cam, int64_t t)
         int ly = 18 + (int)(sinf(f2 * 3.1416f) * 8.0f);
         wk_px(lx, ly, 46, 34, 18);                   /* the wire */
         if (((lx - p1) % 3) == 0) {
-            uint32_t st = s_show.seed +
+            uint32_t st = s_fwr.seed +
                 (uint32_t)(lx - p1) * 71u +
                 (uint32_t)(t / 900000000LL);          /* slow hue walk */
             uint8_t r, g, b;
@@ -2557,34 +3321,49 @@ static void wk_nye_scene(float cam, int64_t t)
     }
     wk_px(p1, 17, 255, 214, 140);                    /* lamp caps */
     wk_px(p2, 17, 255, 214, 140);
-    if (s_show.banner > 0.01f) {                     /* the banner */
-        int ytop = 18 - (int)(s_show.banner * 12.0f);
+    /* the banner and the friend, CLOSED-FORM in the frame's show time
+       (0.74.2): they integrated each panel's own frame dt */
+    float banner = 0.0f;
+    if (s_wks.kind == WKS_NYE && ms > 925000) {      /* hoist together */
+        banner = (float)(ms - 925000) / 20000.0f;
+        if (banner > 1.0f) banner = 1.0f;
+    }
+    if (banner > 0.01f) {                            /* the banner */
+        int ytop = 18 - (int)(banner * 12.0f);
         for (int y = ytop; y < ytop + 8; y++)
             for (int x = p1 + 1; x < p2; x++) {
                 if (y == ytop + 7 && ((x - p1) & 3) == 3) continue;
                 wk_px(x, y, 150, 34, 40);            /* cloth */
             }
         char msg[16];
-        snprintf(msg, sizeof(msg), "HAPPY %d", s_show.year);
+        snprintf(msg, sizeof(msg), "HAPPY %d", (int)s_wks.year);
         int wpx = (int)strlen(msg) * 4 - 1;
         fw_draw_text(msg, p1 + 1 + (p2 - p1 - wpx) / 2, ytop + 1,
                      255, 214, 120);
         wk_px(p1, ytop, 220, 200, 140);              /* rope knots */
         wk_px(p2, ytop, 220, 200, 140);
     }
-    if (s_show.friendw.on) {
+    /* friend script: in at 00:10:05 (walks to the pole at 10 px/s), hoists
+       with him, waves and leaves stage left at 12 px/s from 00:11:40 */
+    if (s_wks.kind == WKS_NYE && ms >= 905000 && ms < 1001167) {
+        float fx = ms < 1000000
+            ? fminf(6.0f, -6.0f + (float)(ms - 905000) * 0.010f)
+            : 6.0f - (float)(ms - 1000000) * 0.012f;
+        fx -= 64.0f * (float)s_w_idx;         /* he comes in from the
+                                                 fleet's left edge */
         int8_t sd = s_wk.dir;
-        s_wk.dir = s_show.friendw.dir;
+        s_wk.dir = ms < 1000000 ? 1 : -1;
         s_wk_alt_scarf = true;
-        wk_sprite((int)s_show.friendw.x, WK_GROUND - 1, t);
+        wk_sprite((int)fx, WK_GROUND - 1, t);
         s_wk_alt_scarf = false;
         s_wk.dir = sd;
     }
-    fw_draw_text(s_show.tz, 63 - (int)strlen(s_show.tz) * 4, 8,
+    const char *lbl = wk_show_label();
+    fw_draw_text(lbl, 63 - (int)strlen(lbl) * 4, 8,
                  210, 170, 60);                      /* whose midnight */
 }
 
-void whm_ui_walk_pure(bool on) { s_wk_pure = on; }
+void whm_ui_walk_pure(bool on) { whm_ui_walk_send(8, on ? 1.0f : 0.0f); }
 
 void whm_ui_walk_stats(uint32_t *ok, uint32_t *snap, uint32_t *stale)
 {
@@ -2593,7 +3372,7 @@ void whm_ui_walk_stats(uint32_t *ok, uint32_t *snap, uint32_t *stale)
     *stale = s_wkf_stale;
 }
 
-float whm_ui_walk_cam(void) { return s_cam_acc; }
+float whm_ui_walk_cam(void) { return (float)wk_cam_abs(); }
 
 
 void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
@@ -2692,15 +3471,13 @@ void whm_ui_wkb_rx(uint8_t owner, float x, int8_t y, uint8_t st,
 
 void whm_ui_walk_speed(float v)
 {
-    if (v > 2.0f) v = 2.0f;
-    if (v < -2.0f) v = -2.0f;
-    wk_scroll_target(v);
+    whm_ui_walk_send(6, v);       /* a fleet-wide step event (0.74.2) */
 }
 
 void whm_ui_walk_speed_get(float *cur, float *tgt)
 {
     *cur = s_wk_scroll;
-    *tgt = s_wk_tgt_scroll;
+    *tgt = s_scr_to;
 }
 
 void whm_ui_fw_sparkle(int secs)
@@ -2708,31 +3485,55 @@ void whm_ui_fw_sparkle(int secs)
     /* render-layer ONLY: bursts ride the LIVE camera over the
        undisturbed scene - no chair, no hold, no scroll change,
        no state force. The isolation instrument that would have
-       caught the drifting-camera bug in seconds. */
-    s_fw_sparkle_until = esp_timer_get_time() +
-                         (int64_t)(secs > 0 ? secs : 10) * 1000000;
-    s_fw_sparkle_last = 0;
+       caught the drifting-camera bug in seconds. On the TSF since
+       0.74.2 (a fleet line starts it at its deadline on every unit) -
+       and DRAWN: until 0.74.1 its particles were stepped every frame
+       and never rendered outside a show. */
+    int64_t at = whm_sync_exec_deadline();
+    if (at <= 0) {
+        at = whm_wifi_tsf_now();
+        if (at <= 0) at = esp_timer_get_time();
+    }
+    int64_t d = (int64_t)(secs > 0 ? secs : 10) * 1000000;
+    portENTER_CRITICAL(&s_sky_mux);
+    s_spk.start = at;
+    s_spk.until = at + d;
+    portEXIT_CRITICAL(&s_sky_mux);
 }
 
 void whm_ui_fw_test(int mode, int fast)   /* hidden: 'fw' console */
 {
-    if (mode == 2) {
-        struct tm lt2;
-        int yr = wall_now(&lt2, NULL) ? lt2.tm_year + 1901 : 2027;
-        s_show.test = 1;                   /* keep_test sees this */
-        whm_ui_nye_join("", "TEST", yr, whm_wifi_tsf_now());
-        s_show.fast = (uint8_t)(fast ? 1 : 0);
-        return;
+    /* 0.74.2: a test show is a walker input (act 7) - every panel runs it
+       from one exact T0 (it used to start on this panel alone, from its
+       own clock: one world, two skies). 1 = the nightly, 2 = NYE, +10 =
+       ten times faster; 0 ends a test show. */
+    float arg = (mode == 1 || mode == 2) ? (float)(mode + (fast ? 10 : 0))
+                                         : 0.0f;
+    whm_ui_walk_send(7, arg);
+}
+
+/* the render task, draining act 7: the test show's register */
+static void wk_show_test_set(int64_t anchor, uint32_t step, float arg)
+{
+    int64_t ts = anchor * WK_ANCHOR_US + (int64_t)(step + 1) * WK_TICK_US;
+    int mode = (int)arg;
+    uint8_t fast = mode >= 10;
+    mode %= 10;
+    int32_t year = 2027;
+    struct tm lt;
+    if (wk_wall_tm(ts, &lt)) year = lt.tm_year + 1900 + 1;
+    portENTER_CRITICAL(&s_sky_mux);
+    if (mode == 1 || mode == 2) {
+        s_show_test.kind = mode == 2 ? WKS_NYE : WKS_NIGHT;
+        s_show_test.fast = fast;
+        s_show_test.start = ts;
+        s_show_test.end = ts + wks_dur(s_show_test.kind, fast);
+        s_show_test.year = mode == 2 ? year : 0;
+    } else if (s_show_test.kind && ts < s_show_test.end) {
+        s_show_test.end = ts;                 /* 'fw': over at its step */
+        if (s_show_test.end <= s_show_test.start) s_show_test.kind = 0;
     }
-    memset(&s_show, 0, sizeof(s_show));
-    s_fwn = 0;
-    s_fwdn = 0;
-    s_show.scene_x0 = -1.0f;
-    if (mode == 0) { s_fw_hold = false; s_wk_tgt_scroll = 1.0f; return; }
-    /* mode 1: nightly = the same fleet script (year 0), local-only */
-    s_show.test = 1;
-    whm_ui_nye_join("", "TEST", 0, whm_wifi_tsf_now());
-    s_show.test = 1;
+    portEXIT_CRITICAL(&s_sky_mux);
 }
 
 /* CORRECTED PARALLAX + THE ART PASS: screen = wx - (k*cam + 64*idx).
@@ -2760,9 +3561,9 @@ static const struct { int32_t d0, dp, d1; const char *name; }
 static void wk_comet(int64_t t, float cam, int idx, float f,
                      float sw)
 {
-    if (f >= 0.45f || s_show.phase) return;
+    if (f >= 0.45f || s_wks.kind) return;
     struct tm lt;
-    if (!wall_now(&lt, NULL)) return;
+    if (!wk_wall_tm(t, &lt)) return;
     int32_t d = (lt.tm_year + 1900) * 10000 +
                 (lt.tm_mon + 1) * 100 + lt.tm_mday;
     int ci = -1;
@@ -2845,34 +3646,35 @@ static void wk_comet(int64_t t, float cam, int idx, float f,
     }
 }
 
-static float wk_synth(void)
+/* the synthwave sky, 03:00-05:00, eased 15 min each side - a pure
+   function of the world's time (0.74.1: it was cached for 1 s on each
+   panel's own uptime and wall clock, so the panels eased in and out of
+   it up to a second apart) */
+static float wk_synth_at(int64_t t)
 {
-    static int64_t ck;
-    static float v;
-    int64_t now = esp_timer_get_time();
-    if (now - ck > 1000000) {
-        ck = now;
-        struct tm lt;
-        v = 0.0f;
-        if (wall_now(&lt, NULL)) {
-            float hm = (float)lt.tm_hour + (float)lt.tm_min / 60.0f;
-            if (hm >= 3.0f && hm < 5.0f) {
-                v = 1.0f;
-                if (hm < 3.25f) v = (hm - 3.0f) / 0.25f;
-                if (hm > 4.75f) v = (5.0f - hm) / 0.25f;
-            }
-        }
-    }
-    return v;
+    struct tm lt;
+    if (!wk_wall_tm(t, &lt)) return 0.0f;
+    float hm = (float)lt.tm_hour + (float)lt.tm_min / 60.0f +
+               (float)lt.tm_sec / 3600.0f;
+    if (hm < 3.0f || hm >= 5.0f) return 0.0f;
+    if (hm < 3.25f) return (hm - 3.0f) / 0.25f;
+    if (hm > 4.75f) return (5.0f - hm) / 0.25f;
+    return 1.0f;
 }
 
 static void wk_sky(int64_t t, float cam, int idx, float f)
 {
-    float sw = wk_synth();
+    float sw = wk_synth_at(t);
     uint8_t sr = (uint8_t)(0 + f * 16.0f);
     uint8_t sg = (uint8_t)(0 + f * 42.0f);
     uint8_t sb = (uint8_t)(2 + f * 100.0f);
     if (sw > 0.0f) {                       /* purple night, pink low */
+        /* THE WHOLE GLASS (0.74.1, the owner's page dots): this branch
+           painted only the sky above the horizon, so the rows under the
+           ground kept whatever the last SCREEN drew - its page dots rode
+           over the walker from 03:00 to 05:00. Fill first, as the plain
+           sky does; the gradient then covers the air. */
+        whm_display_fill(sr, sg, sb);
         for (int y = 0; y < WK_GROUND; y++) {
             float g2 = (float)y / (float)WK_GROUND;
             uint8_t rr = (uint8_t)((1 - sw) * sr +
@@ -3004,7 +3806,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
     }
     if (f > 0.02f || sw > 0.3f) {
         struct tm lt2;
-        if (wall_now(&lt2, NULL)) {
+        if (wk_wall_tm(t, &lt2)) {
             float hm = (float)lt2.tm_hour + (float)lt2.tm_min / 60.0f;
             if (hm >= 6.0f && hm < 20.0f) {
                 float p = (hm - 6.0f) / 14.0f;
@@ -3522,16 +4324,10 @@ static void wk_wonders(int64_t t, float cam, int idx, float f)
 {
     if (f < 0.35f) return;                 /* daylight feature */
     struct tm lt;
-    if (!wall_now(&lt, NULL)) return;
-    time_t nowT = time(NULL);
-    struct tm gt;
-    gmtime_r(&nowT, &gt);
-    int dd = lt.tm_yday - gt.tm_yday;      /* portable gmtoff */
-    if (dd > 1) dd = -1; else if (dd < -1) dd = 1;
-    int offm = (dd * 24 + lt.tm_hour - gt.tm_hour) * 60 +
-               (lt.tm_min - gt.tm_min);
+    if (!wk_wall_tm(t, &lt)) return;       /* the world's time (0.74.1) */
+    int offm = s_sky_tz_ui == INT16_MIN ? s_sky_own_ui : s_sky_tz_ui;
     int key = offm / 30;                   /* half-hour tz key */
-    uint32_t day = (uint32_t)((time(NULL)) / 86400);
+    uint32_t day = (uint32_t)((t / 1000000 + s_sky_off_ui) / 86400);
     uint32_t h = wk_h(day * 2654435761u ^ (uint32_t)(key * 977));
     if ((h & 3u) != 0u) return;            /* 1-in-4 days */
     bool evening = ((h >> 3) & 1u) == 0u;
@@ -3569,16 +4365,15 @@ static void wk_wonders(int64_t t, float cam, int idx, float f)
 
 static void wk_flora(float cam, int idx, float f, int64_t t)
 {
-    (void)t;
-    float sw = wk_synth();
+    float sw = wk_synth_at(t);
     float li = 0.35f + 0.65f * f;
     /* TREE PARALLAX k=0.7, same k*cam+64*idx form as every sky
        layer (seam-continuous), lroundf like the platforms - one
        shared beat, no more off-phase chunk-origin stepping. */
     float base = 0.7f * cam + 64.0f * (float)idx;
     int32_t c0 = (int32_t)floorf(base / 64.0f);
-    int32_t cw0 = (int32_t)floorf((cam + 64.0f * (float)idx)
-                                  / 64.0f);
+    /* the plaza test is WORLD-fixed (k = 1): the relative camera */
+    int32_t cw0 = wk_cid((float)s_cam_acc + 64.0f * (float)idx);
     for (int cj = cw0 - 1; cj <= cw0 + 2; cj++)
         if (wk_nye_window(cj)) return;   /* keep the plaza clean */
     for (int ci = c0 - 1; ci <= c0 + 2; ci++) {
@@ -3925,12 +4720,15 @@ static void pat_walker(int64_t t)
 {
     wk_cam_tick(t);
     wander_load();
+    wk_sky_prime();                    /* the sky clock, outside the sim */
+    wk_inputs_drain();                 /* the queue into the log */
     uint8_t n = s_w_n;
-    int64_t anchor = t / WK_ANCHOR_US;
+    int64_t anchor = wk_window_of(t);
     if (anchor != s_wk_anchor) {
         /* the NEXT window is a rollover; anything else - pattern entry
            (anchor invalidated), boot, a TSF jump - is a re-entry */
-        bool rollover = s_wk_anchor >= 0 && anchor == s_wk_anchor + 1;
+        bool rollover = s_wk_anchor >= 0 &&
+            anchor == wk_window_of(wk_window_end(s_wk_anchor));
         if (s_wk_anchor >= 0 && !rollover) {
             /* 0.74.0 (FS-13): this compared WINDOW indices with
                1,000,000 (~19 years of windows) and never fired */
@@ -3954,12 +4752,23 @@ static void pat_walker(int64_t t)
             frame's cam rewind stranded him in the wilderness for
             80 s of walking home. Steps first, cam second, spawn
             third. */
-        s_cam_acc = (double)anchor *
-                    ((double)WK_ANCHOR_US / 1e6) *
-                    (double)WK_CAM_SPD;   /* ONE CAMERA origin:
-                        pure f(anchor), identical on every unit */
+        wk_origin_set(anchor);            /* ONE CAMERA origin: pure
+                        f(anchor), identical on every unit - and since
+                        0.74.2 (FS-11) the world's 0: the camera starts
+                        at 0 px in every window */
+        s_cam_acc = 0.0;
         wk_cam_sync();                    /* progress mark reset */
         wk_respawn(anchor * WK_ANCHOR_US, n);
+        /* THE SPEED A WINDOW STARTS AT (0.74.2, FS-4): the speed the user
+           set, carried over a turn - or, for a panel that didn't run the
+           last window, the newest speed input it heard before this one.
+           The ramp itself starts fresh: the old ramp's step mark used to
+           leak into the new window (steps restart), replaying the old
+           ramp over its first minutes. */
+        if (!rollover) s_spd_user = wk_speed_before(anchor);
+        s_scr_from = s_scr_to = s_spd_user;
+        s_scr_step = 0;
+        s_wk_scroll = s_spd_user;
         /* ANCHOR ROLLOVER HYGIENE: step numbers restart each window,
            so old-window watermarks would reject every new beacon
            (referee deaf, ownership frozen ~10 min) and stale ring
@@ -4002,6 +4811,8 @@ static void pat_walker(int64_t t)
            replay below like any other. */
         s_wko.rx_us = whm_wifi_tsf_now();
     }
+    if (s_wk_steps <= want && wk_rollback(n))   /* a late input: re-run */
+        s_wk_world_poke = true;
     while (s_wk_steps < want) {
         int64_t ts = s_wk_anchor * WK_ANCHOR_US +
                      (int64_t)(s_wk_steps + 1) * WK_TICK_US;
@@ -4019,12 +4830,16 @@ static void pat_walker(int64_t t)
            applies at THIS step. Never in the shadow: there is no shadow
            here. USER mode still ends 300 steps after the sender's stamp,
            on every unit at once. */
-        for (int ii = 0; ii < 32; ii++) {
+        /* (0.74.2) only an input older than the kept past lands here;
+           a younger one is re-run into its own step (wk_rollback) */
+        for (int ii = 0; ii < WKI_N; ii++) {
             if (s_wki[ii].valid && !s_wki[ii].done &&
                 s_wki[ii].anchor == s_wk_anchor &&
-                s_wki[ii].step < s_wk_steps)
+                s_wki[ii].step < s_wk_steps &&
+                !wk_ring_get(s_wki[ii].step))
                 s_wki[ii].step = s_wk_steps;
         }
+        wk_ring_put();                 /* the world before this step */
         wk_advance_one(ts, n);         /* cling, step, camera: the ONE
                                           definition the shadow shares */
         if ((s_wk_steps % 32u) == 0u && s_w_n > 1) {
@@ -4033,14 +4848,36 @@ static void pat_walker(int64_t t)
             s_or_step[w9] = s_wk_steps;
             s_or_a8[w9] = (uint8_t)s_wk_anchor;
             s_or_wr++;
+            /* FINAL RUNGS ONLY (0.74.2): a rollback can rewrite the last
+               WKR_N steps, so a rung is published - and judged - once it
+               is that old; until then it may still change */
             for (int i2 = 0; i2 < 4; i2++)
-                if (s_orx[i2].valid) wk_oracle_judge(i2);
-            if (!s_wk_replaying && whm_sync_is_conductor())
-                whm_sync_oracle_send((uint8_t)s_wk_anchor,
-                                     s_wk_steps,
-                                     s_or_h[w9], s_or_hs[w9]);
+                if (s_orx[i2].valid &&
+                    s_orx[i2].step + WKR_N <= s_wk_steps)
+                    wk_oracle_judge(i2);
+            if (!s_wk_replaying && whm_sync_is_conductor() &&
+                s_wk_steps >= WKR_N) {
+                uint32_t fs = s_wk_steps - WKR_N;
+                for (int q = 0; q < 8; q++)
+                    if (s_or_step[q] == fs &&
+                        s_or_a8[q] == (uint8_t)s_wk_anchor) {
+                        whm_sync_oracle_send((uint8_t)s_wk_anchor, fs,
+                                             s_or_h[q], s_or_hs[q]);
+                        break;
+                    }
+            }
         }
-        if (s_w_n > 1 && !wk_i_own() && s_show.phase == 0) {
+        if (s_w_n > 1 && !wk_i_own() && wk_live) {
+            /* THE OWNER'S PROMISE, AUDITED - NEVER ADOPTED (0.74.2). Until
+               0.74.1 a follower copied the owner's pose from every keyframe
+               ("adopt always"): 14 of the world's fields, never the control
+               block, the camera, the scroll ramp, the reward ring or the
+               show. A follower that had missed one input took the pose and
+               kept its own USER-mode clock: out of step again 10 s later
+               (the 0.74.0 review held two panels apart for 17 s this way),
+               and the wire's float x is 0.5 px coarse on a 92-day router.
+               Healing is now the WORLD packet's job (wk_world_judge: the
+               whole record, exact). Here the promise only keeps score. */
             for (int i = 0; i < WKF_N; i++) {
                 if (s_wkf[i].valid && s_wkf[i].step < s_wk_steps) {
                     s_wkf[i].valid = 0;      /* expired unverified */
@@ -4049,107 +4886,19 @@ static void pat_walker(int64_t t)
                 if (!s_wkf[i].valid || s_wkf[i].step != s_wk_steps)
                     continue;
                 s_wkf[i].valid = 0;
-                float dx = s_wkf[i].x - s_wk.x;
+                /* the wire is absolute and float: compare like with like,
+                   with the float's own coarseness as the tolerance */
+                double ax = (double)s_org_abs + (double)s_wk.x;
+                double dx = (double)s_wkf[i].x - ax;
+                double tol = 0.75 + fabs(ax) * (1.0 / 8388608.0);
                 int dyv = (int)s_wkf[i].yq1 -
                           (int)lroundf(s_wk.y * 2.0f);
-                /* ADOPT ALWAYS (owner's clones): the old gate
-                   adopted only past-threshold, so between
-                   adoptions each follower's sim wandered its own
-                   path and both panels drew their own walker -
-                   two men at the bezel. The owner's keyframe is
-                   now the follower's pose unconditionally; the
-                   mismatch test below is pure DIAGNOSTICS. Forks
-                   live at most one step (~0.3 px). */
-                if ((uint32_t)(s_wk_steps - s_wkf[i].step)
-                        > 60u &&
-                    s_wkf[i].step < s_wk_steps) {
-                    /* ancient frame (>2 s behind live): a starved
-                       ring must never teleport the present */
-                    s_wkf[i].valid = 0;
-                    s_wkf_stale++;
-                    continue;
-                }
-                s_wk.x = s_wkf[i].x;
-                {   /* keep local sub-pixel unless a real gap:
-                       the quantized restore fed dyv oscillation
-                       and storm spam on every arc */
-                    float ny9 = (float)s_wkf[i].yq1 * 0.5f;
-                    if (fabsf(ny9 - s_wk.y) >= 1.0f) s_wk.y = ny9;
-                }
-                s_wk.st = s_wkf[i].st;
-                s_wk.dir = s_wkf[i].dir;
-                s_wk.timer = s_wkf[i].timer;
-                s_wk.tgt = s_wkf[i].tgt;
-                s_wk.vx = s_wkf[i].vx;
-                s_wk.vy = s_wkf[i].vy;
-                s_wk.spd = s_wkf[i].spd;
-                s_wk.sdir = s_wkf[i].sdir;
-                s_wk.phase = s_wkf[i].phase;
-                s_wk.turn_cd = s_wkf[i].turn_cd;
-                s_wk.fresh = s_wkf[i].fresh;
-                /* MATERIALITY: adopt-always still restores every
-                   field silently, but only POSITION or STATE
-                   divergence is worth a tape, a snap count, or a
-                   storm vote - timer/dir one-offs on legit frames
-                   fired six dx=0.00 SNAPs and the breaker nuked
-                   the epoch unilaterally (site 3496, the owner's
-                   'right after I said something'). Cosmetics heal
-                   in silence now. */
-                if (dx > 0.75f || dx < -0.75f || dyv > 2 ||
-                    dyv < -2 ||
-                    s_wkf[i].st != (uint8_t)s_wk.st) {
-                    whm_lts(); printf("walker: at-step SNAP @%lu (dx %.2f, "
-                           "%u vs %u, ptgt=%.1f cam=%.2f) "
-                           "mine{x=%.2f "
-                           "y=%.2f tgt=%.1f "
-                           "vx=%.2f dir=%d tm=%u}\n",
-                           (unsigned long)s_wk_steps, (double)dx,
-                           (unsigned)s_wkf[i].st,
-                           (unsigned)s_wk.st,
-                           (double)s_wkf[i].tgt, s_cam_acc,
-                           (double)s_wk.x,
-                           (double)s_wk.y, (double)s_wk.tgt,
-                           (double)s_wk.vx, (int)s_wk.dir,
-                           (unsigned)s_wk.timer);
-                    for (int h2 = 0; h2 < 8; h2++) {
-                        int q2 = (s_wkh_w + h2) % 8;
-                        if (!s_wkh[q2].step) continue;
-                        printf("  st %u->%u @%lu\n",
-                               (unsigned)s_wkh[q2].from,
-                               (unsigned)s_wkh[q2].to,
-                               (unsigned long)s_wkh[q2].step);
-                    }
-                    s_wk.x = s_wkf[i].x;      /* complete state,   */
-                    s_wk.y = (float)s_wkf[i].yq1 * 0.5f;
-                    s_wk.st = s_wkf[i].st;    /* exactly at the    */
-                    s_wk.dir = s_wkf[i].dir;  /* step it describes */
-                    s_wk.timer = s_wkf[i].timer;
-                    s_wk.tgt = s_wkf[i].tgt;    /* COMPLETE snap */
-                    s_wk.vx = s_wkf[i].vx;
-                    s_wkf_snap++;
-                    int64_t nu = esp_timer_get_time();
-                    if (nu - s_wko.storm_t0 > 3000000) {
-                        s_wko.storm_t0 = nu;
-                        s_wko.storms = 0;
-                    }
-                    if (++s_wko.storms > 5) {
-                        s_wko.storms = 0;
-                        /* SOFT RESYNC: five MATERIAL snaps in 3 s
-                           means this replica is genuinely off the
-                           owner's line - re-seat on the next
-                           keyframe. The epoch is fleet property;
-                           one replica never nukes it again. */
-                        s_wko.resync = 1;
-                        whm_lts();
-                        printf("walker: snap storm - soft resync "
-                               "(epoch kept)\n");
-                    }
-                } else {
+                if (dx > tol || dx < -tol || dyv > 2 || dyv < -2 ||
+                    s_wkf[i].st != (uint8_t)s_wk.st)
+                    s_wkf_snap++;            /* a divergence: WORLD heals */
+                else
                     s_wkf_ok++;
-                }
                 break;
-                /* P1 hook: on user input, invalidate ALL s_wkf and
-                   the owner recomputes short-lead references. */
             }
         }
         if (s_w_n > 1 && wk_i_own()) {
@@ -4176,20 +4925,29 @@ static void pat_walker(int64_t t)
         }
         s_wk_steps++;
     }
-    if (s_w_n > 1) wk_cam_belt();     /* a posted type-10, at its step */
+    s_wk_replaying = false;
+    if (s_w_n > 1) {
+        wk_world_judge(n);             /* the owner's world, exactly */
+        wk_world_send();               /* (owner) mine */
+    }
+    fw_frame(t);                       /* the sky, to this frame's t */
+    wk_show_announce(t);               /* (conductor) its zone label */
 
     float cam = wk_cam(t);
     int ox = (int)lroundf(cam) + (int)s_w_idx * 64;
-    float f = wk_daylight();
+    float f = wk_daylight_at(t);
     {   /* DAYCLOCK tx: 1 Hz from the conductor - observers
-           render THIS sky, whatever their host clocks think. */
+           render THIS sky, whatever their host clocks think. Since
+           0.74.1 the minutes are the fleet sky clock's (the panels'
+           own sky), which is also how a panel learns the anchor's
+           zone (whm_ui_sky_tz). */
         static int64_t s_day_tx;
         int64_t nw9 = esp_timer_get_time();
         if (whm_sync_is_conductor() && nw9 - s_day_tx > 1000000) {
             s_day_tx = nw9;
             struct tm lt9;
             uint16_t mo = 0;
-            if (wall_now(&lt9, NULL))
+            if (wk_wall_tm(t, &lt9))
                 mo = (uint16_t)(lt9.tm_hour * 60 + lt9.tm_min);
             whm_sync_dayclock_send(
                 (uint8_t)(f * 255.0f + 0.5f), mo);
@@ -4198,32 +4956,11 @@ static void pat_walker(int64_t t)
     wk_sky(t, cam, (int)s_w_idx, f);
     wk_wonders(t, cam, (int)s_w_idx, f); /* home, occasionally */
     wk_flora(cam, (int)s_w_idx, f, t);   /* behind platforms */
-    wk_birds(t, cam, (int)s_w_idx, f, wk_synth());
-    {   /* fw sparkle: background-only fireworks test */
-        int64_t nw = esp_timer_get_time();
-        static int64_t sp_t;
-        int spdt = sp_t ? (int)((nw - sp_t) / 1000) : 33;
-        sp_t = nw;
-        if (nw < s_fw_sparkle_until) {
-            if (nw - s_fw_sparkle_last > 750000) {
-                s_fw_sparkle_last = nw;
-                uint32_t sr = (uint32_t)nw;
-                uint8_t r2, g2, b2;
-                fw_pal(&sr, &r2, &g2, &b2);
-                fw_launch(cam + 4.0f +
-                              (float)(fw_rnd(&sr) %
-                                  (uint32_t)(64u * s_w_n - 8u)),
-                          (int)(fw_rnd(&sr) % 3u), r2, g2, b2,
-                          (float)(fw_rnd(&sr) % 8u));
-            }
-            if (s_show.phase != 4) fw_step(spdt);
-        } else if (s_fwn && s_show.phase != 4) {
-            fw_step(spdt);           /* let strays finish */
-        }
-    }
+    wk_birds(t, cam, (int)s_w_idx, f, wk_synth_at(t));
+    if (s_fwr.kind == 0xFF) fw_render();   /* fw sparkle: behind the land */
 
     /* ground - carved by gaps, planked by bridges */
-    int32_t id0 = (int32_t)floorf((float)ox / 64.0f);
+    int32_t id0 = wk_cid((float)ox);
     for (int x = 0; x < W; x++) {
         int32_t wx = ox + x;
         bool gap = false, bridge = false;
@@ -4250,7 +4987,7 @@ static void pat_walker(int64_t t)
     }
     for (int d = 0; d <= 2; d++) {
         const wchunk_t *c = wk_chunk(id0 + d);
-        if (c->house_x >= 0) {              /* a house, windows warm */
+        if (c->house_x != WK_NOHOUSE) {     /* a house, windows warm */
             int hx = (int)(c->house_x - ox);
             for (int yy = 46; yy <= 57; yy++)
                 for (int xx = 0; xx < 14; xx++)
@@ -4332,8 +5069,8 @@ static void pat_walker(int64_t t)
     }
     {   /* R2 ack ripple: 240ms cyan ring at the walker on any
            applied input (console / pad / web) - panel-side ack */
-        int64_t rdt = t - s_wk_ripple_us;
-        if (s_wk_ripple_us && rdt >= 0 && rdt < 240000) {
+        int64_t rdt = t - s_wk_ripple_ts;
+        if (s_wk_ripple_ts && rdt >= 0 && rdt < 240000) {
             int rr = 1 + (int)(rdt / 80000);
             int rcx = wlx, rcy = (int)s_wk.y - 3;
             uint8_t rv = (uint8_t)(150 - rdt / 2000);
@@ -4532,26 +5269,12 @@ static void pat_walker(int64_t t)
                 bool emit = K > 0;
                 if (emit) {
                 /* THE SHADOW SNAPSHOT (0.74.0, FS-7): EVERYTHING
-                   wk_advance_one() can write - the walker, the step
-                   counter, the camera and its progress mark, the scroll
-                   readout, the reward ring, the control block (a 'walk
-                   to <x>' arriving in the shadow first used to clear the
-                   live seek: he stopped ~4 px short), the fire and
-                   hammock anchors. tools/gates/walker_shadow_check.py
-                   proves this list complete against wk_step's writes. */
-                __typeof__(s_wk) save = s_wk;
-                uint32_t sv_steps = s_wk_steps;
-                int32_t sv_chunk = s_wk_last_chunk;
-                double sv_cam = s_cam_acc;
-                uint32_t sv_cam_done = s_cam_done;
-                float sv_scroll = s_wk_scroll;
-                __typeof__(s_wkc) sv_wkc = s_wkc;
-                float sv_fire_x = s_fire_x;
-                bool sv_fire_done = s_fire_done;
-                float sv_ham_ax = s_ham_ax, sv_ham_bx = s_ham_bx;
-                uint8_t sv_seen[sizeof(s_wk_seen)];
-                memcpy(sv_seen, s_wk_seen, sizeof(s_wk_seen));
-                uint8_t sv_wr = s_wk_seen_wr;
+                   wk_advance_one() can write. Since 0.74.2 that is the
+                   world record (wk_world_t) - the same bytes the rollback
+                   ring keeps and the WORLD packet carries.
+                   tools/gates/walker_shadow_check.py proves it complete
+                   against every write the step can make. */
+                wk_world_save(&s_wk_shadow_sv);
                 s_wk_shadowing = true;   /* the trace ring proved
                     shadow leakage (triplicated @321/321/320 entries
                     in his log): futures must not write history */
@@ -4573,19 +5296,7 @@ static void pat_walker(int64_t t)
                 __typeof__(s_wk) fut = s_wk;
                 uint32_t fstep = s_wk_steps - 1;
                 s_wk_shadowing = false;
-                s_wk = save;
-                s_wk_steps = sv_steps;
-                s_wk_last_chunk = sv_chunk;
-                s_cam_acc = sv_cam;
-                s_cam_done = sv_cam_done;
-                s_wk_scroll = sv_scroll;
-                s_wkc = sv_wkc;
-                s_fire_x = sv_fire_x;
-                s_fire_done = sv_fire_done;
-                s_ham_ax = sv_ham_ax;
-                s_ham_bx = sv_ham_bx;
-                memcpy(s_wk_seen, sv_seen, sizeof(s_wk_seen));
-                s_wk_seen_wr = sv_wr;
+                wk_world_load(&s_wk_shadow_sv);
                 {
                     static uint8_t wkp_ctr;
                     if (s_wkp_poke || ++wkp_ctr >= 20) {
@@ -4593,17 +5304,27 @@ static void pat_walker(int64_t t)
                         s_wkp_poke = false;
                         whm_sync_wkparams_send(s_wk_anchor,
                             s_cam_done,         /* increments in cam */
-                            (float)s_cam_acc,   /* SEMANTIC: cam
-                                                   POSITION now */
+                            (float)wk_cam_abs(), /* SEMANTIC: cam
+                                                   POSITION now, on the
+                                                   absolute world */
                             (uint8_t)s_w_n);
                     }
                 }
                 if (!s_wk_replaying) {
                     s_wk_txn++;
-                whm_sync_wkb_send(s_wko.owner, fut.x,
+                /* the wire is ABSOLUTE (FS-11): viewers and monitors
+                   place him on the absolute world; tgt is a Y on the
+                   ladder, the slide, the climb (and the IDLE before it) */
+                bool tgt_y = fut.st == WK_CLIMB || fut.st == WK_LADDER ||
+                             fut.st == WK_SLIDE || fut.st == WK_IDLE;
+                whm_sync_wkb_send(s_wko.owner,
+                                  (float)((double)s_org_abs + fut.x),
                                   (int8_t)lroundf(fut.y * 2.0f),
                                   (uint8_t)fut.st, (int8_t)fut.dir,
-                                  (uint16_t)fut.timer, fstep, fut.tgt,
+                                  (uint16_t)fut.timer, fstep,
+                                  tgt_y ? fut.tgt
+                                        : (float)((double)s_org_abs +
+                                                  fut.tgt),
                                   fut.vx, fut.vy, fut.spd, fut.sdir,
                                   fut.phase, fut.turn_cd, fut.fresh);
                 }
@@ -4690,8 +5411,11 @@ static void pat_walker(int64_t t)
                        s_wk_replaying ? " REPLAY" : "");
             }
         }
-        wk_nye_scene(cam, t);
-        fw_tick(t);
+        /* the stage stands in the WORLD (0.74.2): it was drawn at strip
+           0's screen place on every panel - two plazas, the second on
+           whatever land the other panel showed, and the garland never
+           crossed the seam it was written to cross */
+        wk_nye_scene(cam + 64.0f * (float)s_w_idx, t);
         fw_render_all(t);
     }
     if (s_hud) {                     /* 0.59.3's wrap never landed
@@ -4702,7 +5426,7 @@ static void pat_walker(int64_t t)
                  (unsigned)n);
         gfx_text(2, 2, tag, 1, 6, 6, 15);
     }
-    if (s_hud && s_show.phase == 0) {          /* HH:MM, top-right */
+    if (s_hud && !s_wks.kind) {                /* HH:MM, top-right */
         struct tm lt9; suseconds_t us9;
         if (wall_now(&lt9, &us9)) {
             char ck[6];

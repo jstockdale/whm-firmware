@@ -1394,16 +1394,13 @@ static int cmd_walk(int argc, char **argv)
         else if (!strcmp(argv[1], "stop")) act = 3;
         else if (!strcmp(argv[1], "jump")) act = 4;
         else if (!strcmp(argv[1], "to") && argc >= 3) {
-            uint32_t ex2 = whm_ui_walk_step() + 1;
-            whm_sync_walk_input_send(5, ex2,
-                                     strtof(argv[2], NULL));
+            uint32_t ex2 = whm_ui_walk_send(5, strtof(argv[2], NULL));
             printf("walk: seek %s @step %lu\n", argv[2],
                    (unsigned long)ex2);
             return 0;
         }
         if (act != 255) {
-            uint32_t ex = whm_ui_walk_step() + 1;
-            whm_sync_walk_input_send(act, ex, 0.0f);
+            uint32_t ex = whm_ui_walk_send(act, 0.0f);
             printf("walk: %s @step %lu (fleet-wide, ~<=33ms)\n",
                    argv[1], (unsigned long)ex);
             return 0;
@@ -1449,13 +1446,13 @@ static int cmd_fw(int argc, char **argv)   /* hidden: fireworks test */
         int fast = argc >= 3 && strcmp(argv[2], "fast") == 0;
         whm_ui_fw_test(1, fast);
         whm_lts();
-        printf("fw: nightly show armed%s (walker stages in ~4s, "
-               "midnight in ~12s)\n", fast ? " (10x)" : "");
+        printf("fw: nightly show armed%s on every panel (chair at 2 s, "
+               "shells from 8 s)\n", fast ? " (10x)" : "");
     } else if (strcmp(argv[1], "nye") == 0) {
         int fast = argc >= 3 && strcmp(argv[2], "fast") == 0;
         whm_ui_fw_test(2, fast);
-        printf("fw: NYE spectacular armed%s - staging now, show "
-               "runs the full arc\n", fast ? " (10x)" : "");
+        printf("fw: NYE spectacular armed%s on every panel - the full "
+               "arc from now\n", fast ? " (10x)" : "");
     } else { whm_ui_fw_test(0, 0); printf("fw: off\n"); }
     return 0;
 }

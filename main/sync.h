@@ -45,12 +45,16 @@ esp_err_t whm_sync_play_send(uint8_t flags, int64_t start_tsf,
 void whm_sync_lat_apply(void);
 void whm_sync_lat_stats(uint16_t *med, uint16_t *p95,
                         uint16_t *mx, uint8_t *n);
-esp_err_t whm_sync_walk_input_send(uint8_t act, uint32_t exec_step,
-                                   float arg);
+/* 0.74.2: the input names its window; stamp with whm_ui_walk_send() */
+esp_err_t whm_sync_walk_input_send(uint8_t act, int64_t anchor,
+                                   uint32_t exec_step, float arg);
 esp_err_t whm_sync_wkparams_send(int64_t anchor, uint32_t cam_step,
                                  float cam, uint8_t strips);
 esp_err_t whm_sync_dayclock_send(uint8_t f_q8, uint16_t minod);
 bool whm_sync_is_conductor(void);
+/* WORLD (type 18, 0.74.2): the owner's complete walker world record */
+esp_err_t whm_sync_world_send(int64_t anchor, uint8_t owner, uint16_t n_in,
+                              const void *w, uint16_t len);
 esp_err_t whm_sync_oracle_send(uint8_t a8, uint32_t step,
                                uint64_t h, uint16_t hs);
 esp_err_t whm_sync_wkb_send(uint8_t owner, float x, int8_t y,
@@ -87,6 +91,7 @@ void      whm_sync_defer_line_ex(const char *line, int64_t at,
                                  const char *origin, bool bcast);
 /* true only inside a fleet-scheduled line, on the exec task */
 bool      whm_sync_exec_ctx(char *origin, size_t n, bool *bcast);
+int64_t   whm_sync_exec_deadline(void);   /* the running fleet line's */
 bool      whm_sync_pop_due(char *out, size_t olen);
 void whm_sync_life_send(uint8_t idx, uint8_t side, uint32_t gen,
                         const uint8_t *col64);

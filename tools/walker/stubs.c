@@ -177,14 +177,68 @@ esp_err_t F(whm_sync_oracle_send)(uint8_t a8, uint32_t step, uint64_t h,
 }
 CHECK(whm_sync_oracle_send);
 
+#if WK_V3            /* 0.74.2: the input names its window */
+extern void F(whm_ui_walk_input_rx2)(uint8_t act, int64_t anchor,
+                                     uint32_t exec_step, float arg);
+esp_err_t F(whm_sync_walk_input_send)(uint8_t act, int64_t anchor,
+                                      uint32_t exec_step, float arg)
+{
+    F(whm_ui_walk_input_rx2)(act, anchor, exec_step, arg);   /* self-apply */
+    hx_in_t in = { act, exec_step, arg, anchor };
+    hx_net_send(UNIT, 11, &in, (int)sizeof(in));
+    return ESP_OK;
+}
+CHECK(whm_sync_walk_input_send);
+esp_err_t F(whm_sync_world_send)(int64_t anchor, uint8_t owner, uint16_t n_in,
+                                 const void *w, uint16_t len)
+{
+    static hx_wld_t m;
+    if (len > sizeof(m.w)) return ESP_ERR_INVALID_SIZE;
+    m.anchor = anchor; m.owner = owner; m.n_in = n_in; m.len = len;
+    memcpy(m.w, w, len);
+    hx_net_send(UNIT, 18, &m, (int)sizeof(m));
+    return ESP_OK;
+}
+CHECK(whm_sync_world_send);
+int64_t F(whm_sync_exec_deadline)(void) { return hx_exec_deadline(UNIT); }
+CHECK(whm_sync_exec_deadline);
+bool F(whm_sync_exec_ctx)(char *origin, size_t n, bool *bcast)
+{
+    if (hx_exec_deadline(UNIT) <= 0) return false;
+    if (origin && n) snprintf(origin, n, "%c", 'A' + (UNIT ? 0 : 1));
+    if (bcast) *bcast = hx_exec_every(UNIT) != 0;
+    return true;
+}
+CHECK(whm_sync_exec_ctx);
+#else
 extern void F(whm_ui_walk_input_rx)(uint8_t act, uint32_t exec_step,
                                     float arg);
 esp_err_t F(whm_sync_walk_input_send)(uint8_t act, uint32_t exec_step,
                                       float arg)
 {
-    hx_in_t in = { act, exec_step, arg };
+    hx_in_t in = { act, exec_step, arg, -1 };
     hx_net_send(UNIT, 11, &in, (int)sizeof(in));
     F(whm_ui_walk_input_rx)(act, exec_step, arg);    /* self-apply */
     return ESP_OK;
 }
 CHECK(whm_sync_walk_input_send);
+#endif
+
+/* the ritual census sets the driver's clock as it steps */
+void hx_census_clock(int64_t t);
+void F(hx_census_clock)(int64_t t) { hx_census_clock(t); }
+
+/* type 7 - a fleet show (nightly / NYE): what sync.c would broadcast */
+esp_err_t F(whm_sync_nye_send)(const char *tz, uint16_t year,
+                               int64_t start_tsf)
+{
+    hx_nye_t y;
+    memset(&y, 0, sizeof(y));
+    snprintf(y.tz, sizeof(y.tz), "%s", tz ? tz : "");
+    y.year = year;
+    y.start_tsf = start_tsf;
+    hx_net_send(UNIT, 7, &y, (int)sizeof(y));
+    return ESP_OK;
+}
+CHECK(whm_sync_nye_send);
+

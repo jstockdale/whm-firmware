@@ -334,6 +334,14 @@ typedef struct __attribute__((packed)) {
     char from[16];
     float arg;
 } whm_wki_t;
+/* v3 (0.74.2): the input names its WINDOW - a receiver used to guess it
+   from its own clock (and a show can hold a window open past 600 s) */
+typedef struct __attribute__((packed)) {
+    whm_wki_t k;
+    int64_t anchor;
+} whm_wki3_t;
+_Static_assert(sizeof(whm_wki_t) == 36 && sizeof(whm_wki3_t) == 44,
+               "walk input wire");
 _Static_assert(sizeof(whm_wki_t) == 36, "wki wire");
 
 static uint32_t s_wki_seq;
@@ -474,6 +482,12 @@ static void fill_announce(whm_ann_t *p)
     gettimeofday(&tv, NULL);
     p->epoch_us = (int64_t)tv.tv_sec * 1000000LL + tv.tv_usec;
     p->tsf_us = whm_wifi_tsf_now();
+    /* THE FLEET SKY CLOCK (0.74.1): the leader's sky is set from the very
+       pair it announces, so every member computes the same offset from the
+       same packet (whm_ui_sky_offset, sticky to whole seconds) */
+    if (s_role == WHM_SYNC_CONDUCTOR && p->tsf_us > 0 &&
+        p->epoch_us >= 1735689600LL * 1000000LL)
+        whm_ui_sky_offset(p->epoch_us - p->tsf_us);
     float t = 0, rh = 0;
     if (whm_sensors_read_th(&t, &rh) == ESP_OK) {
         p->temp_c = t;
@@ -579,6 +593,10 @@ static void maybe_take_wall_clock(const whm_ann_t *p)
         return;                            /* only the elected anchor */
     }
     s_last_cond_us = esp_timer_get_time();
+    /* the fleet sky clock follows the anchor whether or not SNTP has set
+       our own wall clock (0.74.1): the walker's world needs ONE time */
+    if (p->tsf_us > 0 && p->epoch_us >= 1735689600LL * 1000000LL)
+        whm_ui_sky_offset(p->epoch_us - p->tsf_us);
     if (whm_timesync_state() == WHM_TS_SYNCED) return;  /* SNTP outranks */
     if (p->epoch_us < 1735689600LL * 1000000LL) return; /* pre-2025: junk */
 
@@ -660,6 +678,42 @@ typedef struct __attribute__((packed)) {
     uint8_t a8; uint8_t rsv;
     uint32_t step; uint64_t h; uint16_t hs; uint16_t rsv2;
 } whm_org_t;
+/* WORLD - whml type 18 (0.74.2): the owner's complete walker world at a
+ * step, byte for byte (ui.c's wk_world_t, opaque here). A follower that
+ * holds a different world at that step adopts it and re-simulates to
+ * now: every divergence heals exactly, whatever caused it. Header 20 B +
+ * the record; the door wants n == 20 + len (+16 sealed) exactly. */
+typedef struct __attribute__((packed)) {
+    char magic[4]; uint8_t ver; uint8_t type;   /* 2, 18 */
+    uint8_t owner;                              /* sender's strip */
+    uint8_t rsv;
+    int64_t anchor;                             /* the window */
+    uint16_t n_in;                              /* inputs it holds */
+    uint16_t len;                               /* record bytes */
+} whm_wld_t;
+_Static_assert(sizeof(whm_wld_t) == 20, "world wire header");
+#define WHM_WORLD_MAX 1024
+
+esp_err_t whm_sync_world_send(int64_t anchor, uint8_t owner, uint16_t n_in,
+                              const void *w, uint16_t len)
+{
+    if (s_sock < 0) return ESP_ERR_INVALID_STATE;
+    if (len > WHM_WORLD_MAX) return ESP_ERR_INVALID_SIZE;
+    static uint8_t sb[sizeof(whm_wld_t) + WHM_WORLD_MAX + 16];
+    whm_wld_t h = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2, .type = 18,
+                    .owner = owner, .rsv = 0, .anchor = anchor,
+                    .n_in = n_in, .len = len };
+    memcpy(sb, &h, sizeof(h));
+    memcpy(sb + sizeof(h), w, len);
+    int sl = seal_tx(sb, (int)(sizeof(h) + len));
+    struct sockaddr_in dst = { 0 };
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(7777);
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    sendto(s_sock, sb, (size_t)sl, 0, (struct sockaddr *)&dst, sizeof(dst));
+    return ESP_OK;
+}
+
 esp_err_t whm_sync_oracle_send(uint8_t a8, uint32_t step,
                                uint64_t h, uint16_t hs)
 {
@@ -698,7 +752,10 @@ static void recv_task(void *arg)
        the family - recvfrom truncated every fleet command and Mode A
        PLAY to a 76-byte stump. Sized for the whole family now, with
        slack for the next member. */
-    uint8_t rbuf[320]   /* signed cmds: 284B */;
+    /* 0.74.2: a WORLD (type 18) is ~420 B sealed, and video fragments
+       (type 15) are 1124 B - every byte past this buffer was silently
+       cut (B-5). Static: the rx task's stack is 6 KB. */
+    static uint8_t rbuf[1536];
     _Static_assert(sizeof(whm_cmd_t) <= 256, "grow rbuf");
     _Static_assert(sizeof(whm_play_t) <= 256, "grow rbuf");
     for (;;) {
@@ -954,10 +1011,18 @@ static void recv_task(void *arg)
             }
             continue;
         }
-        if (rbuf[5] == 11 && (n == (int)sizeof(whm_wki_t) || n == (int)sizeof(whm_wki_t) + 16)) {
-            if (!seal_rx(rbuf, n, (int)sizeof(whm_wki_t), "wkinput")) continue;
+        if (rbuf[5] == 11 &&
+            (n == (int)sizeof(whm_wki_t) || n == (int)sizeof(whm_wki_t) + 16 ||
+             n == (int)sizeof(whm_wki3_t) ||
+             n == (int)sizeof(whm_wki3_t) + 16)) {
+            bool v3 = n >= (int)sizeof(whm_wki3_t);
+            if (!seal_rx(rbuf, n, v3 ? (int)sizeof(whm_wki3_t)
+                                     : (int)sizeof(whm_wki_t),
+                         "wkinput")) continue;
             whm_wki_t ki;
             memcpy(&ki, rbuf, sizeof(ki));
+            int64_t an3 = -1;                 /* v2: the receiver infers */
+            if (v3) memcpy(&an3, rbuf + sizeof(whm_wki_t), sizeof(an3));
             char me2[16];
             my_name(me2, sizeof(me2));
             if (strncmp(ki.from, me2, sizeof(me2)) != 0) {
@@ -971,8 +1036,12 @@ static void recv_task(void *arg)
                     s_wki_seen_seq[wr2] = ki.seq;
                     memcpy(s_wki_seen_from[wr2], ki.from, 16);
                     wr2 = (uint8_t)((wr2 + 1) & 3);
-                    whm_ui_walk_input_rx(ki.act, ki.exec_step,
-                                         ki.arg);
+                    if (v3)
+                        whm_ui_walk_input_rx2(ki.act, an3, ki.exec_step,
+                                              ki.arg);
+                    else
+                        whm_ui_walk_input_rx(ki.act, ki.exec_step,
+                                             ki.arg);
                 }
             }
             continue;
@@ -985,6 +1054,29 @@ static void recv_task(void *arg)
                               fr.w, fr.h, fr.pts,
                               rbuf + sizeof(fr), pl,
                               whm_wifi_tsf_now());
+            continue;
+        }
+        if (rbuf[5] == 17 && (n == 12 || n == 12 + 16)) {
+            /* the anchor's dayclock: its sky's minute of day - how a
+               panel learns the fleet sky's zone (0.74.1, FS-6) */
+            if (!seal_rx(rbuf, n, 12, "dayclock")) continue;
+            uint16_t md;
+            memcpy(&md, rbuf + 8, 2);
+            whm_ui_sky_dayclock(md);
+            continue;
+        }
+        if (rbuf[5] == 18 && n >= (int)sizeof(whm_wld_t)) {
+            whm_wld_t h18;
+            memcpy(&h18, rbuf, sizeof(h18));
+            int base18 = (int)sizeof(whm_wld_t) + (int)h18.len;
+            if (h18.len > WHM_WORLD_MAX ||
+                (n != base18 && n != base18 + 16)) {
+                s_ctr_drop_size++;
+                continue;
+            }
+            if (!seal_rx(rbuf, n, base18, "world")) continue;
+            whm_ui_world_rx(h18.anchor, h18.owner, h18.n_in,
+                            rbuf + sizeof(whm_wld_t), h18.len);
             continue;
         }
         if (rbuf[5] == 16 &&
@@ -1580,6 +1672,16 @@ static volatile bool s_exec_on;
 static bool pop_due_ex(char *out, size_t olen, char *origin,
                        size_t on, bool *bcast);
 
+/* the deadline of the fleet line this task is running (0 = none): a
+   handler that must act on the SAME step on every unit stamps from it,
+   never from its own (execution-time) clock */
+int64_t whm_sync_exec_deadline(void)
+{
+    if (!s_exec_on || xTaskGetCurrentTaskHandle() != s_fexec_task)
+        return 0;
+    return s_fq_last_at;
+}
+
 bool whm_sync_exec_ctx(char *origin, size_t n, bool *bcast)
 {
     if (!s_exec_on || xTaskGetCurrentTaskHandle() != s_fexec_task ||
@@ -1748,27 +1850,29 @@ esp_err_t whm_sync_mx_send(uint8_t mode)
     return ESP_OK;
 }
 
-esp_err_t whm_sync_walk_input_send(uint8_t act, uint32_t exec_step,
-                                   float arg)
+esp_err_t whm_sync_walk_input_send(uint8_t act, int64_t anchor,
+                                   uint32_t exec_step, float arg)
 {
+    whm_ui_walk_input_rx2(act, anchor, exec_step, arg);   /* self-apply */
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     s_lat_t0 = esp_timer_get_time();      /* 25ms-law: local origin */
-    whm_wki_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
-                    .type = 11, .act = act, .exec_step = exec_step,
-                    .seq = ++s_wki_seq, .arg = arg };
-    my_name(k.from, sizeof(k.from));
+    whm_wki3_t k3 = { .k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
+                             .type = 11, .act = act,
+                             .exec_step = exec_step,
+                             .seq = ++s_wki_seq, .arg = arg },
+                      .anchor = anchor };
+    my_name(k3.k.from, sizeof(k3.k.from));
     struct sockaddr_in dst = { 0 };
     dst.sin_family = AF_INET;
     dst.sin_port = htons(7777);
     dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     for (int i = 0; i < 3; i++)
-        { uint8_t sb9[sizeof(k) + 16];
-          memcpy(sb9, &k, sizeof(k));
-          int sl9 = seal_tx(sb9, (int)sizeof(k));
+        { uint8_t sb9[sizeof(k3) + 16];
+          memcpy(sb9, &k3, sizeof(k3));
+          int sl9 = seal_tx(sb9, (int)sizeof(k3));
           sendto(s_sock, sb9, (size_t)sl9, 0,
                  (struct sockaddr *)&dst, sizeof(dst)); }
-    sync_tap((const uint8_t *)&k, (int)sizeof(k));
-    whm_ui_walk_input_rx(act, exec_step, arg);   /* self-apply */
+    sync_tap((const uint8_t *)&k3, (int)sizeof(k3));
     return ESP_OK;
 }
 
