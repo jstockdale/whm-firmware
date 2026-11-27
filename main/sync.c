@@ -50,6 +50,7 @@
 #include "ui.h"
 
 static void fleet_exec_task(void *arg);   /* defined with the queue */
+static TaskHandle_t s_fexec_task;           /* whm_sync_exec_ctx() */
 static uint32_t s_ctr_cmd_rx, s_ctr_cmd_exec, s_ctr_drop_size,
                 s_ctr_drop_dup, s_ctr_drop_self, s_ctr_drop_ver,
                 s_ctr_rx_ann, s_ctr_rx_life, s_ctr_rx_play;
@@ -134,15 +135,17 @@ _Static_assert(sizeof(whm_nye_t) == 44, "nye wire");
 
 typedef struct __attribute__((packed)) {
     char magic[4];
-    uint8_t ver;            /* 2 */
-    uint8_t type;           /* 8 = Mode-A master beacon */
+    uint8_t ver;            /* 3: Mode A v4 */
+    uint8_t type;           /* 8 = Mode-A conductor beacon */
     uint16_t rsv;
     uint32_t seq;
     char from[16];
-    int64_t tsf;            /* master's clock at... */
-    int64_t idx;            /* ...this content position */
+    int64_t epoch;          /* which show: the session's downbeat TSF */
+    int64_t tsf;            /* conductor's TSF at the measurement */
+    int32_t phase_us;       /* conductor's smoothed phase vs epoch */
+    int32_t rsv2;
 } whm_mab_t;
-_Static_assert(sizeof(whm_mab_t) == 44, "mab wire");
+_Static_assert(sizeof(whm_mab_t) == 52, "mab wire v3");
 
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -252,15 +255,21 @@ _Static_assert(sizeof(whm_cmd_t) == 212,
                "cmd v2 wire format: 212 bytes on every unit");
 typedef struct __attribute__((packed)) {
     char magic[4];
-    uint8_t ver;
-    uint8_t type;           /* 4 = MODE A PLAY */
-    uint8_t flags;          /* bit0 = stop */
+    uint8_t ver;            /* 2: Mode A v4 (v1 had no sender, no seal) */
+    uint8_t type;           /* 4 = MODE A SESSION */
+    uint8_t flags;          /* WHM_PLAY_F_* (sync.h) */
     uint8_t rsv;
-    int64_t start_tsf;
+    uint32_t seq;
+    char from[16];          /* the conductor */
+    int64_t start_tsf;      /* the downbeat = the session epoch */
+    int64_t start_us;       /* track position at the downbeat (resume) */
     char name[64];
     char sha[64];
 } whm_play_t;
-static int64_t s_play_seen = 0;
+_Static_assert(sizeof(whm_play_t) == 172, "play wire v2");
+static uint32_t s_play_seen_seq[4];       /* type-4 (from,seq) dedupe */
+static char s_play_seen_from[4][16];
+static uint8_t s_play_seen_w;
 
 static uint32_t s_cmd_seq;
 static uint32_t s_cmd_seen_seq[4];
@@ -697,7 +706,8 @@ static void recv_task(void *arg)
             continue;
         }
         if ((rbuf[5] == 3 && n != (int)sizeof(whm_cmd_t) && n != 284) ||
-            (rbuf[5] == 4 && n != (int)sizeof(whm_play_t)) ||
+            (rbuf[5] == 4 && n != (int)sizeof(whm_play_t) &&
+             n != (int)sizeof(whm_play_t) + 16) ||
             (rbuf[5] == 2 && n != (int)sizeof(whm_life_edge_t))) {
             s_ctr_rx_play++;
             s_ctr_rx_life++;
@@ -729,17 +739,35 @@ static void recv_task(void *arg)
             }
             continue;
         }
-        if (rbuf[5] == 4 && n == (int)sizeof(whm_play_t)) {
+        if (rbuf[5] == 4 && (n == (int)sizeof(whm_play_t) ||
+                             n == (int)sizeof(whm_play_t) + 16)) {
+            /* Mode A v4 session packet: sealed, sender-named, (from,seq)
+               deduped. v1 carried no sender, so a receiver could never
+               learn who conducted - and a unit that had EVER conducted
+               stayed a self-declared master: two free-running units,
+               both reporting perfect sync. */
+            if (!seal_rx(rbuf, n, (int)sizeof(whm_play_t), "play")) continue;
             whm_play_t pl;
             memcpy(&pl, rbuf, sizeof(pl));
+            pl.from[15] = 0;
             pl.name[63] = 0;
             char sha[65];
             memcpy(sha, pl.sha, 64);
             sha[64] = 0;
-            if (pl.start_tsf == s_play_seen) continue;
-            s_play_seen = pl.start_tsf;
-            whm_mp3_fleet_play(pl.name, sha, pl.start_tsf,
-                               (pl.flags & 1) != 0);
+            char me6[17] = "";
+            my_name(me6, sizeof(me6));
+            if (strncmp(pl.from, me6, 16) == 0) continue;   /* own echo */
+            bool dup6 = false;
+            for (int i = 0; i < 4; i++)
+                if (s_play_seen_seq[i] == pl.seq &&
+                    strncmp(s_play_seen_from[i], pl.from, 16) == 0)
+                    dup6 = true;
+            if (dup6) continue;                 /* shots 2-3 of the x3 */
+            s_play_seen_seq[s_play_seen_w] = pl.seq;
+            memcpy(s_play_seen_from[s_play_seen_w], pl.from, 16);
+            s_play_seen_w = (uint8_t)((s_play_seen_w + 1) & 3);
+            whm_mp3_on_play_pkt(pl.from, pl.flags, pl.start_tsf,
+                                pl.start_us, pl.name, sha);
             continue;
         }
         if (rbuf[5] == 3 && (n == (int)sizeof(whm_cmd_t) || n == 284)) {
@@ -831,7 +859,8 @@ static void recv_task(void *arg)
             }
             printf("\n[fleet:%s] %s\n", c.from, c.line);
             /* deadline execution: run it when everyone runs it */
-            whm_sync_defer_line(c.line, c.exec_at);
+            whm_sync_defer_line_ex(c.line, c.exec_at, c.from,
+                                   c.target[0] == 0);
             continue;
         }
         if (rbuf[5] == 9 && (n == (int)sizeof(whm_wkb_t) || n == (int)sizeof(whm_wkb_t) + 16)) {
@@ -997,10 +1026,12 @@ static void recv_task(void *arg)
             if (!seal_rx(rbuf, n, (int)sizeof(whm_mab_t), "beacon")) continue;
             whm_mab_t mb;
             memcpy(&mb, rbuf, sizeof(mb));
+            mb.from[15] = 0;            /* 16-char names: no NUL on wire */
             char me5[17] = "";
             my_name(me5, sizeof(me5));
             if (strcmp(mb.from, me5) != 0) {
-                whm_mp3_a_on_beacon(mb.from, mb.tsf, mb.idx);
+                whm_mp3_a_on_beacon(mb.from, mb.epoch, mb.tsf,
+                                    mb.phase_us);
             }
             continue;
         }
@@ -1229,7 +1260,8 @@ esp_err_t whm_sync_init(void)
        tasks that never touch spi_flash/NVS - flash ops disable cache,
        making PSRAM unreachable mid-call. mp3 qualifies (SD+I2S only).
        rx and exec run console commands and name/NVS lookups: INTERNAL. */
-    if (xTaskCreate(fleet_exec_task, "fleet_exec", 4608, NULL, 4, NULL)
+    if (xTaskCreate(fleet_exec_task, "fleet_exec", 4608, NULL, 4,
+                    &s_fexec_task)
         != pdPASS) {
         whm_lts(); printf("fleet: exec task FAILED to start (internal=%u free) - "
                "commands would queue forever\n",
@@ -1418,28 +1450,38 @@ void whm_sync_discover_print(void)
     mdns_query_results_free(res);
 }
 
-esp_err_t whm_sync_play_send(const char *name, const char *sha,
-                             int64_t start_tsf, bool stop)
+esp_err_t whm_sync_play_send(uint8_t flags, int64_t start_tsf,
+                             int64_t start_us, const char *name,
+                             const char *sha, int shots)
 {
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     whm_play_t p = { 0 };
     memcpy(p.magic, "WHML", 4);
-    p.ver = 1;
+    p.ver = 2;
     p.type = 4;
-    p.flags = stop ? 1 : 0;
+    p.flags = flags;
+    if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
+    p.seq = ++s_cmd_seq;
+    my_name(p.from, sizeof(p.from));
     p.start_tsf = start_tsf;
+    p.start_us = start_us;
     strlcpy(p.name, name ? name : "", sizeof(p.name));
-    if (sha) memcpy(p.sha, sha, 64);
+    if (sha) memcpy(p.sha, sha, strnlen(sha, sizeof(p.sha)));
+    uint8_t sb9[sizeof(p) + 16];
+    memcpy(sb9, &p, sizeof(p));
+    int sl9 = seal_tx(sb9, (int)sizeof(p));
     struct sockaddr_in dst = {
         .sin_family = AF_INET,
         .sin_port = htons(WHM_SYNC_PORT),
         .sin_addr.s_addr = htonl(INADDR_BROADCAST),
     };
-    for (int i = 0; i < 3; i++) {           /* UDP: say it thrice */
-        sendto(s_sock, &p, sizeof(p), 0, (struct sockaddr *)&dst,
+    if (shots < 1) shots = 1;
+    for (int i = 0; i < shots; i++) {   /* opening: x3; re-announce: x1
+                                           (the player task must never
+                                           sleep mid-stream) */
+        sendto(s_sock, sb9, (size_t)sl9, 0, (struct sockaddr *)&dst,
                sizeof(dst));
-        sync_tap((const uint8_t *)&p, (int)sizeof(p));
-        if (i < 2) vTaskDelay(pdMS_TO_TICKS(60));
+        if (i + 1 < shots) vTaskDelay(pdMS_TO_TICKS(60));
     }
     return ESP_OK;
 }
@@ -1450,12 +1492,23 @@ esp_err_t whm_sync_fleet_send(const char *line)
 }
 
 #define FQ_N 4
-static struct { char line[160]; int64_t at; } s_fq[FQ_N];
+static struct { char line[160]; int64_t at; char origin[16];
+                bool bcast; } s_fq[FQ_N];
 static int64_t s_fq_last_at;
 static volatile uint8_t s_fq_n = 0;
 static portMUX_TYPE s_fq_mux = portMUX_INITIALIZER_UNLOCKED;
 
 void whm_sync_defer_line(const char *line, int64_t at)
+{
+    whm_sync_defer_line_ex(line, at, "", false);
+}
+
+/* origin = who sent the fleet line ("" for a local defer); bcast =
+   it was sent to EVERY unit. The handler can ask (whm_sync_exec_ctx)
+   - so 'fleet mp3 play 3' becomes ONE conducted show instead of N solo
+   plays that start together and then drift apart. */
+void whm_sync_defer_line_ex(const char *line, int64_t at,
+                            const char *origin, bool bcast)
 {
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) now = esp_timer_get_time();
@@ -1463,6 +1516,9 @@ void whm_sync_defer_line(const char *line, int64_t at)
     if (s_fq_n < FQ_N) {
         strlcpy(s_fq[s_fq_n].line, line, sizeof(s_fq[0].line));
         s_fq[s_fq_n].at = at;
+        strlcpy(s_fq[s_fq_n].origin, origin ? origin : "",
+                sizeof(s_fq[0].origin));
+        s_fq[s_fq_n].bcast = bcast;
         s_fq_n++;
     }
     portEXIT_CRITICAL(&s_fq_mux);
@@ -1480,22 +1536,42 @@ void whm_sync_defer_line(const char *line, int64_t at)
 /* Deadline lines run in THEIR OWN task - console handlers ran from
    the sync task for months (proven stack); 0.21.0 briefly moved them
    onto the UI task, whose stack was never sized for them. */
+static char s_exec_origin[16];
+static bool s_exec_bcast;
+static volatile bool s_exec_on;
+
+static bool pop_due_ex(char *out, size_t olen, char *origin,
+                       size_t on, bool *bcast);
+
+bool whm_sync_exec_ctx(char *origin, size_t n, bool *bcast)
+{
+    if (!s_exec_on || xTaskGetCurrentTaskHandle() != s_fexec_task ||
+        !s_exec_origin[0])
+        return false;
+    if (origin) strlcpy(origin, s_exec_origin, n);
+    if (bcast) *bcast = s_exec_bcast;
+    return true;
+}
+
 static void fleet_exec_task(void *arg)
 {
     (void)arg;
     char fl[160];
     for (;;) {
-        if (whm_sync_pop_due(fl, sizeof(fl))) {
+        if (pop_due_ex(fl, sizeof(fl), s_exec_origin,
+                       sizeof(s_exec_origin), &s_exec_bcast)) {
             int64_t nw = whm_wifi_tsf_now();
             if (nw <= 0) nw = esp_timer_get_time();
             s_ctr_cmd_exec++;
             whm_lts(); printf("fleet: exec '%s' (%+dms vs deadline)\n", fl,
                    (int)((nw - s_fq_last_at) / 1000));
             int frc = 0;
+            s_exec_on = true;
             if (!whm_ui_egg_line(fl))       /* fleet knock: both
                                                panels take the door
                                                at the same deadline */
                 esp_console_run(fl, &frc);
+            s_exec_on = false;
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
@@ -1503,6 +1579,12 @@ static void fleet_exec_task(void *arg)
 }
 
 bool whm_sync_pop_due(char *out, size_t olen)
+{
+    return pop_due_ex(out, olen, NULL, 0, NULL);
+}
+
+static bool pop_due_ex(char *out, size_t olen, char *origin,
+                       size_t on, bool *bcast)
 {
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) now = esp_timer_get_time();
@@ -1512,6 +1594,8 @@ bool whm_sync_pop_due(char *out, size_t olen)
         if (s_fq[i].at <= now) {
             s_fq_last_at = s_fq[i].at;
             strlcpy(out, s_fq[i].line, olen);
+            if (origin) strlcpy(origin, s_fq[i].origin, on);
+            if (bcast) *bcast = s_fq[i].bcast;
             for (uint8_t j = i + 1; j < s_fq_n; j++) s_fq[j - 1] = s_fq[j];
             s_fq_n--;
             got = true;
@@ -1739,18 +1823,19 @@ esp_err_t whm_sync_wkb_send(uint8_t owner, float x, int8_t y,
     return ESP_OK;
 }
 
-esp_err_t whm_sync_mab_send(int64_t tsf, int64_t idx)
+esp_err_t whm_sync_mab_send(int64_t epoch, int64_t tsf, int32_t phase_us)
 {
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     whm_mab_t mb = { 0 };
     memcpy(mb.magic, "WHML", 4);
-    mb.ver = 2;
+    mb.ver = 3;
     mb.type = 8;
     if (!s_cmd_seq) s_cmd_seq = esp_random() | 1;
     mb.seq = ++s_cmd_seq;
     my_name(mb.from, sizeof(mb.from));
+    mb.epoch = epoch;
     mb.tsf = tsf;
-    mb.idx = idx;
+    mb.phase_us = phase_us;
     struct sockaddr_in dst = {
         .sin_family = AF_INET,
         .sin_port = htons(WHM_SYNC_PORT),
@@ -1886,7 +1971,8 @@ esp_err_t whm_sync_fleet_send_to(const char *target, const char *line)
         char me[17] = "";
         my_name(me, sizeof(me));
         if (!target || !target[0] || strcasecmp(target, me) == 0) {
-            whm_sync_defer_line(line, c.exec_at);
+            whm_sync_defer_line_ex(line, c.exec_at, me,
+                                   !target || !target[0]);
         }
     }
     if (target && target[0]) strlcpy(c.target, target, sizeof(c.target));

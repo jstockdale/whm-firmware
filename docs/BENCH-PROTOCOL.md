@@ -65,8 +65,8 @@ Key already on card from your session (ed25519).
 '(10x)' suffix only on fast.
 
 ## T5 — media + live lane re-verify (roadmap tie, ~15 min)
-1. Mode A: `fleet play <track>` → both panels in sync (walk near:
-   no phase drift audible).
+1. Mode A: `mp3 fleet play <n>` → both panels in sync (walk near:
+   no phase drift audible). Full Mode A suite: T12.
 2. Bulk-fetch: drop new mp3 on One's card → `media rescan` (or
    reboot) → Two pulls; `status` audio shows it fleet-wide.
 3. Live lane: browser → http://<One>/live → share screen 30 s.
@@ -144,6 +144,33 @@ PASS = zero shear on all three; any tear reopens the round.
    race won by arithmetic). The Pro has NO TE pad and its
    SPI push (~21 ms) exceeds one scan: expect REDUCED tear
    (fewer seams), not zero - physics, noted in-source.
+
+## T12 - the fleet SHOW (Mode A v4, ~40 min incl. soak)
+Both panels flashed 0.73.0 (mixed versions never form a show).
+1. Grammar: `mp3 help` prints the solo/fleet model. On One:
+   `mp3 fleet play 3` -> BOTH play track 3 ([3] in the reply);
+   `mp3 fleet next` -> both on 4; `mp3 fleet prev` -> both on 3.
+   `mp3 fleet play banana` -> refused, no music change.
+2. Same verb via the executor: `fleet mp3 play 2` -> ONE show, One
+   conducts ("conducting"), Two prints "One conducts this one".
+3. Lock: on Two `mp3 diag on` -> "[modeA] locked to One's beacon"
+   within ~1 s; `[A] F err=` settles inside +-1 ms within ~20 s;
+   music screen bottom line green `S+0.x ...`.
+4. SOAK (the owner's bug): let 3+ tracks play through (auto-advance
+   is conducted: both change track together). Stand between the
+   panels at 10/20/30 min: no flam, no echo. PASS: `mp3` on Two shows
+   |err| < 1 ms and `steps` small (0-2 after the start).
+5. Late join: power-cycle Two mid-song -> within ~6 s it hears the
+   re-announce, prints "missed the downbeat by ...ms - catching up",
+   and is in sync again (by ear).
+6. Pause/resume: `mp3 fleet pause` -> both stop, reply names the spot;
+   `mp3 fleet resume` -> both resume from it together.
+7. Solo exits: on Two `mp3 next` -> "leaving One's show"; Two plays
+   solo and is NOT pulled back 5 s later. On One (conductor) `mp3 stop`
+   -> "the show stops on every unit".
+8. Panel gestures (music screen) in a show: tap-2 pauses the fleet,
+   tap-2 again resumes it; hold = fleet next.
+9. Stop: `mp3 fleet stop` from either unit -> both silent.
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

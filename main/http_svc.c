@@ -538,6 +538,24 @@ esp_err_t whm_http_start(void)
     return ESP_OK;
 }
 
+/* The hash we already KNOW for a file - one stat + the sidecar, never a
+   SHA-256 and never a manifest rebuild. Mode A followers verify with
+   this: v3 called media_lookup from the sync rx task, and the first
+   call after boot rebuilt the whole manifest (hashing anything without
+   a sidecar) - long enough to miss the 750 ms downbeat. */
+esp_err_t whm_http_media_sha_cached(const char *name, char sha_out[65])
+{
+    char path[176];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/media/%s", WHM_SD_MOUNT, name);
+    if (stat(path, &st) != 0) {
+        snprintf(path, sizeof(path), "%s/%s", WHM_SD_MOUNT, name);
+        if (stat(path, &st) != 0) return ESP_ERR_NOT_FOUND;
+    }
+    return hc_get(name, (long)st.st_size, sha_out) ? ESP_OK
+                                                   : ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t whm_http_media_lookup(const char *name, char sha_out[65],
                                 long *size)
 {

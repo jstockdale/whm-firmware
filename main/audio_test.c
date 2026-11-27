@@ -35,6 +35,8 @@ static const char *TAG = "whm_audio";
 #define WHM_AUDIO_BITS   16
 
 static i2s_chan_handle_t s_tx = NULL;
+static uint32_t s_dma_frames = 240;       /* IDF default, until i2s_up */
+uint32_t whm_audio_dma_frames(void) { return s_dma_frames; }
 static i2s_chan_handle_t s_rx = NULL;
 static const audio_codec_data_if_t *s_i2s_data = NULL;
 static esp_codec_dev_handle_t s_spk = NULL;
@@ -46,6 +48,8 @@ static esp_err_t i2s_up(void)
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(WHM_I2S_PORT, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
+    s_dma_frames = chan_cfg.dma_frame_num;   /* Mode A writes whole
+                                                descriptors (mp3_player) */
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, &s_rx), TAG, "i2s chan");
 
     i2s_std_config_t std_cfg = {

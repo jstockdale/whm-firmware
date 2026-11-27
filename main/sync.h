@@ -34,8 +34,11 @@ whm_sync_role_t whm_sync_role(void);
 void whm_sync_status_print(void);
 void whm_sync_discover_print(void);
 esp_err_t whm_sync_fleet_send(const char *line);
-esp_err_t whm_sync_play_send(const char *name, const char *sha,
-                             int64_t start_tsf, bool stop);
+#define WHM_PLAY_F_STOP   0x01   /* end the show */
+#define WHM_PLAY_F_PAUSE  0x02   /* ...remembering start_us as the spot */
+esp_err_t whm_sync_play_send(uint8_t flags, int64_t start_tsf,
+                             int64_t start_us, const char *name,
+                             const char *sha, int shots);
 void whm_sync_lat_apply(void);
 void whm_sync_lat_stats(uint16_t *med, uint16_t *p95,
                         uint16_t *mx, uint8_t *n);
@@ -53,7 +56,7 @@ esp_err_t whm_sync_wkb_send(uint8_t owner, float x, int8_t y,
                             float vy, float spd, int8_t sdir,
                             uint8_t phase, uint8_t turn_cd,
                             uint8_t fresh);
-esp_err_t whm_sync_mab_send(int64_t tsf, int64_t idx);
+esp_err_t whm_sync_mab_send(int64_t epoch, int64_t tsf, int32_t phase_us);
 esp_err_t whm_sync_nye_send(const char *tz, uint16_t year,
                             int64_t start_tsf);
 esp_err_t whm_sync_djb_send(bool playing, uint32_t rate, uint8_t ch,
@@ -77,6 +80,10 @@ esp_err_t whm_sync_fleet_send_to(const char *target, const char *line);
 uint32_t  whm_sync_lead_ms(void);
 void      whm_sync_set_lead_ms(uint32_t ms);
 void      whm_sync_defer_line(const char *line, int64_t at);
+void      whm_sync_defer_line_ex(const char *line, int64_t at,
+                                 const char *origin, bool bcast);
+/* true only inside a fleet-scheduled line, on the exec task */
+bool      whm_sync_exec_ctx(char *origin, size_t n, bool *bcast);
 bool      whm_sync_pop_due(char *out, size_t olen);
 void whm_sync_life_send(uint8_t idx, uint8_t side, uint32_t gen,
                         const uint8_t *col64);

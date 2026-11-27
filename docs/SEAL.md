@@ -147,10 +147,13 @@ Coverage – which packets carry the SEAL (call sites):
 | 10   | wkparams (cam)  | :838         | step drop-late (0.72.5 timeline law)    |
 | 11   | walk input      | :850         | 4-slot (from,seq) dedupe ring           |
 | 33   | MX beacon       | 0.72.7 block | 4-slot (from,seq) ring + self-skip      |
+| 4    | Mode A session  | rx type-4    | 4-slot (from,seq) ring + self-skip (0.73) |
+| 8    | Mode A beacon   | rx type-8    | current show's conductor + epoch only   |
 
 Deliberately outside the SEAL: type 3 (its own signed plane, below);
 13/14 (self-authenticating by construction); and – flagged as open
-debt – 4 PLAY, 6 DJ, 7 NYE, 15 LIVE frags, which today ride
+debt – 6 DJ, 7 NYE, 15 LIVE frags (4 PLAY joined the SEAL in 0.73),
+which today ride
 magic/ver/size checks only. Queued for the strict era.
 
 Command plane v3 (284 B; tx `sync.c:1915` sign / `:745-783` verify)

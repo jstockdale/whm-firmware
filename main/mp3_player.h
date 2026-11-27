@@ -4,7 +4,6 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdint.h>
 #include <stddef.h>
 #include "esp_err.h"
 #ifdef __cplusplus
@@ -13,17 +12,38 @@ extern "C" {
 
 typedef enum { WHM_MP3_STOPPED, WHM_MP3_PLAYING, WHM_MP3_PAUSED } whm_mp3_state_t;
 
-esp_err_t whm_mp3_init(void);
-esp_err_t whm_mp3_fleet_play_m(const char *name, const char *sha,
-                               int64_t start_tsf, bool stop,
-                               bool is_master, const char *master);
+esp_err_t whm_mp3_init(void);           /* start the player task */
+
+/* ---- Mode A: the fleet SHOW (docs/MP3.md) ---------------------------
+ * One unit CONDUCTS (plays pristine, beacons its phase); every other
+ * unit FOLLOWS (resamples to hold that phase). Whoever issues a fleet
+ * verb conducts. verb: play|next|prev|pause|resume|stop; arg = track
+ * index for play (-1 = current). msg gets a one-line human answer. */
+esp_err_t whm_mp3_fleet(const char *verb, int arg, char *msg, size_t mn);
+typedef struct {
+    bool     active, master, awaiting, locked, paused;
+    char     conductor[17];
+    char     track[64];          /* the show's track (or the paused one) */
+    int64_t  paused_pos_us;
+    int32_t  err_us;             /* smoothed follower error */
+    float    ppm;                /* servo output */
+    uint32_t steps, beacons;
+    int32_t  beacon_age_ms;      /* -1: none yet */
+} whm_mp3_show_t;
+void      whm_mp3_show(whm_mp3_show_t *o);
+bool      whm_mp3_show_brief(bool *master, bool *awaiting, bool *locked,
+                             int32_t *err_us, float *ppm); /* = active */
+void      whm_mp3_ui_toggle(void);      /* panel gestures: show-aware */
+void      whm_mp3_ui_next(void);
+/* rx-task entry points (sync.c) */
+void      whm_mp3_on_play_pkt(const char *from, uint8_t flags,
+                              int64_t start_tsf, int64_t start_us,
+                              const char *name, const char *sha);
+void      whm_mp3_a_on_beacon(const char *from, int64_t epoch,
+                              int64_t tsf, int32_t phase_us);
 bool      whm_mp3_is_master(void);
-void      whm_mp3_a_on_beacon(const char *from, int64_t tsf,
-                              int64_t idx);
-esp_err_t whm_mp3_fleet_play(const char *name, const char *sha,
-                             int64_t start_tsf, bool stop);
 esp_err_t whm_mp3_track_fname(int idx, char *out, size_t len);
-int64_t   whm_mp3_sync_err_us(void);    /* INT64_MIN when not syncing */          /* start the player task */
+int64_t   whm_mp3_sync_err_us(void);    /* INT64_MIN unless following */
 esp_err_t whm_mp3_dj_start(int n);      /* Mode B: play + stream */
 void      whm_mp3_dj_stop(void);
 void      whm_mp3_now_title(char *out, size_t n);

@@ -5162,8 +5162,10 @@ static void watch_tap2(void)
 }
 static void watch_hold(void) { whm_watch_reset(); }
 
-static void music_tap2(void) { whm_mp3_toggle(); }
-static void music_hold(void) { whm_mp3_next(); }
+/* in a fleet show the panel's buttons belong to the SHOW (pause /
+   next for every unit); solo otherwise */
+static void music_tap2(void) { whm_mp3_ui_toggle(); }
+static void music_hold(void) { whm_mp3_ui_next(); }
 
 
 
@@ -5829,18 +5831,29 @@ void whm_ui_music_layout(uint8_t lay, int8_t ovl)
 
 static void music_sync_line(void)
 {
-    int64_t e = whm_mp3_sync_err_us();
-    if (e == INT64_MIN) return;
+    bool master, awaiting, locked;
+    int32_t e;
+    float ppm;
+    if (!whm_mp3_show_brief(&master, &awaiting, &locked, &e, &ppm))
+        return;
     char b[20];
-    long ms10 = (long)(e / 100);            /* 0.1ms units */
-    float ppm = whm_mp3_sync_ppm();
-    if (whm_mp3_is_master()) {
-        snprintf(b, sizeof(b), "M free-run");
+    bool tight = true;
+    if (master) {
+        snprintf(b, sizeof(b), "M conduct");
+    } else if (awaiting) {
+        snprintf(b, sizeof(b), "S next..");
+    } else if (!locked) {
+        snprintf(b, sizeof(b), "S lock..");
+        tight = false;
     } else {
-        snprintf(b, sizeof(b), "S%+ld.%01ld %+dp", ms10 / 10,
-                 labs(ms10) % 10, (int)ppm);
+        /* sign printed separately: v3's %+ld of (ms10/10) showed a
+           -0.3 ms error as "+0.3" */
+        long ms10 = (long)(e / 100);        /* 0.1 ms units */
+        long a = labs(ms10);
+        snprintf(b, sizeof(b), "S%c%ld.%01ld %+dp", e < 0 ? '-' : '+',
+                 a / 10, a % 10, (int)ppm);
+        tight = e > -1000 && e < 1000;
     }
-    bool tight = e > -1000 && e < 1000;
     gfx_text(1, 57, b, 1, tight ? 80 : 235, tight ? 220 : 190,
              tight ? 100 : 60);
 }

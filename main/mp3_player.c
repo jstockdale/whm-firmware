@@ -36,6 +36,7 @@
 #include "sync.h"
 #include <math.h>
 #include "esp32s3/rom/tjpgd.h"
+#include "esp_rom_sys.h"
 
 #include "audio_test.h"
 #include "storage_test.h"
@@ -67,7 +68,7 @@ typedef struct {
 } track_t;
 
 typedef enum { OP_PLAY, OP_STOP, OP_PAUSE, OP_RESUME, OP_NEXT, OP_PREV,
-               OP_VOL, OP_FLEET } op_t;
+               OP_VOL, OP_SESSION, OP_SESSION_END } op_t;
 typedef struct { op_t op; int arg; } cmd_t;
 
 
@@ -92,66 +93,118 @@ static uint32_t s_pos_bytes = 0, s_audio_bytes = 1;
 static uint32_t s_kbps_sum = 0, s_kbps_n = 0;
 static int s_hz = 44100, s_ch = 2;
 
-/* ---- Mode A sample-slaving engine -----------------------------------
- * Decode outruns realtime, so spk_write blocks on DMA space and buffer
- * occupancy pins FULL on every unit - a written-samples counter is a
- * valid playback clock fleet-wide (constant offset to the DAC). We
- * discipline CONTENT position: content_due = (tsf-start)*hz. Ahead ->
- * hold (write pad samples, content pauses). Behind -> drop source
- * frames (content jumps, nothing written). Corrections <=2ms, threshold
- * 500us, so +/-20ppm crystals stay bounded forever. */
-static volatile int64_t s_fs_start = 0;      /* start_tsf; 0 = local play */
-static int64_t s_fs_content = 0;
-static volatile int64_t s_fs_err_us = 0;
-static bool s_fs_waited = false;
-static bool s_fs_primed = false;             /* pipe filled + rebased */
-static int64_t s_fs_prime_until = 0;
-static char s_fs_name[64];
+/* ================= MODE A v4: one session, one truth ==================
+ * A fleet show is a SESSION. The unit that starts it CONDUCTS: it plays
+ * the track pristine on its own DAC crystal and publishes its PHASE at
+ * 2 Hz (type-8). Every other unit FOLLOWS, resampling continuously to
+ * hold that phase. Four laws, each the cure for a field failure (the
+ * full story and the servo simulation live in docs/MP3.md):
+ *  1. CONTENT = SOURCE samples consumed (played or dropped). v3 counted
+ *     OUTPUT samples - clocked by the DAC, blind to the resampler it was
+ *     steering. The loop never closed: the servo railed and DROVE the
+ *     drift its own readout called small (the owner's report: "in sync
+ *     on screen, audibly drifting apart").
+ *  2. Every correction is PHYSICAL: drop source samples or insert
+ *     silence. No counter is ever rebased to hide an offset (v3's
+ *     prime-rebase and 120 ms "hard resync" moved the number, never the
+ *     audio - every offset they "fixed" became permanent and invisible).
+ *  3. Phase is measured at write-RETURN on both ends - the DAC-paced
+ *     instant - EMA-smoothed (1 s), in us against the session epoch:
+ *         phase = (content - base)/hz - (t - epoch)
+ *     Pipeline depth is identical on both ends and cancels; the random
+ *     DMA start phase between boards does NOT cancel, so it is SEEN and
+ *     corrected (v3's rebase baked it in).
+ *  4. The session is owned by the player task. Other tasks hand it a
+ *     PENDING session under s_ma_mux and post OP_SESSION; beacons land
+ *     in a locked slot. Nothing else writes engine state.
+ * Servo: PI at 10 Hz, Kp 0.10 ppm/us, Ki 0.004 ppm/us/s, conditional-
+ * integration anti-windup, +-400 ppm clamp (0.7 cent: inaudible);
+ * |err| > 8 ms for 0.5 s -> physical step. Simulated against +-50 ppm
+ * crystals and +-2.5 ms measurement noise: 78 us RMS, 23 ppm jitter,
+ * worst settle 18 s. The v3 law, same plant: -86 ms after 20 minutes. */
+#define MA_LEAD_US        750000LL   /* downbeat lead, every show/track */
+#define MA_SERVO_AT_US    400000LL   /* let the DAC pipeline fill first */
+#define MA_LATE_US         20000LL   /* missed the downbeat by more: chase */
+#define MA_STEP_US         8000.0f   /* physical-step threshold */
+#define MA_STEP_TICKS           5    /* ...sustained, in 100 ms ticks */
+#define MA_PPM_LIM         400.0f
+#define MA_KP                0.10f   /* ppm per us of error */
+#define MA_KI               0.004f   /* ppm per us per second */
+#define MA_TAU_S             1.0f    /* phase EMA time constant */
+#define MA_AWAIT_US      5000000LL   /* follower EOF: wait for next track */
+#define MA_REANNOUNCE_US 5000000LL   /* conductor re-sends the session */
+#define MA_FAST_SKIP     (3 * 1152)  /* header-only skip above this */
 
-static int64_t (*s_due_fn)(int64_t now);   /* Mode B / A-beacon due */
+typedef enum { ENG_OFF, ENG_MASTER, ENG_FOLLOW_A, ENG_FOLLOW_B } eng_mode_t;
+static volatile eng_mode_t s_eng_mode = ENG_OFF;
+
+typedef struct {
+    bool    active, master;
+    char    master_name[17];
+    char    name[64];
+    char    sha[65];
+    int64_t epoch;                   /* start_tsf: the downbeat */
+    int64_t start_us;                /* track position at the downbeat */
+} ma_sess_t;
+
+static portMUX_TYPE s_ma_mux = portMUX_INITIALIZER_UNLOCKED;
+static ma_sess_t s_ma;               /* PLAYER TASK ONLY */
+static ma_sess_t s_ma_pub;           /* mirror for other tasks - mux */
+static ma_sess_t s_ma_pend;          /* handover slot - mux */
+static bool s_ma_pend_valid;         /* mux */
+static int64_t s_ma_left_epoch;      /* the show this unit walked out of - mux */
+static struct { bool valid; char name[64]; int64_t pos_us; }
+    s_ma_paused;                     /* fleet pause memory - mux */
+static struct {                      /* newest conductor beacon - mux */
+    int64_t epoch, tsf, rx_us;
+    int32_t phase_us;
+    uint32_t n;
+} s_bcn;
+
+static struct {                      /* the engine: writer task only */
+    int64_t content;                 /* SOURCE samples consumed (law 1) */
+    int64_t base;                    /* content at the downbeat */
+    int64_t drop;                    /* pending source samples to discard */
+    int64_t hold;                    /* pending silence, output samples */
+    bool    armed, waited, chase, ema_ok, ref_set;
+    int64_t servo_at, last_meas, last_tick, last_bcn_tx, last_reann;
+    int64_t ref_off;                 /* Mode B only: stream offset, once */
+    float   ema_us, integ;
+    int     over_n;
+    uint32_t steps;
+} s_e;
+static int64_t (*s_due_fn)(int64_t now);   /* Mode B: marker-derived */
 static int64_t bf_due(int64_t now);        /* Mode B, defined below */
-static bool s_fs_master;                   /* I issued this fleet play:
-                                              free-run + beacon truth */
-static char s_fs_master_name[17];          /* whose beacons to trust */
-static volatile int64_t s_ma_ref_tsf, s_ma_ref_idx;
-static int64_t s_ma_last_tx;
-static int64_t s_fs_cont_tsf;            /* tsf of last content advance
-                                            (master: beacon interp) */
-static uint32_t s_ma_bcn_n;              /* beacons heard this run */
-static int64_t s_ma_bcn_us;              /* local rx time of last */
-static volatile bool s_ma_diag = true;   /* 1 Hz [A] ledger */
+static void eng_reset(eng_mode_t m);       /* engine v4, below */
+static volatile int32_t s_err_us;          /* smoothed follower error */
+static volatile uint32_t s_steps_pub;
+static volatile bool s_locked;             /* follower: this show's beacon */
+static volatile bool s_awaiting;           /* follower EOF: next track due */
+static int64_t s_await_until;
+static volatile bool s_ma_diag = true;     /* 1 Hz [A] ledger */
 void whm_mp3_diag(bool on) { s_ma_diag = on; }
 
-static int64_t ma_beacon_due(int64_t now)
-{
-    return s_ma_ref_idx +
-           (now - s_ma_ref_tsf) * (int64_t)s_hz / 1000000LL;
-}
-
-void whm_mp3_a_on_beacon(const char *from, int64_t tsf, int64_t idx)
-{
-    if (s_fs_master || s_fs_start <= 0) return;
-    if (s_fs_master_name[0] &&
-        strcasecmp(from, s_fs_master_name) != 0) return;
-    s_ma_ref_tsf = tsf;
-    s_ma_ref_idx = idx;
-    s_ma_bcn_n++;
-    s_ma_bcn_us = esp_timer_get_time();
-    if (s_due_fn != ma_beacon_due && s_due_fn != bf_due) {
-        s_due_fn = ma_beacon_due;   /* upgrade: chase the MASTER's
-                                       real audio, not the formula */
-        whm_lts(); printf("[modeA] locked to %s's beacon (real-audio sync)\n",
-               from);
-    }
-}
-static float s_rs_pos = 0.0f;            /* fractional read position */
-static int16_t s_rs_prevL, s_rs_prevR;   /* carry across calls */
-static float s_rs_ppm = 0.0f;            /* servo output, for the UI */
-static int64_t s_rs_srv_t = 0;
-static int16_t *s_rs_out;                /* PSRAM, frames+slack */
+static int64_t s_rs_posq;                  /* read position, Q32.32 */
+static int16_t s_rs_prevL, s_rs_prevR;     /* carry across calls */
+static volatile float s_rs_ppm = 0.0f;     /* servo output, for the UI */
+static int16_t *s_rs_out;                  /* PSRAM, frames+slack */
+/* WHOLE-DESCRIPTOR WRITER (found by the host harness, tools/modea): an
+   IDF i2s write returns the instant its last byte is copied, acquiring
+   buffers lazily. MP3 frames are 1152 samples, descriptors 240 - so a
+   ragged write left the last buffer part-filled and the ring held
+   1200+(1..240) frames at return: +-2.7 ms of measurement jitter, and a
+   DIFFERENT average on the conductor (fixed 1152s) than on a follower
+   (resampled ~1151s) - a ~0.5-1 ms bias between two measurements that
+   must share one convention. Writing only whole descriptors makes the
+   ring exactly full at every return, on every unit. */
+#define MA_STAGE_FRAMES 4096
+static int16_t *s_stage;                   /* PSRAM staging */
+static int s_stage_n;                      /* staged frames */
 
 float whm_mp3_sync_ppm(void) { return s_rs_ppm; }
-bool whm_mp3_is_master(void) { return s_fs_master && s_fs_start > 0; }
+bool whm_mp3_is_master(void) { return s_eng_mode == ENG_MASTER; }
+
+static int track_by_fname(const char *name);   /* below */
 
 /* ================= MODE B: DJ streaming (anchor tees PCM) =========
  * Anchor: 'mp3 dj [n]' plays locally AND tees decoded PCM into a
@@ -353,22 +406,24 @@ static void bf_pump_task(void *arg)
         whm_audio_spk_open((int)s_bf.rate, 2, whm_audio_sys_vol());
         s_hz = (int)s_bf.rate;
         s_bf.ridx = s_bf.widx - (int64_t)s_bf.rate * 150 / 1000;
-        s_fs_content = bf_due(whm_wifi_tsf_now());
-        s_rs_pos = 0;
-        s_rs_ppm = 0;
+        eng_reset(ENG_FOLLOW_B);          /* engine v4: closed loop */
+        s_e.content = s_bf.ridx;          /* the stream's own index */
+        s_e.armed = true;
+        s_e.waited = true;
+        s_e.servo_at = whm_wifi_tsf_now() + MA_SERVO_AT_US;
         s_due_fn = bf_due;
-        s_fs_waited = true;
-        s_fs_primed = true;
-        s_fs_start = 1;                   /* engine gate on */
         printf("mode B: locked, playing\n");
     }
     int16_t buf[576 * 2];
     while (s_bf.on) {
         int64_t avail = s_bf.widx - s_bf.ridx;
         int want = avail > 576 ? 576 : (int)avail;
-        if (want <= 0) {
+        if (want <= 0) {                  /* underrun: silence that is NOT
+                                             stream content - v3 fed it to
+                                             the engine as 192 phantom
+                                             samples per gap */
             memset(buf, 0, sizeof(int16_t) * 2 * 192);
-            eng_write(buf, 192);          /* underrun: silence */
+            whm_audio_spk_write(buf, sizeof(int16_t) * 2 * 192);
             continue;
         }
         for (int k = 0; k < want; k++) {
@@ -379,7 +434,7 @@ static void bf_pump_task(void *arg)
         s_bf.ridx += want;
         eng_write(buf, want);
     }
-    s_fs_start = 0;
+    s_eng_mode = ENG_OFF;
     s_due_fn = NULL;
     whm_audio_spk_close();
     vTaskDelete(NULL);
@@ -449,168 +504,334 @@ void whm_mp3_dj_stop(void)
     whm_mp3_stop();
 }
 
-/* engine v3: RATE-SERVO. v2 corrected with discrete splices (2ms
- * last-sample holds / drops) - each one an audible tick whenever TSF
- * and the DAC crystal disagreed. v3 resamples continuously: step =
- * 1 +- delta, delta a slew-limited PI-ish servo on the same error,
- * clamped +-150ppm. Discontinuities are impossible; |e| converges to
- * ~250us and stays. Holds/drops survive only as a >50ms emergency. */
-static void eng_write(const int16_t *out, int frames)
+/* ================= ENGINE v4 (the four laws: see MODE A above) ===== */
+static void eng_reset(eng_mode_t m)
 {
-    if (s_fs_start > 0 && s_hz > 0) {
-        if (!s_fs_waited) {
-            int64_t t;
-            while ((t = whm_wifi_tsf_now()) > 0 && t < s_fs_start) {
-                int64_t left = s_fs_start - t;
-                vTaskDelay(pdMS_TO_TICKS(left > 4000 ? 2 : 1));
-            }
-            s_fs_waited = true;
-            s_fs_primed = false;
-            s_fs_content = 0;
-            s_rs_pos = 0.0f;
-            s_rs_prevL = s_rs_prevR = 0;
-            s_rs_ppm = 0.0f;
-            s_fs_prime_until = s_fs_start + 400000LL;
+    memset(&s_e, 0, sizeof(s_e));
+    s_rs_posq = 0;
+    s_rs_prevL = s_rs_prevR = 0;
+    s_rs_ppm = 0.0f;
+    s_err_us = 0;
+    s_steps_pub = 0;
+    s_locked = false;
+    s_stage_n = 0;
+    s_eng_mode = m;
+}
+
+/* stage pcm (NULL = silence) and write only whole DMA descriptors.
+   Returns frames actually written: a non-zero return happened at a
+   DAC-paced instant (the writer is ahead, so each flush blocked for
+   its buffers) - the only moments worth measuring. */
+static int eng_emit(const int16_t *pcm, int n)
+{
+    if (!s_stage) {
+        s_stage = heap_caps_malloc(MA_STAGE_FRAMES * 2 * sizeof(int16_t),
+                                   MALLOC_CAP_SPIRAM);
+    }
+    int desc = (int)whm_audio_dma_frames();
+    if (!s_stage || desc <= 0 || desc * 2 > MA_STAGE_FRAMES) {
+        static int16_t z[2 * 64];         /* degraded: direct writes */
+        if (pcm) {
+            whm_audio_spk_write(pcm, (size_t)n * 2 * sizeof(int16_t));
+            return n;
         }
-        int64_t now = whm_wifi_tsf_now();
-        if (s_ma_diag) {             /* the owner's 1 Hz ledger */
-            static int64_t dgl;
-            if (now - dgl > 1000000) {
-                dgl = now;
-                if (s_fs_master) {
-                    whm_lts(); printf("[A] M cont=%lld tx@500ms hz=%d\n",
-                           (long long)s_fs_content, s_hz);
-                } else {
-                    int64_t age = s_ma_bcn_us
-                        ? (esp_timer_get_time() - s_ma_bcn_us)
-                              / 1000 : -1;
-                    whm_lts(); printf("[A] F ppm=%+.1f err=%+lldus "
-                           "cont=%lld bcn=%u age=%lldms %s\n",
-                           (double)s_rs_ppm,
-                           (long long)s_fs_err_us,
-                           (long long)s_fs_content,
-                           (unsigned)s_ma_bcn_n,
-                           (long long)age,
-                           s_due_fn ? "LOCKED" : "formula");
-                }
-            }
+        for (int left = n; left > 0; left -= 64) {
+            int k = left > 64 ? 64 : left;
+            memset(z, 0, sizeof(z));      /* soft volume works in place */
+            whm_audio_spk_write(z, (size_t)k * 2 * sizeof(int16_t));
         }
-        int64_t due = s_due_fn ? s_due_fn(now)
-                    : ((now - s_fs_start) * s_hz) / 1000000LL;
-        if (!s_fs_primed) {
-            if (now >= s_fs_prime_until) {
-                s_fs_content = due;      /* rebase once; servo holds */
-                s_fs_primed = true;
-                s_rs_srv_t = now;
-                ESP_LOGI(TAG, "mode A: primed + rebased, servo on");
-            }
-        } else if (s_fs_master) {
-            /* MASTER FREE-RUN: my DAC crystal IS the truth. No servo,
-               no resampler - pristine passthrough - and a 500ms
-               type-8 beacon publishes (tsf, content) so followers
-               lock to my REAL audio. */
-            s_fs_err_us = 0;
-            if (now - s_ma_last_tx > 500000) {
-                s_ma_last_tx = now;
-                /* FLYWHEEL A: interpolate content to the microsecond.
-                   Raw s_fs_content is 24ms-quantized (1152-sample MP3
-                   frames) - the follower's entire +-12ms noise floor
-                   was THIS, at the source. */
-                int64_t ci = s_fs_content + (s_fs_cont_tsf
-                    ? (now - s_fs_cont_tsf) * s_hz / 1000000LL : 0);
-                whm_sync_mab_send(now, ci);
-            }
-            whm_audio_spk_write(out, (size_t)frames * 2 *
-                                         sizeof(int16_t));
-            s_fs_content += frames;
-            s_fs_cont_tsf = now;
-            return;
+        return n;
+    }
+    int wrote = 0;
+    while (n > 0) {
+        int k = MA_STAGE_FRAMES - s_stage_n;
+        if (k > n) k = n;
+        if (pcm) {
+            memcpy(s_stage + 2 * s_stage_n, pcm,
+                   (size_t)k * 2 * sizeof(int16_t));
+            pcm += 2 * k;
         } else {
-            int64_t e_us = (s_fs_content - due) * 1000000LL / s_hz;
-            s_fs_err_us = e_us;
-            /* FLYWHEEL B/C: the old law was Kp = 0.35 ppm/us - 350
-               ppm per ms - so +-12ms of beacon quantization railed a
-               +-150 clamp instantly and the 50ms raw-error resync
-               turned noise spikes into rail-to-rail sawtooth (the
-               field ledger's signature). New discipline: median-5
-               error filter, PI with Kp = 3 ppm/ms and a slow Ki that
-               eats the static pipeline bias, and resync only on a
-               SUSTAINED filtered miss (>120ms, 3 servo ticks). */
-            static int64_t eh[5]; static int ehn; static int rsn;
-            static float integ;
-            if (now - s_rs_srv_t >= 100000) {
-                s_rs_srv_t = now;
-                eh[ehn % 5] = e_us; ehn++;
-                int nn = ehn < 5 ? ehn : 5;
-                int64_t t5[5]; memcpy(t5, eh, sizeof(t5));
-                for (int a = 0; a < nn; a++)
-                    for (int b = a + 1; b < nn; b++)
-                        if (t5[b] < t5[a]) {
-                            int64_t sw = t5[a]; t5[a] = t5[b];
-                            t5[b] = sw;
-                        }
-                int64_t med = t5[nn / 2];
-                if (med > 120000 || med < -120000) {
-                    if (++rsn >= 3) {
-                        s_fs_content = due;
-                        s_rs_ppm = 0.0f; integ = 0.0f;
-                        ehn = 0; rsn = 0;
-                        ESP_LOGW(TAG, "mode A: hard resync "
-                                 "(%lldus sustained) - re-locks",
-                                 (long long)med);
-                    }
-                } else {
-                    rsn = 0;
-                    float pk = -(float)med * 0.003f;
-                    integ += -(float)med * 0.00006f;
-                    if (integ > 60.0f) integ = 60.0f;
-                    if (integ < -60.0f) integ = -60.0f;
-                    float tgt = pk + integ;
-                    if (tgt > 150.0f) tgt = 150.0f;
-                    if (tgt < -150.0f) tgt = -150.0f;
-                    s_rs_ppm += 0.30f * (tgt - s_rs_ppm);
-                }
-            }
+            memset(s_stage + 2 * s_stage_n, 0,
+                   (size_t)k * 2 * sizeof(int16_t));
         }
-        if (!s_rs_out) {
-            s_rs_out = heap_caps_malloc(
-                (MINIMP3_MAX_SAMPLES_PER_FRAME + 16) * 2 *
-                    sizeof(int16_t), MALLOC_CAP_SPIRAM);
-            if (!s_rs_out) { whm_audio_spk_write(out,
-                (size_t)frames * 4); s_fs_content += frames; return; }
+        s_stage_n += k;
+        n -= k;
+        int whole = s_stage_n - s_stage_n % desc;
+        if (whole > 0) {
+            whm_audio_spk_write(s_stage, (size_t)whole * 2 * sizeof(int16_t));
+            s_stage_n -= whole;
+            memmove(s_stage, s_stage + 2 * whole,
+                    (size_t)s_stage_n * 2 * sizeof(int16_t));
+            wrote += whole;
         }
-        float step = 1.0f + s_rs_ppm * 1e-6f;
-        float p = s_rs_pos;
-        int oi = 0;
-        while (p + 1.0f < (float)frames &&
-               oi < MINIMP3_MAX_SAMPLES_PER_FRAME + 12) {
-            int ii = (int)p;
-            float f = p - (float)ii;
-            int16_t L0 = ii < 0 ? s_rs_prevL : out[2 * ii];
-            int16_t R0 = ii < 0 ? s_rs_prevR : out[2 * ii + 1];
-            int16_t L1 = out[2 * (ii + 1) < 2 * frames ? 2 * (ii + 1)
-                                                        : 2 * ii];
-            int16_t R1 = out[2 * (ii + 1) < 2 * frames
-                                 ? 2 * (ii + 1) + 1 : 2 * ii + 1];
-            s_rs_out[2 * oi] = (int16_t)(L0 + f * (float)(L1 - L0));
-            s_rs_out[2 * oi + 1] =
-                (int16_t)(R0 + f * (float)(R1 - R0));
-            oi++;
-            p += step;
+    }
+    return wrote;
+}
+
+static void eng_ema(float x, int64_t t)
+{
+    if (!s_e.ema_ok) {
+        s_e.ema_us = x;
+        s_e.ema_ok = true;
+    } else if (s_e.last_meas) {
+        float dt = (float)(t - s_e.last_meas) * 1e-6f;
+        if (dt > 0.0f) {
+            if (dt > 1.0f) dt = 1.0f;
+            s_e.ema_us += dt / (MA_TAU_S + dt) * (x - s_e.ema_us);
         }
-        s_rs_pos = p - (float)frames;
-        if (frames > 0) {
-            s_rs_prevL = out[2 * (frames - 1)];
-            s_rs_prevR = out[2 * (frames - 1) + 1];
-        }
-        if (oi > 0) {
-            whm_audio_spk_write(s_rs_out, (size_t)oi * 2 *
-                                              sizeof(int16_t));
-            s_fs_content += oi;
-        }
+    }
+    s_e.last_meas = t;
+}
+
+static void eng_diag(int64_t t)
+{
+    static int64_t last;
+    if (!s_ma_diag || t - last < 1000000) return;
+    last = t;
+    if (s_eng_mode == ENG_MASTER) {
+        whm_lts(); printf("[A] M conducting phase=%+.2fms content=%lld\n",
+               (double)(s_e.ema_us / 1000.0f), (long long)s_e.content);
         return;
     }
-    whm_audio_spk_write(out, (size_t)frames * 2 * sizeof(int16_t));
+    uint32_t nb;
+    int64_t rx;
+    portENTER_CRITICAL(&s_ma_mux);
+    nb = s_bcn.n;
+    rx = s_bcn.rx_us;
+    portEXIT_CRITICAL(&s_ma_mux);
+    whm_lts(); printf("[A] F err=%+.2fms ppm=%+.0f integ=%+.0f steps=%u "
+           "bcn=%u age=%lldms%s\n",
+           (double)(s_e.ema_us / 1000.0f), (double)s_rs_ppm,
+           (double)s_e.integ, (unsigned)s_e.steps, (unsigned)nb,
+           nb ? (long long)((esp_timer_get_time() - rx) / 1000) : -1LL,
+           s_locked ? "" : " (no beacon yet)");
+}
+
+/* the follower's reference: where the conductor's content is at t */
+static bool eng_ref_due(int64_t t, int64_t *due)
+{
+    if (s_eng_mode == ENG_FOLLOW_B) {
+        if (!s_due_fn) return false;
+        *due = s_due_fn(t);
+        return true;
+    }
+    int64_t ep;
+    int32_t ph;
+    uint32_t nb;
+    portENTER_CRITICAL(&s_ma_mux);
+    ep = s_bcn.epoch;
+    ph = s_bcn.phase_us;
+    nb = s_bcn.n;
+    portEXIT_CRITICAL(&s_ma_mux);
+    if (!nb || ep != s_ma.epoch) return false;
+    *due = s_e.base + ((int64_t)ph + (t - s_ma.epoch)) * s_hz / 1000000LL;
+    return true;
+}
+
+static void eng_downbeat(void)
+{
+    int64_t t;
+    while ((t = whm_wifi_tsf_now()) > 0 && t < s_ma.epoch) {
+        int64_t left = s_ma.epoch - t;
+        if (left > 25000) {           /* sleep the bulk (100 Hz tick)... */
+            vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 15000) / 1000)));
+        } else {                      /* ...spin the tail. v3 slept
+                                         pdMS_TO_TICKS(1..2) = 0 ticks at
+                                         100 Hz: a 750 ms busy-yield that
+                                         starved core 0's lower tasks */
+            esp_rom_delay_us(left > 500 ? 500 : (uint32_t)left);
+        }
+    }
+    s_e.waited = true;
+    t = whm_wifi_tsf_now();
+    int64_t late = t > 0 ? t - s_ma.epoch : 0;
+    s_e.servo_at = (late > 0 ? t : s_ma.epoch) + MA_SERVO_AT_US;
+    if (late > MA_LATE_US) {          /* law 2: catch up PHYSICALLY */
+        s_e.drop += late * s_hz / 1000000LL;
+        s_e.chase = true;
+        whm_lts(); printf("[modeA] missed the downbeat by %lldms - "
+               "catching up\n", (long long)(late / 1000));
+    }
+}
+
+static void eng_master_measure(int64_t t)
+{
+    if (t <= 0 || t < s_e.servo_at) return;
+    eng_ema((float)(((s_e.content - s_stage_n - s_e.base) * 1000000LL) /
+                    s_hz - (t - s_ma.epoch)), t);
+    if (t - s_e.last_bcn_tx >= 500000) {
+        s_e.last_bcn_tx = t;
+        whm_sync_mab_send(s_ma.epoch, t, (int32_t)s_e.ema_us);
+    }
+    if (!s_e.last_reann) {
+        s_e.last_reann = t;           /* the opening x3 already went out */
+    } else if (t - s_e.last_reann >= MA_REANNOUNCE_US) {
+        s_e.last_reann = t;           /* late joiners and rebooted units
+                                         hear the show and chase in; one
+                                         shot - this task must not sleep
+                                         mid-stream */
+        whm_sync_play_send(0, s_ma.epoch, s_ma.start_us, s_ma.name,
+                           s_ma.sha, 1);
+    }
+    eng_diag(t);
+}
+
+static void eng_follow_measure(int64_t t)
+{
+    if (t <= 0 || t < s_e.servo_at || s_e.drop || s_e.hold) return;
+    int64_t due;
+    if (!eng_ref_due(t, &due)) {
+        eng_diag(t);
+        return;
+    }
+    if (s_eng_mode == ENG_FOLLOW_B && !s_e.ref_set) {
+        s_e.ref_off = s_e.content - due;   /* a stream has no absolute
+                                               origin: Mode B's ONE
+                                               sanctioned rebase, at
+                                               engage, then closed loop */
+        s_e.ref_set = true;
+    }
+    float e = (float)(((s_e.content - s_stage_n - due - s_e.ref_off) *
+                       1000000LL) / s_hz);
+    if (!s_locked) {
+        s_locked = true;
+        if (s_eng_mode == ENG_FOLLOW_A) {
+            whm_lts(); printf("[modeA] locked to %s's beacon (err %+.2fms)\n",
+                   s_ma.master_name, (double)(e / 1000.0f));
+        }
+    }
+    eng_ema(e, t);
+    s_err_us = (int32_t)s_e.ema_us;
+    eng_diag(t);
+    if (t - s_e.last_tick < 100000) return;     /* servo: 10 Hz */
+    s_e.last_tick = t;
+    float em = s_e.ema_us;
+    if (em > MA_STEP_US || em < -MA_STEP_US) {
+        if (++s_e.over_n >= MA_STEP_TICKS) {    /* law 2: a REAL step */
+            float ae = em > 0.0f ? em : -em;
+            int64_t n = (int64_t)(ae * (float)s_hz / 1e6f);
+            if (em > 0.0f) s_e.hold = n;         /* ahead: wait */
+            else s_e.drop = n;                   /* behind: skip */
+            s_e.over_n = 0;
+            s_e.ema_ok = false;
+            s_e.steps++;
+            s_steps_pub = s_e.steps;
+            whm_lts(); printf("[modeA] step: %s %.1fms (sustained %+.1fms)\n",
+                   em > 0.0f ? "hold" : "drop", (double)(ae / 1000.0f),
+                   (double)(em / 1000.0f));
+            return;
+        }
+    } else {
+        s_e.over_n = 0;
+    }
+    float raw = -MA_KP * em + s_e.integ;
+    bool pinned = (raw > MA_PPM_LIM && em < 0.0f) ||
+                  (raw < -MA_PPM_LIM && em > 0.0f);
+    if (!pinned) {                    /* anti-windup: never integrate
+                                         while the output is pinned */
+        s_e.integ -= MA_KI * em * 0.1f;
+        if (s_e.integ > MA_PPM_LIM) s_e.integ = MA_PPM_LIM;
+        if (s_e.integ < -MA_PPM_LIM) s_e.integ = -MA_PPM_LIM;
+    }
+    float u = -MA_KP * em + s_e.integ;
+    if (u > MA_PPM_LIM) u = MA_PPM_LIM;
+    if (u < -MA_PPM_LIM) u = -MA_PPM_LIM;
+    s_rs_ppm = u;
+}
+
+static void eng_write(const int16_t *out, int frames)
+{
+    if (s_eng_mode == ENG_OFF || s_hz <= 0) {    /* solo: pristine */
+        whm_audio_spk_write(out, (size_t)frames * 2 * sizeof(int16_t));
+        return;
+    }
+    if (!s_e.armed) {                 /* hz is only known now */
+        s_e.armed = true;
+        s_e.base = s_ma.start_us * s_hz / 1000000LL;
+        s_e.drop = s_e.base;          /* resume: pre-roll to the spot,
+                                         inside the lead time */
+    }
+    for (;;) {
+        if (s_e.drop > 0) {           /* law 2: discard SOURCE */
+            int d = s_e.drop > frames ? frames : (int)s_e.drop;
+            s_e.drop -= d;
+            s_e.content += d;
+            out += 2 * d;
+            frames -= d;
+            if (s_e.drop == 0 && s_e.chase && s_e.waited) {
+                int64_t t = whm_wifi_tsf_now();
+                int64_t gap = s_e.base +
+                    (t - s_ma.epoch) * s_hz / 1000000LL - s_e.content;
+                if (gap > (int64_t)s_hz * 8 / 1000) s_e.drop = gap;
+                else s_e.chase = false;   /* within 8 ms: servo's job */
+            }
+            if (frames <= 0) return;
+            continue;
+        }
+        if (s_e.waited) break;
+        eng_downbeat();
+    }
+    if (s_e.hold > 0) {               /* law 2: insert silence (through
+                                         the stager: whole descriptors,
+                                         and never a const buffer - soft
+                                         volume scales IN PLACE) */
+        eng_emit(NULL, (int)s_e.hold);
+        s_e.hold = 0;
+        s_e.last_meas = 0;            /* a hold is not a measuring span */
+    }
+    if (s_eng_mode == ENG_MASTER) {   /* conductor: pristine passthrough */
+        int fl = eng_emit(out, frames);
+        s_e.content += frames;
+        if (fl) eng_master_measure(whm_wifi_tsf_now());  /* write-RETURN */
+        return;
+    }
+    if (!s_rs_out) {
+        s_rs_out = heap_caps_malloc(
+            (MINIMP3_MAX_SAMPLES_PER_FRAME + 16) * 2 * sizeof(int16_t),
+            MALLOC_CAP_SPIRAM);
+        if (!s_rs_out) {
+            int fl = eng_emit(out, frames);
+            s_e.content += frames;
+            if (fl) eng_follow_measure(whm_wifi_tsf_now());
+            return;
+        }
+    }
+    /* continuous resampler: step = 1 + ppm, linear interpolation, the
+       position carried across calls. Q32.32 FIXED POINT (found by the
+       host harness): v3 kept p in a float that climbs to ~1152 per
+       frame, where float spacing is 2^-13 - 122 ppm of a sample - so
+       'p += step' rounded the commanded ppm away over most of each
+       frame (the servo still closed, but its ppm readout lied and the
+       ratio wobbled at the frame rate). And (int)p truncates toward
+       zero: for p in (-1,0) ii was never -1, so the carried-sample path
+       was dead and the first output of every call EXTRAPOLATED from
+       out[0..1] instead of interpolating across the seam. >> is an
+       arithmetic floor: ii = -1 now really reaches the carried sample. */
+    int64_t stepq = (1LL << 32) + (int64_t)(s_rs_ppm * 4294.967296f);
+    int64_t pq = s_rs_posq;
+    int64_t endq = (int64_t)(frames - 1) << 32;
+    int oi = 0;
+    while (pq < endq && oi < MINIMP3_MAX_SAMPLES_PER_FRAME + 12) {
+        int ii = (int)(pq >> 32);                  /* floor: -1 .. frames-2 */
+        float f = (float)(uint32_t)pq * 2.3283064e-10f;     /* frac / 2^32 */
+        int16_t L0 = ii < 0 ? s_rs_prevL : out[2 * ii];
+        int16_t R0 = ii < 0 ? s_rs_prevR : out[2 * ii + 1];
+        int16_t L1 = out[2 * (ii + 1)];
+        int16_t R1 = out[2 * (ii + 1) + 1];
+        s_rs_out[2 * oi] = (int16_t)(L0 + f * (float)(L1 - L0));
+        s_rs_out[2 * oi + 1] = (int16_t)(R0 + f * (float)(R1 - R0));
+        oi++;
+        pq += stepq;
+    }
+    s_rs_posq = pq - ((int64_t)frames << 32);
+    if (frames > 0) {
+        s_rs_prevL = out[2 * (frames - 1)];
+        s_rs_prevR = out[2 * (frames - 1) + 1];
+    }
+    int fl = oi > 0 ? eng_emit(s_rs_out, oi) : 0;
+    s_e.content += frames;            /* law 1: SOURCE consumed - the
+                                         thing the servo actually moves */
+    if (fl) eng_follow_measure(whm_wifi_tsf_now());   /* write-RETURN */
 }
 
 static int16_t *s_pcm;                 /* MINIMP3_MAX_SAMPLES_PER_FRAME bytes, PSRAM */
@@ -1052,6 +1273,22 @@ static bool pump(void)
 {
     if (!refill() && s_in_len == 0) return false;
     mp3dec_frame_info_t fi;
+    if (s_eng_mode != ENG_OFF && s_e.armed && s_e.drop > MA_FAST_SKIP) {
+        /* law 2 at speed: header-only frame skip (minimp3 pcm=NULL) for
+           resume pre-roll and late chase. The last ~3 frames before the
+           target decode normally (discarded by eng_write) so the bit
+           reservoir is warm again when audio resumes. */
+        int sk = mp3dec_decode_frame(&s_dec, s_in, s_in_len, NULL, &fi);
+        if (fi.frame_bytes <= 0) return !s_in_eof;
+        memmove(s_in, s_in + fi.frame_bytes, s_in_len - fi.frame_bytes);
+        s_in_len -= fi.frame_bytes;
+        s_pos_bytes += fi.frame_bytes;
+        if (sk > 0) {
+            s_e.content += sk;
+            s_e.drop -= sk;
+        }
+        return true;
+    }
     int samples = mp3dec_decode_frame(&s_dec, s_in, s_in_len, s_pcm, &fi);
     if (fi.frame_bytes <= 0) return !s_in_eof;
     memmove(s_in, s_in + fi.frame_bytes, s_in_len - fi.frame_bytes);
@@ -1072,58 +1309,220 @@ static bool pump(void)
     return true;
 }
 
+/* ================= SESSION (player task only) ====================== */
+static void ma_publish(void)
+{
+    portENTER_CRITICAL(&s_ma_mux);
+    s_ma_pub = s_ma;
+    portEXIT_CRITICAL(&s_ma_mux);
+}
+
+static void sess_end(const char *why)
+{
+    bool was = s_ma.active;
+    s_ma.active = false;
+    ma_publish();
+    if (s_eng_mode != ENG_FOLLOW_B) s_eng_mode = ENG_OFF;
+    s_awaiting = false;
+    track_close();
+    s_state = WHM_MP3_STOPPED;
+    if (was && why) {
+        whm_lts(); printf("[modeA] show over: %s\n", why);
+    }
+}
+
+/* a SOLO verb on a unit in a show: walk out - and stay out (the
+   conductor's 5 s re-announce must not drag it back in) */
+static void sess_leave_solo(void)
+{
+    if (!s_ma.active) {
+        if (s_eng_mode != ENG_FOLLOW_B) s_eng_mode = ENG_OFF;
+        return;
+    }
+    portENTER_CRITICAL(&s_ma_mux);
+    s_ma_left_epoch = s_ma.epoch;
+    portEXIT_CRITICAL(&s_ma_mux);
+    s_ma.active = false;
+    ma_publish();
+    s_eng_mode = ENG_OFF;
+    s_awaiting = false;
+    whm_lts(); printf("[modeA] left the show - this unit plays solo\n");
+}
+
+static void sess_begin(const ma_sess_t *ns, int idx)
+{
+    track_close();
+    s_state = WHM_MP3_STOPPED;
+    s_awaiting = false;
+    s_ma = *ns;
+    s_ma.active = true;
+    ma_publish();
+    portENTER_CRITICAL(&s_ma_mux);
+    memset(&s_bcn, 0, sizeof(s_bcn));      /* the old show's beacons */
+    portEXIT_CRITICAL(&s_ma_mux);
+    eng_reset(ns->master ? ENG_MASTER : ENG_FOLLOW_A);
+    int64_t tn = whm_wifi_tsf_now();
+    if (ns->master) {
+        whm_lts(); printf("[modeA] conducting '%s', downbeat in %dms\n",
+               ns->name, (int)((ns->epoch - tn) / 1000));
+    } else {
+        whm_lts(); printf("[modeA] following %s: '%s', downbeat in %dms\n",
+               ns->master_name, ns->name, (int)((ns->epoch - tn) / 1000));
+    }
+    if (track_open(idx)) s_state = WHM_MP3_PLAYING;
+    else sess_end("could not open the track");
+}
+
+/* track index -> wire name + sha. With may_hash false this NEVER hashes
+   (the player task must not stall on a first-time SHA-256). */
+static bool ma_resolve(int idx, char name[64], char sha[65],
+                       bool may_hash, char *msg, size_t mn)
+{
+    if (idx < 0 || idx >= s_count) {
+        if (msg) snprintf(msg, mn, "fleet: no track %d ('mp3 list')", idx);
+        return false;
+    }
+    if (strlen(s_tracks[idx].fname) >= 64) {
+        if (msg) snprintf(msg, mn, "fleet: '%.40s...' - name too long for "
+                          "a fleet show (63 max), rename it",
+                          s_tracks[idx].fname);
+        return false;
+    }
+    strlcpy(name, s_tracks[idx].fname, 64);
+    sha[0] = 0;
+    if (whm_http_media_sha_cached(name, sha) != ESP_OK) {
+        long sz;
+        sha[0] = 0;
+        if (!may_hash || whm_http_media_lookup(name, sha, &sz) != ESP_OK)
+            sha[0] = 0;               /* followers play by name */
+    }
+    return true;
+}
+
+/* the conductor at end of track: lead the whole fleet into the next */
+static void ma_conduct_local(int idx)
+{
+    char name[64], sha[65], msg[96];
+    if (!ma_resolve(idx, name, sha, false, msg, sizeof(msg))) {
+        sess_end(msg);
+        return;
+    }
+    ma_sess_t ns = { .active = true, .master = true, .start_us = 0 };
+    ns.epoch = whm_wifi_tsf_now() + MA_LEAD_US;
+    strlcpy(ns.master_name, whm_sync_node_name(), sizeof(ns.master_name));
+    strlcpy(ns.name, name, sizeof(ns.name));
+    strlcpy(ns.sha, sha, sizeof(ns.sha));
+    whm_sync_play_send(0, ns.epoch, 0, name, sha, 3);  /* at EOF: the
+                                                           120 ms of x3
+                                                           costs nothing */
+    sess_begin(&ns, idx);
+}
+
+static void track_ended(void)
+{
+    int nxt = s_count ? (s_cur + 1) % s_count : 0;
+    if (s_ma.active && !s_ma.master) {     /* the conductor picks next;
+                                              v3 auto-advanced every unit
+                                              on its own crystal */
+        track_close();
+        s_state = WHM_MP3_STOPPED;
+        s_awaiting = true;
+        s_await_until = esp_timer_get_time() + MA_AWAIT_US;
+        return;
+    }
+    if (s_ma.active && s_ma.master) {
+        ma_conduct_local(nxt);
+        return;
+    }
+    if (s_count == 0 || !track_open(nxt)) {
+        track_close();
+        s_state = WHM_MP3_STOPPED;
+    }
+}
+
 static void player_task(void *arg)
 {
     (void)arg;
     cmd_t c;
     for (;;) {
         if (s_state == WHM_MP3_STOPPED) {
-            xQueueReceive(s_q, &c, portMAX_DELAY);
+            TickType_t to = s_awaiting ? pdMS_TO_TICKS(200) : portMAX_DELAY;
+            if (xQueueReceive(s_q, &c, to) != pdTRUE) {
+                if (s_awaiting && esp_timer_get_time() > s_await_until)
+                    sess_end("the conductor went quiet");
+                continue;
+            }
         } else if (xQueueReceive(s_q, &c, 0) != pdTRUE) {
             if (s_state == WHM_MP3_PAUSED) {
                 vTaskDelay(pdMS_TO_TICKS(40));
                 continue;
             }
-            if (!pump()) {                     /* auto-advance */
-                int nxt = (s_cur + 1) % (s_count ? s_count : 1);
-                if (s_count == 0 || !track_open(nxt)) {
-                    track_close();
-                    s_state = WHM_MP3_STOPPED;
-                }
-            }
+            if (!pump()) track_ended();
             continue;
         }
         switch (c.op) {
-        case OP_FLEET: {
-            if (s_state != WHM_MP3_STOPPED) {
-                whm_audio_spk_close();
-                s_state = WHM_MP3_STOPPED;
+        case OP_SESSION: {
+            ma_sess_t ns;
+            bool have;
+            portENTER_CRITICAL(&s_ma_mux);
+            have = s_ma_pend_valid;
+            ns = s_ma_pend;
+            s_ma_pend_valid = false;
+            portEXIT_CRITICAL(&s_ma_mux);
+            if (!have) break;
+            if (s_count == 0) whm_mp3_scan();
+            int idx = track_by_fname(ns.name);
+            if (idx < 0) {
+                whm_lts(); printf("[modeA] '%s' is not on this card - run: "
+                       "sync media %s\n", ns.name, ns.master_name);
+                sess_end("the track is missing here");
+                break;
             }
-            s_fs_waited = false;
-            s_fs_content = 0;
-            /* s_fs_start already set by whm_mp3_fleet_play */
-            if (track_open(c.arg)) {
-                s_state = WHM_MP3_PLAYING;
-                ESP_LOGI(TAG, "MODE A: locked to start_tsf");
-            } else {
-                s_fs_start = 0;
+            if (!ns.master && ns.sha[0]) {      /* verify WITHOUT hashing:
+                                                   v3 hashed in the rx task
+                                                   and missed downbeats */
+                char lsha[65];
+                if (whm_http_media_sha_cached(ns.name, lsha) == ESP_OK &&
+                    strcasecmp(lsha, ns.sha) != 0) {
+                    whm_lts(); printf("[modeA] '%s' differs from %s's copy - "
+                           "run: sync media %s\n", ns.name,
+                           ns.master_name, ns.master_name);
+                    sess_end("the track differs here");
+                    break;
+                }
             }
+            sess_begin(&ns, idx);
             break;
         }
+        case OP_SESSION_END:           /* arg bit0: pause; bit1: local
+                                          'mp3 fleet stop|pause' (stop
+                                          this unit's audio even if it
+                                          was playing solo) */
+            if (s_ma.active) {
+                sess_end((c.arg & 1) ? "paused by the fleet"
+                                     : "stopped by the fleet");
+            } else if (c.arg & 2) {
+                track_close();
+                s_state = WHM_MP3_STOPPED;
+            }
+            break;
         case OP_PLAY: {
-            s_fs_start = 0;                  /* local play: engine off */
+            sess_leave_solo();
             int idx = c.arg >= 0 ? c.arg : (s_cur >= 0 ? s_cur : 0);
             if (track_open(idx)) s_state = WHM_MP3_PLAYING;
             else { track_close(); s_state = WHM_MP3_STOPPED; }
             break;
         }
         case OP_STOP:
-            s_fs_start = 0;
+            sess_leave_solo();
             track_close();
             s_state = WHM_MP3_STOPPED;
             break;
         case OP_PAUSE:
-            if (s_state == WHM_MP3_PLAYING) s_state = WHM_MP3_PAUSED;
+            if (s_state == WHM_MP3_PLAYING) {
+                sess_leave_solo();
+                s_state = WHM_MP3_PAUSED;
+            }
             break;
         case OP_RESUME:
             if (s_state == WHM_MP3_PAUSED) s_state = WHM_MP3_PLAYING;
@@ -1131,6 +1530,7 @@ static void player_task(void *arg)
         case OP_NEXT:
         case OP_PREV: {
             if (!s_count) break;
+            sess_leave_solo();
             int idx = (s_cur + (c.op == OP_NEXT ? 1 : s_count - 1)) % s_count;
             if (track_open(idx)) s_state = WHM_MP3_PLAYING;
             else s_state = WHM_MP3_STOPPED;
@@ -1170,74 +1570,257 @@ esp_err_t whm_mp3_track_fname(int idx, char *out, size_t len)
     return ESP_OK;
 }
 
-esp_err_t whm_mp3_fleet_play_m(const char *name, const char *sha,
-                               int64_t start_tsf, bool stop,
-                               bool is_master, const char *master)
+/* ================= MODE A public (any task) ========================= */
+static void ma_handover(const ma_sess_t *ns)
 {
-    s_fs_master = is_master;
-    s_ma_ref_tsf = 0;
-    s_ma_ref_idx = 0;
-    s_ma_last_tx = 0;
-    if (!is_master && master) {
-        strlcpy(s_fs_master_name, master, sizeof(s_fs_master_name));
-    } else {
-        s_fs_master_name[0] = 0;
-    }
-    if (s_due_fn == ma_beacon_due) s_due_fn = NULL;
-    return whm_mp3_fleet_play(name, sha, start_tsf, stop);
+    portENTER_CRITICAL(&s_ma_mux);
+    s_ma_pend = *ns;
+    s_ma_pend_valid = true;
+    s_ma_paused.valid = false;           /* a new show supersedes a pause */
+    portEXIT_CRITICAL(&s_ma_mux);
+    post(OP_SESSION, 0);
 }
 
-esp_err_t whm_mp3_fleet_play(const char *name, const char *sha,
-                             int64_t start_tsf, bool stop)
+/* rx task: type-8 conductor beacon. Only THIS show's conductor counts. */
+void whm_mp3_a_on_beacon(const char *from, int64_t epoch, int64_t tsf,
+                         int32_t phase_us)
 {
-    if (stop) {
-        s_fs_start = 0;
-        post(OP_STOP, 0);
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_ma_mux);
+    if (s_ma_pub.active && !s_ma_pub.master && epoch == s_ma_pub.epoch &&
+        strncasecmp(from, s_ma_pub.master_name, 16) == 0) {
+        s_bcn.epoch = epoch;
+        s_bcn.tsf = tsf;
+        s_bcn.phase_us = phase_us;
+        s_bcn.rx_us = now;
+        s_bcn.n++;
+    }
+    portEXIT_CRITICAL(&s_ma_mux);
+}
+
+/* rx task: type-4 session packet (start / re-announce / stop / pause).
+   Never touches the SD card or hashes - the player task verifies. */
+void whm_mp3_on_play_pkt(const char *from, uint8_t flags,
+                         int64_t start_tsf, int64_t start_us,
+                         const char *name, const char *sha)
+{
+    bool active, same, older, walked;
+    portENTER_CRITICAL(&s_ma_mux);
+    active = s_ma_pub.active;
+    int cmp = strncasecmp(from, s_ma_pub.master_name, 16);
+    same = active && start_tsf == s_ma_pub.epoch && cmp == 0;
+    /* NEWEST SHOW WINS, deterministically: an older epoch is ignored,
+       and two conductors who started in the same microsecond settle
+       it by name - exactly one of them yields */
+    older = active && (start_tsf < s_ma_pub.epoch ||
+                       (start_tsf == s_ma_pub.epoch && cmp > 0));
+    walked = start_tsf == s_ma_left_epoch;
+    if ((flags & WHM_PLAY_F_STOP) && (flags & WHM_PLAY_F_PAUSE)) {
+        s_ma_paused.valid = true;
+        strlcpy(s_ma_paused.name, name, sizeof(s_ma_paused.name));
+        s_ma_paused.pos_us = start_us;
+    } else if (flags & WHM_PLAY_F_STOP) {
+        s_ma_paused.valid = false;
+    }
+    portEXIT_CRITICAL(&s_ma_mux);
+    if (flags & WHM_PLAY_F_STOP) {
+        if (active) {
+            whm_lts(); printf("[modeA] %s %s the show\n", from,
+                   (flags & WHM_PLAY_F_PAUSE) ? "paused" : "stopped");
+            post(OP_SESSION_END, (flags & WHM_PLAY_F_PAUSE) ? 1 : 0);
+        }
+        return;
+    }
+    if (same || older || walked) return;   /* re-announce / stale / a
+                                              show this unit walked out of */
+    ma_sess_t ns = { .active = true, .master = false,
+                     .epoch = start_tsf, .start_us = start_us };
+    strlcpy(ns.master_name, from, sizeof(ns.master_name));
+    strlcpy(ns.name, name, sizeof(ns.name));
+    strlcpy(ns.sha, sha ? sha : "", sizeof(ns.sha));
+    ma_handover(&ns);
+}
+
+/* the conductor's verbs (console / fleet_exec task - may block ~120 ms
+   for the x3 send, and on a first-time hash) */
+esp_err_t whm_mp3_fleet(const char *verb, int arg, char *msg, size_t mn)
+{
+    msg[0] = 0;
+    int64_t t0 = whm_wifi_tsf_now();
+    if (t0 <= 0) {
+        snprintf(msg, mn, "fleet: no show clock (wifi TSF) - join a "
+                 "flock first");
+        return ESP_ERR_INVALID_STATE;
+    }
+    ma_sess_t p;
+    portENTER_CRITICAL(&s_ma_mux);
+    p = s_ma_pub;
+    portEXIT_CRITICAL(&s_ma_mux);
+    if (!strcmp(verb, "stop")) {
+        whm_sync_play_send(WHM_PLAY_F_STOP, t0, 0, p.name, NULL, 3);
+        portENTER_CRITICAL(&s_ma_mux);
+        s_ma_paused.valid = false;
+        portEXIT_CRITICAL(&s_ma_mux);
+        post(OP_SESSION_END, 2);
+        snprintf(msg, mn, "fleet: stopped on every unit");
+        return ESP_OK;
+    }
+    if (!strcmp(verb, "pause")) {
+        if (!p.active) {
+            snprintf(msg, mn, "fleet: no show playing - nothing to pause");
+            return ESP_ERR_INVALID_STATE;
+        }
+        int64_t pos = p.start_us + (t0 > p.epoch ? t0 - p.epoch : 0);
+        whm_sync_play_send(WHM_PLAY_F_STOP | WHM_PLAY_F_PAUSE, t0, pos,
+                           p.name, NULL, 3);
+        portENTER_CRITICAL(&s_ma_mux);
+        s_ma_paused.valid = true;
+        strlcpy(s_ma_paused.name, p.name, sizeof(s_ma_paused.name));
+        s_ma_paused.pos_us = pos;
+        portEXIT_CRITICAL(&s_ma_mux);
+        post(OP_SESSION_END, 3);
+        snprintf(msg, mn, "fleet: paused '%.40s' at %d:%02d on every unit "
+                 "- 'mp3 fleet resume'", p.name, (int)(pos / 60000000LL),
+                 (int)(pos / 1000000LL % 60));
         return ESP_OK;
     }
     if (s_count == 0) whm_mp3_scan();
-    int idx = track_by_fname(name);
-    if (idx < 0) {
-        whm_lts(); printf("[modeA] '%s' not on this card - run: sync media "
-               "<leader>\n", name);
-        return ESP_ERR_NOT_FOUND;
-    }
-    char lsha[65];
-    long lsz;
-    if (sha && sha[0]) {
-        if (whm_http_media_lookup(name, lsha, &lsz) != ESP_OK) {
-            whm_lts(); printf("[modeA] no local hash for '%s' yet - playing by "
-                   "name ('sync media' verifies)\n", name);
-        } else if (strcasecmp(lsha, sha) != 0) {
-            whm_lts(); printf("[modeA] '%s' differs from leader's copy - run: "
-                   "sync media <leader>\n", name);
+    int idx;
+    int64_t start_us = 0;
+    if (!strcmp(verb, "resume")) {
+        bool v;
+        char nm[64];
+        int64_t pos;
+        portENTER_CRITICAL(&s_ma_mux);
+        v = s_ma_paused.valid;
+        strlcpy(nm, s_ma_paused.name, sizeof(nm));
+        pos = s_ma_paused.pos_us;
+        portEXIT_CRITICAL(&s_ma_mux);
+        if (!v) {
+            snprintf(msg, mn, "fleet: nothing paused - 'mp3 fleet play [n]'");
             return ESP_ERR_INVALID_STATE;
         }
+        idx = track_by_fname(nm);
+        start_us = pos;
+    } else if (!strcmp(verb, "play")) {
+        idx = arg >= 0 ? arg : (p.active ? track_by_fname(p.name) : s_cur);
+        if (idx < 0) idx = 0;
+    } else if (!strcmp(verb, "next") || !strcmp(verb, "prev")) {
+        if (!s_count) {
+            snprintf(msg, mn, "fleet: no tracks on this card ('mp3 scan')");
+            return ESP_ERR_NOT_FOUND;
+        }
+        bool nx = !strcmp(verb, "next");
+        int cur = p.active ? track_by_fname(p.name) : s_cur;
+        if (cur < 0) cur = nx ? -1 : 0;
+        idx = (cur + (nx ? 1 : s_count - 1) + s_count) % s_count;
+    } else {
+        snprintf(msg, mn, "fleet: unknown verb '%s' ('mp3 help')", verb);
+        return ESP_ERR_INVALID_ARG;
     }
-    {
-        int64_t tn = whm_wifi_tsf_now();
-        whm_lts(); printf("[modeA] '%s' downbeat in %dms\n", name,
-               (int)((start_tsf - tn) / 1000));
+    char name[64], sha[65];
+    if (!ma_resolve(idx, name, sha, true, msg, mn)) return ESP_ERR_NOT_FOUND;
+    ma_sess_t ns = { .active = true, .master = true, .start_us = start_us };
+    ns.epoch = whm_wifi_tsf_now() + MA_LEAD_US;   /* AFTER any hashing:
+                                                     v3 once stamped the
+                                                     downbeat 49 s in the
+                                                     past */
+    strlcpy(ns.master_name, whm_sync_node_name(), sizeof(ns.master_name));
+    strlcpy(ns.name, name, sizeof(ns.name));
+    strlcpy(ns.sha, sha, sizeof(ns.sha));
+    if (whm_sync_play_send(0, ns.epoch, start_us, name, sha, 3) != ESP_OK) {
+        snprintf(msg, mn, "fleet: network not up - the show was not sent");
+        return ESP_ERR_INVALID_STATE;
     }
-    s_ma_ref_tsf = 0;            /* ARM RESET: a stale ref from the
-                                    previous run poisoned the due
-                                    formula until the first new
-                                    beacon - the 65s/120s hard-
-                                    resync pairs in the field log,
-                                    one per replay. Clean slate. */
-    s_ma_ref_idx = 0;
-    s_due_fn = NULL;
-    s_ma_bcn_n = 0;
-    s_fs_start = start_tsf;
-    strlcpy(s_fs_name, name, sizeof(s_fs_name));
-    post(OP_FLEET, idx);
+    ma_handover(&ns);
+    snprintf(msg, mn, "fleet: [%d] '%.40s'%s on every unit, downbeat in "
+             "%dms - this unit conducts", idx, name,
+             start_us ? " (resumed)" : "", (int)(MA_LEAD_US / 1000));
     return ESP_OK;
+}
+
+bool whm_mp3_show_brief(bool *master, bool *awaiting, bool *locked,
+                        int32_t *err_us, float *ppm)
+{
+    bool a, m;
+    portENTER_CRITICAL(&s_ma_mux);
+    a = s_ma_pub.active;
+    m = s_ma_pub.master;
+    portEXIT_CRITICAL(&s_ma_mux);
+    if (master) *master = m;
+    if (awaiting) *awaiting = s_awaiting;
+    if (locked) *locked = s_locked;
+    if (err_us) *err_us = s_err_us;
+    if (ppm) *ppm = s_rs_ppm;
+    return a;
+}
+
+void whm_mp3_show(whm_mp3_show_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    int64_t rx;
+    portENTER_CRITICAL(&s_ma_mux);
+    o->active = s_ma_pub.active;
+    o->master = s_ma_pub.master;
+    strlcpy(o->conductor, s_ma_pub.master_name, sizeof(o->conductor));
+    strlcpy(o->track, s_ma_pub.name, sizeof(o->track));
+    o->paused = s_ma_paused.valid;
+    if (!o->active && o->paused)
+        strlcpy(o->track, s_ma_paused.name, sizeof(o->track));
+    o->paused_pos_us = s_ma_paused.pos_us;
+    o->beacons = s_bcn.n;
+    rx = s_bcn.rx_us;
+    portEXIT_CRITICAL(&s_ma_mux);
+    o->awaiting = s_awaiting;
+    o->locked = s_locked;
+    o->err_us = s_err_us;
+    o->ppm = s_rs_ppm;
+    o->steps = s_steps_pub;
+    o->beacon_age_ms = o->beacons
+        ? (int32_t)((esp_timer_get_time() - rx) / 1000) : -1;
 }
 
 int64_t whm_mp3_sync_err_us(void)
 {
-    return (s_fs_start > 0 && s_state == WHM_MP3_PLAYING) ? s_fs_err_us
-                                                          : INT64_MIN;
+    bool m, a, l;
+    int32_t e;
+    if (!whm_mp3_show_brief(&m, &a, &l, &e, NULL) || m || a || !l)
+        return INT64_MIN;
+    return e;
+}
+
+/* panel gestures: when a unit is part of a show, its buttons belong to
+   the show. Deferred to the fleet_exec task - the UI task must never
+   block on the x3 send or a first-time hash. */
+static void ui_defer(const char *line)
+{
+    int64_t t = whm_wifi_tsf_now();
+    if (t <= 0) t = esp_timer_get_time();
+    whm_sync_defer_line(line, t);
+}
+
+void whm_mp3_ui_toggle(void)
+{
+    bool paused;
+    portENTER_CRITICAL(&s_ma_mux);
+    paused = s_ma_paused.valid;
+    portEXIT_CRITICAL(&s_ma_mux);
+    if (whm_mp3_show_brief(NULL, NULL, NULL, NULL, NULL))
+        ui_defer("mp3 fleet pause");
+    else if (s_state == WHM_MP3_PAUSED)
+        whm_mp3_toggle();                 /* a solo pause resumes solo */
+    else if (paused)
+        ui_defer("mp3 fleet resume");
+    else
+        whm_mp3_toggle();
+}
+
+void whm_mp3_ui_next(void)
+{
+    if (whm_mp3_show_brief(NULL, NULL, NULL, NULL, NULL))
+        ui_defer("mp3 fleet next");
+    else
+        whm_mp3_next();
 }
 
 esp_err_t whm_mp3_init(void)
@@ -1313,12 +1896,7 @@ esp_err_t whm_mp3_track_info(int idx, char *title, size_t tl,
 
 void whm_mp3_play(int idx)
 {
-    s_fs_start = 0;                 /* plain play exits mode-A here:
-                                       the field capture showed a
-                                       ghost beacon-chase (+79s err)
-                                       when they overlapped */
-    s_due_fn = NULL;
-    post(OP_PLAY, idx);
+    post(OP_PLAY, idx);             /* the player task leaves any show */
 }
 void whm_mp3_stop(void) { post(OP_STOP, 0); }
 void whm_mp3_next(void) { post(OP_NEXT, 0); }

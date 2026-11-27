@@ -21,6 +21,7 @@ esp_err_t whm_audio_set_sys_vol(uint8_t v);
 /* single-owner speaker path (music player holds it during playback) */
 esp_err_t whm_audio_spk_open(uint32_t rate, uint8_t ch, uint8_t vol_pct);
 esp_err_t whm_audio_spk_write(const void *data, size_t len);
+uint32_t  whm_audio_dma_frames(void);   /* I2S DMA descriptor size */
 void      whm_audio_spk_setvol(uint8_t vol_pct);
 void      whm_audio_spk_close(void);
 bool      whm_audio_spk_busy(void);

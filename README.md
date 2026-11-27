@@ -20,7 +20,7 @@ or Stonehenge, depending on where his panel believes it lives.
 | Convergence | The promise court: clairvoyant keyframes judged at equal step (Near Horizon K<=ring-2); materiality (position/state only earns a tape); adopt-always caps forks at one step; snap storms end in SOFT resync - the epoch is fleet property |
 | Oracle | Type-16 state-hash rungs every 32 steps: canonical-manifest FNV64 strict core + soft tag over seen/visits; divergences confess with step, both hashes and the full manifest |
 | Telemetry | 1Hz `[W]` ledger per unit; UTC-stamped SNAP tapes and ORACLE confessions; passive browser fleet viewer (tools/) - any number of silent observers ride the broadcast for free |
-| Audio | Mode-A: fleet playback sample-locked via rate-servo (+-150ppm, ~250us) to the master's real DAC via type-8 beacons; Mode-B DJ tee :7778; 1Hz `[A]` ledger |
+| Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
 | Security | Ed25519 identity + TOFU pins (type-13); signed command envelope (284B, replay-windowed); X25519 fleet keywrap (type-14); keyed-BLAKE2b tags on all state (the Seal); `secure strict` |
 | Ops | OTA (self-judging), HTTP media replicate + sidecar hash cache, console over USB-JTAG, status/keys/secure/audio diagnostics |
 
@@ -54,7 +54,9 @@ TSF, TOFU-pins its peers (~15s), and the anchor mints + wraps the fleet key.
     walk to <x> | walk stop # summon him; the Edge Law owns off-world
     walk diag [off]         # the 1Hz [W] ledger (see below)
     hud on|off              # strip tags + top-right clock (persisted)
-    mp3 list|play|fleet     # 'mp3 fleet play <n>' = the Mode-A premiere
+    mp3 list|play n|next    # THIS unit (solo); 'mp3 help' for all
+    mp3 fleet play <n>      # EVERY unit, sample-synced; this unit conducts
+    mp3 fleet next|prev|pause|resume|stop   # the whole show
     mp3 diag off            # silence the 1Hz [A] ledger
     keys [forget <name>]    # identity + TOFU pin management
     secure [strict on|off]  # the Seal: state-plane enforcement

@@ -638,33 +638,162 @@ static int cmd_reboot(int argc, char **argv)
 
 /* ----------------------------------------------------------------- mp3 */
 
+/* ------------------------------------------------------------------ mp3
+ * ONE MODEL (0.73): solo verbs act on THIS unit; 'mp3 fleet ...' verbs
+ * act on the whole fleet as one sample-synced show (Mode A), conducted
+ * by whoever issued them. v3 had three grammars that disagreed - README
+ * 'mp3 fleet play <n>', code 'mp3 fleet <n>' (so the README form parsed
+ * 'play' as track 0, as did 'mp3 fleet next'), bench 'fleet play <n>' -
+ * and 'fleet mp3 play 3' ran N solo plays that drifted apart. */
+static void mp3_usage(void)
+{
+    printf(
+"mp3 - music from /sdcard/media\n"
+"  THIS UNIT (solo):\n"
+"    mp3 [status]            now playing; show role and sync quality\n"
+"    mp3 list | scan         numbered tracks (scan re-reads the card)\n"
+"    mp3 play [n]            play track n (default: current, else first)\n"
+"    mp3 next | prev | pause | stop\n"
+"    mp3 vol <0-100>         volume (saved)\n"
+"  THE WHOLE FLEET (Mode A: sample-synced; this unit conducts):\n"
+"    mp3 fleet play [n]      start track n on every unit together\n"
+"    mp3 fleet next | prev   move every unit to the next/previous track\n"
+"    mp3 fleet pause         pause every unit (the spot is remembered)\n"
+"    mp3 fleet resume        resume every unit from that spot\n"
+"    mp3 fleet stop          stop every unit\n"
+"    mp3 fleet [status]      conductor, sync error, servo, beacons\n"
+"  NOTES:\n"
+"    'fleet mp3 play 3' = 'mp3 fleet play 3': a transport verb sent to\n"
+"    the whole fleet becomes one show, conducted by the sender.\n"
+"    A solo verb on a unit that is in a show takes that unit out of\n"
+"    the show; on the conductor it ends the show for everyone.\n"
+"    Followers that boot or join late hear the show (re-announced\n"
+"    every 5 s) and catch up on their own.\n"
+"  ALSO: mp3 dj [n|stop] (Mode B stream) | mp3 diag on|off (1 Hz [A])\n"
+"        mp3 layout full|art|info | mp3 overlay on|off\n");
+}
+
+static bool mp3_track_arg(const char *s, int *out)
+{
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (!s[0] || !end || *end || v < 0 || v > 9999) return false;
+    *out = (int)v;
+    return true;
+}
+
+static void mp3_status(void)
+{
+    const char *names[] = {"stopped", "playing", "paused"};
+    int idx;
+    whm_mp3_state_t st = whm_mp3_state(&idx);
+    if (idx >= 0) {
+        char t[48], a[48];
+        whm_mp3_track_info(idx, t, sizeof(t), a, sizeof(a));
+        uint32_t pos, dur;
+        whm_mp3_progress(&pos, &dur);
+        printf("mp3: %s [%d] %s - %s  %lu:%02lu/%lu:%02lu  vol %u\n",
+               names[st], idx, t, a[0] ? a : "?",
+               (unsigned long)(pos / 60), (unsigned long)(pos % 60),
+               (unsigned long)(dur / 60), (unsigned long)(dur % 60),
+               (unsigned)whm_mp3_vol());
+    } else {
+        printf("mp3: %s (%d track(s) indexed)\n", names[st],
+               whm_mp3_count());
+    }
+    whm_mp3_show_t sh;
+    whm_mp3_show(&sh);
+    if (sh.active && sh.master) {
+        printf("show: CONDUCTING '%s' - beaconing phase at 2 Hz\n", sh.track);
+    } else if (sh.active && sh.awaiting) {
+        printf("show: following %s - waiting for the next track\n",
+               sh.conductor);
+    } else if (sh.active && !sh.locked) {
+        printf("show: following %s '%s' - waiting for its first beacon\n",
+               sh.conductor, sh.track);
+    } else if (sh.active) {
+        printf("show: following %s | err %+.2f ms | servo %+.0f ppm | "
+               "steps %u | beacon %d ms ago\n", sh.conductor,
+               sh.err_us / 1000.0, (double)sh.ppm, (unsigned)sh.steps,
+               (int)sh.beacon_age_ms);
+    } else if (sh.paused) {
+        printf("show: paused '%s' at %d:%02d - 'mp3 fleet resume'\n",
+               sh.track, (int)(sh.paused_pos_us / 60000000LL),
+               (int)(sh.paused_pos_us / 1000000LL % 60));
+    } else {
+        printf("show: none - 'mp3 fleet play [n]' starts one ('mp3 help')\n");
+    }
+}
+
+static int mp3_fleet_verb(const char *verb, int arg)
+{
+    char msg[160];
+    esp_err_t e = whm_mp3_fleet(verb, arg, msg, sizeof(msg));
+    if (msg[0]) printf("%s\n", msg);
+    if (e == ESP_OK && strcmp(verb, "stop") && strcmp(verb, "pause"))
+        whm_ui_screen_set("music");
+    return e == ESP_OK ? 0 : 1;
+}
+
+/* a solo verb on a unit in a show: say what happens before it does */
+static void mp3_solo_guard(void)
+{
+    whm_mp3_show_t sh;
+    whm_mp3_show(&sh);
+    if (!sh.active) return;
+    if (sh.master) {
+        char m[160];
+        whm_mp3_fleet("stop", -1, m, sizeof(m));
+        printf("mp3: this unit was conducting - the show stops on every "
+               "unit; this one goes solo\n");
+    } else {
+        printf("mp3: leaving %s's show - this unit goes solo "
+               "('mp3 fleet ...' acts on the whole fleet)\n",
+               sh.conductor);
+    }
+}
+
+static bool mp3_is_transport(const char *v)
+{
+    return !strcmp(v, "play") || !strcmp(v, "next") ||
+           !strcmp(v, "prev") || !strcmp(v, "stop") ||
+           !strcmp(v, "pause") || !strcmp(v, "resume") ||
+           !strcmp(v, "toggle");
+}
+
 static int cmd_mp3(int argc, char **argv)
 {
-    if (argc < 2 || strcmp(argv[1], "status") == 0) {
-        int idx;
-        whm_mp3_state_t st = whm_mp3_state(&idx);
-        const char *names[] = {"stopped", "playing", "paused"};
-        if (idx >= 0) {
-            char t[48], a[48];
-            whm_mp3_track_info(idx, t, sizeof(t), a, sizeof(a));
-            uint32_t pos, dur;
-            whm_mp3_progress(&pos, &dur);
-            printf("mp3: %s [%d] %s - %s  %lu:%02lu/%lu:%02lu  vol %u\n",
-                   names[st], idx, t, a[0] ? a : "?",
-                   (unsigned long)(pos / 60), (unsigned long)(pos % 60),
-                   (unsigned long)(dur / 60), (unsigned long)(dur % 60),
-                   (unsigned)whm_mp3_vol());
-        } else {
-            printf("mp3: %s (%d track(s) indexed)\n", names[st],
-                   whm_mp3_count());
+    const char *v = argc >= 2 ? argv[1] : "status";
+    /* A BROADCAST fleet line ('fleet mp3 ...') runs on every unit at one
+       deadline. Its transport verbs mean the SHOW: the sender conducts,
+       everyone else follows the sender's beacon. Volume, layout, list
+       etc. still run everywhere as typed. */
+    char org[17] = "";
+    bool bc = false;
+    if (whm_sync_exec_ctx(org, sizeof(org), &bc) && bc &&
+        (mp3_is_transport(v) || !strcmp(v, "fleet"))) {
+        if (strcasecmp(org, whm_sync_node_name()) != 0) {
+            printf("mp3: %s conducts this one - following its show\n", org);
+            return 0;
         }
-        printf("usage: mp3 list|scan|play [n]|stop|pause|next|prev|vol <0-100>\n");
-        return 0;
+        if (strcmp(v, "fleet") != 0) {
+            int n = -1;
+            if (!strcmp(v, "play") && argc >= 3 && !mp3_track_arg(argv[2], &n)) {
+                printf("mp3: '%s' is not a track number ('mp3 list')\n",
+                       argv[2]);
+                return 1;
+            }
+            const char *fv = v;
+            if (!strcmp(v, "toggle"))
+                fv = whm_mp3_show_brief(NULL, NULL, NULL, NULL, NULL)
+                         ? "pause" : "resume";
+            return mp3_fleet_verb(fv, n);
+        }
     }
-    if (strcmp(argv[1], "scan") == 0 || strcmp(argv[1], "list") == 0) {
-        if (whm_mp3_count() == 0 || strcmp(argv[1], "scan") == 0) {
-            whm_mp3_scan();
-        }
+    if (!strcmp(v, "status")) { mp3_status(); return 0; }
+    if (!strcmp(v, "help") || !strcmp(v, "?")) { mp3_usage(); return 0; }
+    if (!strcmp(v, "scan") || !strcmp(v, "list")) {
+        if (whm_mp3_count() == 0 || !strcmp(v, "scan")) whm_mp3_scan();
         for (int i = 0; i < whm_mp3_count(); i++) {
             char t[48], a[48];
             whm_mp3_track_info(i, t, sizeof(t), a, sizeof(a));
@@ -674,7 +803,32 @@ static int cmd_mp3(int argc, char **argv)
         if (!whm_mp3_count()) printf("  (none - drop .mp3 into /sdcard/media)\n");
         return 0;
     }
-    if (strcmp(argv[1], "layout") == 0 && argc >= 3) {
+    if (!strcmp(v, "fleet")) {
+        const char *fv = argc >= 3 ? argv[2] : "status";
+        if (!strcmp(fv, "status")) { mp3_status(); return 0; }
+        if (!strcmp(fv, "help")) { mp3_usage(); return 0; }
+        int n = -1;
+        if (mp3_track_arg(fv, &n)) {          /* pre-0.73 'mp3 fleet 3' */
+            return mp3_fleet_verb("play", n);
+        }
+        if (!strcmp(fv, "play")) {
+            if (argc >= 4 && !mp3_track_arg(argv[3], &n)) {
+                printf("mp3 fleet play: '%s' is not a track number "
+                       "('mp3 list')\n", argv[3]);
+                return 1;
+            }
+            return mp3_fleet_verb("play", n);
+        }
+        if (!strcmp(fv, "next") || !strcmp(fv, "prev") ||
+            !strcmp(fv, "pause") || !strcmp(fv, "resume") ||
+            !strcmp(fv, "stop")) {
+            return mp3_fleet_verb(fv, -1);
+        }
+        printf("mp3 fleet: unknown '%s'\n", fv);
+        mp3_usage();
+        return 1;
+    }
+    if (!strcmp(v, "layout") && argc >= 3) {
         uint8_t lay = strcmp(argv[2], "full") == 0 ? 0
                     : strcmp(argv[2], "art") == 0 ? 1
                     : strcmp(argv[2], "info") == 0 ? 2 : 0xFF;
@@ -686,7 +840,7 @@ static int cmd_mp3(int argc, char **argv)
         printf("music layout: %s (saved)\n", argv[2]);
         return 0;
     }
-    if (strcmp(argv[1], "overlay") == 0 && argc >= 3) {
+    if (!strcmp(v, "overlay") && argc >= 3) {
         int8_t ov = strcmp(argv[2], "on") == 0 ? 1
                   : strcmp(argv[2], "off") == 0 ? 0 : -1;
         if (ov < 0) { printf("mp3 overlay <on|off>\n"); return 1; }
@@ -694,7 +848,7 @@ static int cmd_mp3(int argc, char **argv)
         printf("art overlay: %s (saved)\n", argv[2]);
         return 0;
     }
-    if (strcmp(argv[1], "dj") == 0) {
+    if (!strcmp(v, "dj")) {
         if (argc >= 3 && strcmp(argv[2], "stop") == 0) {
             whm_mp3_dj_stop();
             whm_sync_djb_send(false, 48000, 2, "");
@@ -712,67 +866,53 @@ static int cmd_mp3(int argc, char **argv)
         printf("dj: serving '%s' on :7778 - followers tuning in\n", t);
         return 0;
     }
-    if (strcmp(argv[1], "fleet") == 0) {
-        int64_t t = whm_wifi_tsf_now();
-        if (t <= 0) {
-            printf("no show clock (wifi TSF) - join a flock first\n");
-            return 1;
-        }
-        if (argc >= 3 && strcmp(argv[2], "stop") == 0) {
-            whm_sync_play_send("", NULL, t, true);
-            whm_mp3_fleet_play("", NULL, 0, true);
-            printf("mode A: stop, fleet-wide\n");
-            return 0;
-        }
-        int idx = argc >= 3 ? atoi(argv[2]) : -1;
-        char name[64];
-        if (whm_mp3_track_fname(idx, name, sizeof(name)) != ESP_OK) {
-            printf("no such track\n");
-            return 1;
-        }
-        char sha[65];
-        long sz;
-        printf("resolving %s (hashing if first time)...\n", name);
-        if (whm_http_media_lookup(name, sha, &sz) != ESP_OK) {
-            printf("manifest lookup failed\n");
-            return 1;
-        }
-        t = whm_wifi_tsf_now();   /* re-sample: first-time hashing
-                                     above can take 30-50s and the
-                                     entry-time t made the downbeat
-                                     ancient history (-49s in the
-                                     field log) */
-        int64_t start = t + 750000;
-        whm_sync_play_send(name, sha, start, false);
-        whm_mp3_fleet_play_m(name, sha, start, false, true, NULL);
-        printf("mode A: '%s' fleet-wide, downbeat in 750ms\n", name);
-        return 0;
-    }
-    if (strcmp(argv[1], "diag") == 0) {
+    if (!strcmp(v, "diag")) {
         bool on = !(argc >= 3 && strcmp(argv[2], "off") == 0);
         whm_mp3_diag(on);
-        printf("mode A diag: %s (1 Hz [A] line while engaged)\n",
+        printf("mode A diag: %s (1 Hz [A] line while in a show)\n",
                on ? "on" : "off");
         return 0;
     }
-    if (strcmp(argv[1], "play") == 0) {
+    if (!strcmp(v, "vol") && argc >= 3) {
+        int vv;
+        if (!mp3_track_arg(argv[2], &vv) || vv > 100) {
+            printf("mp3 vol <0-100>\n");
+            return 1;
+        }
+        whm_mp3_set_vol((uint8_t)vv);
+        printf("mp3 vol: %d (saved)\n", vv);
+        return 0;
+    }
+    if (!strcmp(v, "play")) {
+        int n = -1;
+        if (argc >= 3 && !mp3_track_arg(argv[2], &n)) {
+            printf("mp3 play: '%s' is not a track number ('mp3 list')\n",
+                   argv[2]);
+            return 1;
+        }
         if (whm_mp3_count() == 0) whm_mp3_scan();
         if (whm_mp3_count() == 0) { printf("no tracks\n"); return 1; }
-        whm_mp3_play(argc >= 3 ? atoi(argv[2]) : -1);
+        if (n >= whm_mp3_count()) {
+            printf("mp3 play: no track %d (0-%d; 'mp3 list')\n", n,
+                   whm_mp3_count() - 1);
+            return 1;
+        }
+        mp3_solo_guard();
+        whm_mp3_play(n);
         whm_ui_screen_set("music");
         return 0;
     }
-    if (strcmp(argv[1], "stop") == 0) { whm_mp3_stop(); return 0; }
-    if (strcmp(argv[1], "pause") == 0 || strcmp(argv[1], "resume") == 0 ||
-        strcmp(argv[1], "toggle") == 0) { whm_mp3_toggle(); return 0; }
-    if (strcmp(argv[1], "next") == 0) { whm_mp3_next(); return 0; }
-    if (strcmp(argv[1], "prev") == 0) { whm_mp3_prev(); return 0; }
-    if (strcmp(argv[1], "vol") == 0 && argc >= 3) {
-        whm_mp3_set_vol((uint8_t)atoi(argv[2]));
-        printf("mp3 vol: %d (saved)\n", atoi(argv[2]));
+    if (!strcmp(v, "stop")) { mp3_solo_guard(); whm_mp3_stop(); return 0; }
+    if (!strcmp(v, "pause") || !strcmp(v, "resume") ||
+        !strcmp(v, "toggle")) {
+        mp3_solo_guard();
+        whm_mp3_toggle();
         return 0;
     }
-    printf("usage: mp3 list|scan|play [n]|stop|pause|next|prev|vol <0-100>\n");
+    if (!strcmp(v, "next")) { mp3_solo_guard(); whm_mp3_next(); return 0; }
+    if (!strcmp(v, "prev")) { mp3_solo_guard(); whm_mp3_prev(); return 0; }
+    printf("mp3: unknown '%s'\n", v);
+    mp3_usage();
     return 1;
 }
 
@@ -1021,16 +1161,21 @@ static int cmd_status(int argc, char **argv)
     {
         char nowp[64];
         whm_mp3_now_title(nowp, sizeof(nowp));
-        int64_t se = whm_mp3_sync_err_us();
-        if (se == INT64_MIN) {
-            printf("audio:  %s | idle\n", nowp);
+        whm_mp3_show_t sh;
+        whm_mp3_show(&sh);
+        if (!sh.active) {
+            printf("audio:  %s | %s\n", nowp,
+                   whm_mp3_state(NULL) == WHM_MP3_PLAYING ? "solo" : "idle");
+        } else if (sh.master) {
+            printf("audio:  %s | CONDUCTING the fleet show\n", nowp);
+        } else if (!sh.locked || sh.awaiting) {
+            printf("audio:  %s | following %s | %s\n", nowp, sh.conductor,
+                   sh.awaiting ? "awaiting next track"
+                               : "awaiting first beacon");
         } else {
-            printf("audio:  %s | %s | servo %+.1f ppm | "
-                   "err %lld us\n",
-                   nowp,
-                   whm_mp3_is_master() ? "MASTER" : "follower",
-                   (double)whm_mp3_sync_ppm(),
-                   (long long)se);
+            printf("audio:  %s | following %s | err %+.2f ms | servo "
+                   "%+.0f ppm | steps %u\n", nowp, sh.conductor,
+                   sh.err_us / 1000.0, (double)sh.ppm, (unsigned)sh.steps);
         }
     }
     multi_heap_info_t ii;
@@ -1717,8 +1862,8 @@ static const cmd_ent_t k_cmds[] = {
                                                       "SSH server (pubkey-only, :22) status + keys", cmd_ssh_row },
     { "ble",        "ble [pair [secs]|off]",          "wh-link BLE (pair window/status)", cmd_ble },
     { "life",       "life [pal|next|reset]",          "game-of-life colors",           cmd_life },
-    { "mp3",        "mp3 list|play|fleet|dj|diag [n|stop|off]|layout|overlay|vol",
-                                                      "music from /sdcard/media",      cmd_mp3 },
+    { "mp3",        "mp3 [list|play n|next|prev|pause|stop|vol n|fleet play n|fleet next|fleet stop|help]",
+                                                      "music; 'mp3 help': solo vs fleet show", cmd_mp3 },
     { "timer",      "timer [start|stop|pause|reset|set|default]",
                                                       "countdown; beeps + grabs screen", cmd_timer },
     { "stopwatch",  "stopwatch [start|stop|reset]",   "no-arg = status",               cmd_stopwatch },
