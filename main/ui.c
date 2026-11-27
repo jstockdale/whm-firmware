@@ -415,7 +415,20 @@ static uint32_t s_wk_steps;
 static struct { uint8_t mode; uint32_t until; int8_t vx;
                 uint8_t jump; uint8_t seek; float seekx; } s_wkc;
 static struct { uint32_t step; uint8_t act; float arg;
-                uint8_t valid; } s_wki[32];
+                uint32_t stamp;            /* the SENDER's step (0.74.0):
+                                              a late copy applies at the
+                                              next step, but USER mode
+                                              still ends 300 steps after
+                                              the stamp - on every unit
+                                              at once */
+                int64_t anchor;            /* the window it belongs to
+                                              (0.74.0, B-11): steps
+                                              restart every window, so an
+                                              untagged entry re-fired at
+                                              the same step in EVERY later
+                                              window */
+                uint8_t done;              /* applied by a LIVE step */
+                volatile uint8_t valid; } s_wki[32];
 static int64_t s_wk_ripple_us;        /* R2 ack: last input APPLY */
 static uint8_t s_wki_w;
 static volatile bool s_wkp_poke;   /* new subscriber wants params */
@@ -857,18 +870,37 @@ void whm_ui_scroll_q8(uint8_t *now8, uint8_t *tgt8)
                                                  : s_scr_to * 256.0f);
 }
 
-void whm_ui_cam_set(float c)
+/* THE CAMERA BELT, STEP-ALIGNED (0.74.0 - field-caught on 0.73.3, and my
+   own regression: 0.73.1's B-1 fix made this handler run for the first
+   time). It wrote the owner's camera into the follower ON ARRIVAL, from
+   the network task: the camera as of SENDING, rounded to a 32-bit float -
+   0.5 px at the owner's 92-day router TSF. Every ~0.67 s the follower's
+   whole world was re-offset by the packet's flight (most broadcasts on
+   his Wi-Fi land >170 ms late) plus the rounding: +0.05..-0.8 px off its
+   own exact sum, scroll ticks up to ~1 s apart, now and then BACKWARDS.
+   The camera is pure f(anchor, step, shared scroll events), identical on
+   every replica by construction; the belt is only for a REAL divergence
+   (a scroll event one unit missed - FS-4). So the network task only
+   posts the packet here; the render task (wk_cam_belt) compares it with
+   its OWN camera at the packet's step, in the packet's window, and acts
+   only on a gap wider than 1.5 px and the float's own spacing. A healthy
+   follower's camera is never written: bit-identical to the owner's. */
+static struct {
+    volatile uint32_t seq;      /* seqlock: odd while the writer is in */
+    int64_t anchor;
+    uint32_t step;              /* camera increments summed into cam */
+    float cam;
+} s_camx;
+
+void whm_ui_cam_set(int64_t anchor, uint32_t step, float c)
 {
-    if (wk_i_own()) return;                  /* the owner's cam IS
-                                              the truth; never let
-                                              an ownership flap
-                                              cross-clobber it */
-    double dx2 = (double)c - s_cam_acc;
-    if (dx2 > 1.5 || dx2 < -1.5) {
-        whm_lts(); printf("walker: CAM SNAP dx=%.2f (divergence alarm - "
-               "should be ~0 forever)\n", dx2);
-    }
-    s_cam_acc = (double)c;                 /* type-10 snap (belt) */
+    uint32_t q = s_camx.seq + 1u;      /* one writer: the sync rx task */
+    __atomic_store_n(&s_camx.seq, q, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    s_camx.anchor = anchor;
+    s_camx.step = step;
+    s_camx.cam = c;
+    __atomic_store_n(&s_camx.seq, q + 1u, __ATOMIC_RELEASE);
 }
 
 static void wk_respawn(int64_t t, uint8_t n)
@@ -897,6 +929,18 @@ static void wk_respawn(int64_t t, uint8_t n)
     s_wko.ev_step = 0;
     s_wko.last_tx = 0;
     s_wko.burst = (s_w_idx == 0) ? 2 : 0;
+    /* THE WHOLE WALKER (0.74.0, caught by the two-panel harness): the
+       respawn set 11 of his 13 fields - tgt and sdir, and the campfire
+       and hammock anchors below, survived from whatever this unit last
+       ran. A panel re-entering mid-window (doctrine 14: "a resuming unit
+       and a fresh one must rebuild identically") rebuilt a DIFFERENT
+       walker - same pose on screen, an ORACLE DIVERGENCE every rung, and
+       a fire already lit on one panel but not the other. Everything a
+       step can read is now set here. */
+    memset(&s_wk, 0, sizeof(s_wk));
+    s_fire_x = 0.0f;
+    s_fire_done = false;
+    s_ham_ax = s_ham_bx = 0.0f;
     s_wk.x = wk_cam(t) + (float)n * 32.0f - 16.0f;
     s_wk.y = WK_GROUND;
     s_wk.vy = 0;
@@ -911,6 +955,11 @@ static void wk_respawn(int64_t t, uint8_t n)
     s_wk_steps = 0;
     memset(s_wk_seen, 0, sizeof(s_wk_seen));   /* fresh outlook */
     s_wk_seen_wr = 0;
+    /* a fresh control block (0.74.0, B-11): USER mode's 'until' counts
+       window steps - set near a window's end, it outlived the turn and
+       he stayed user-driven. The replay re-applies this window's inputs
+       from the (window-tagged) log. */
+    memset(&s_wkc, 0, sizeof(s_wkc));
 }
 
 static int32_t s_wk_last_chunk = INT32_MIN;
@@ -955,19 +1004,78 @@ static int wk_own_strip(float x, float cam2, int n)
     return (int)(sx / 64.0f);
 }
 
+/* the camera's per-window progress mark - FILE scope (0.74.0) so the
+   shadow sim can save and restore it: a function-static mark left at the
+   shadow's future step made the next live call see the counter run
+   backwards, take it for a window turn, and re-sum from step 0 */
+static uint32_t s_cam_done;
 static void wk_cam_sync(void)
 {
     /* ONE CAMERA, per-step and pure: advance only for steps this
        sim actually executed, from a per-window progress mark that
        resets when the step counter does. Every replica adds the
        identical sum in the identical order - by construction. */
-    static uint32_t cam_done;
-    if (s_wk_steps < cam_done) cam_done = 0;   /* window turned */
-    for (uint32_t s = cam_done; s < s_wk_steps; s++)
+    if (s_wk_steps < s_cam_done) s_cam_done = 0;   /* window turned */
+    for (uint32_t s = s_cam_done; s < s_wk_steps; s++)
         s_cam_acc += 0.0333 * (double)WK_CAM_SPD *
                      (double)wk_scroll_at(s + 1);
-    cam_done = s_wk_steps;
+    s_cam_done = s_wk_steps;
     s_wk_scroll = wk_scroll_at(s_wk_steps);
+}
+
+/* The belt's reader (see s_camx above): render task, after the step
+   loop. 'step' on the wire is the number of camera increments in 'cam'
+   (the sender's s_cam_done), so both sides compare like with like. */
+static uint32_t s_camx_done;            /* last packet consumed (seq) */
+static void wk_cam_belt(void)
+{
+    uint32_t q = __atomic_load_n(&s_camx.seq, __ATOMIC_ACQUIRE);
+    if (q == s_camx_done || (q & 1u)) return;    /* nothing new / mid-write */
+    int64_t an = s_camx.anchor;
+    uint32_t st = s_camx.step;
+    float c = s_camx.cam;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&s_camx.seq, __ATOMIC_RELAXED) != q)
+        return;                                  /* torn: take the next */
+    s_camx_done = q;
+    if (wk_i_own() || s_wk_replaying || an != s_wk_anchor) return;
+    /* MY camera at the packet's step: unwind or project my own sum from
+       my mark - at most 2 s of steps, where my scroll profile is exact */
+    if (st + 60u < s_cam_done || st > s_cam_done + 60u) return;
+    double mine = s_cam_acc;
+    for (uint32_t s = st; s < s_cam_done; s++)
+        mine -= 0.0333 * (double)WK_CAM_SPD * (double)wk_scroll_at(s + 1);
+    for (uint32_t s = s_cam_done; s < st; s++)
+        mine += 0.0333 * (double)WK_CAM_SPD * (double)wk_scroll_at(s + 1);
+    double gap = (double)c - mine;
+    double sp = fabs((double)c) * (1.0 / 8388608.0);  /* >= float spacing */
+    double lim = 2.0 * sp > 1.5 ? 2.0 * sp : 1.5;
+    if (gap <= lim && gap >= -lim) return;           /* healthy: untouched */
+    s_cam_acc += gap;                                /* real divergence */
+    whm_lts();
+    printf("walker: CAM SNAP %+.2f px @%lu (cameras diverged - a missed "
+           "scroll event?)\n", gap, (unsigned long)st);
+}
+
+static void wk_step(int64_t t, uint8_t n);
+
+/* ONE STEP, ONE DEFINITION (0.74.0, the architecture review's FS-1): the
+   live loop and the owner's shadow sim both advance the world ONLY through
+   this - the bezel cling, the step, the camera - with the counter at S and
+   ts = anchor + (S+1)*tick. The shadow used to increment first and step
+   second: every promise carried one step less than its label, so followers
+   drew the walker 33 ms (~0.6 px) behind the owner, permanently, and the
+   two halves of his sprite at the bezel came from different steps. It also
+   drew wk_rnd() and applied stamped inputs one step early, skipped the
+   cling, and integrated the camera with a different constant. */
+static void wk_advance_one(int64_t ts, uint8_t n)
+{
+    if (s_wk.st == WK_SHIMMY) {        /* cling to the left bezel */
+        s_wk.x = wk_cam(ts) + 2.0f;
+        s_wk.tgt = wk_cam(ts) + (float)n * 64.0f;  /* right edge */
+    }
+    wk_step(ts, n);
+    wk_cam_sync();                     /* exact to this step */
 }
 
 static void wk_step(int64_t t, uint8_t n)
@@ -975,16 +1083,25 @@ static void wk_step(int64_t t, uint8_t n)
     uint8_t st_in = (uint8_t)s_wk.st;
     for (int ii = 0; ii < 32; ii++) {        /* input log: apply at
                                                 the stamped step */
-        if (!s_wki[ii].valid || s_wki[ii].step != s_wk_steps)
+        if (!s_wki[ii].valid || s_wki[ii].step != s_wk_steps ||
+            s_wki[ii].anchor != s_wk_anchor)
             continue;
         uint8_t a = s_wki[ii].act;
-        s_wk_ripple_us = esp_timer_get_time();   /* ack ripple */
-        { extern void whm_sync_lat_apply(void);
-          whm_sync_lat_apply(); }                /* 25ms-law ring */
+        if (!s_wk_shadowing) {               /* FUTURES DON'T ACK (0.74.0,
+                                                FS-7): the shadow applied
+                                                an input steps early - the
+                                                ripple fired before the
+                                                walker moved and 'walk lat'
+                                                timed the shadow */
+            s_wk_ripple_us = esp_timer_get_time();   /* ack ripple */
+            extern void whm_sync_lat_apply(void);
+            whm_sync_lat_apply();                    /* 25ms-law ring */
+            s_wki[ii].done = 1;              /* the late path's ledger */
+        }
         if (a == 0) { s_wkc.mode = 0; }
         else {
             s_wkc.mode = 1;
-            s_wkc.until = s_wk_steps + 300;
+            s_wkc.until = s_wki[ii].stamp + 300;
             if (a == 1) s_wkc.vx = -1;
             else if (a == 2) s_wkc.vx = 1;
             else if (a == 3) s_wkc.vx = 0;
@@ -1693,16 +1810,44 @@ uint32_t whm_ui_walk_step(void) { return s_wk_steps; }
 
 void whm_ui_walk_input_rx(uint8_t act, uint32_t exec_step, float arg)
 {
-    s_wki[s_wki_w] = (__typeof__(s_wki[0])){ .step = exec_step,
-        .act = act, .arg = arg, .valid = 1 };
-    s_wki_w = (uint8_t)((s_wki_w + 1) & 31);
+    /* the window and step it lands in come from the shared clock, not
+       from this unit's UI state (which may be another screen) */
+    int64_t now = whm_wifi_tsf_now();
+    if (now <= 0) now = esp_timer_get_time();
+    int64_t anchor = now / WK_ANCHOR_US;
+    uint32_t cur = (uint32_t)((now - anchor * WK_ANCHOR_US) / WK_TICK_US);
+    uint32_t win = (uint32_t)(WK_ANCHOR_US / WK_TICK_US);
+    if (exec_step > cur + win / 2)
+        anchor--;                         /* stamped in the window just
+                                             turned: never fires here */
+    else if (exec_step + win / 2 < cur)
+        anchor++;                         /* the sender has turned and we
+                                             have not: it belongs to the
+                                             NEXT window, not this one's
+                                             last steps */
+    /* A LATE input - its step already stepped here - is no longer this
+       task's call (0.74.0, B-11). The old path set resync, which only
+       JUMPED the counter: the input was dropped, while the comment said
+       the replay would apply it. Deciding "late" here, on TSF, was wrong
+       too: between two frames the step TSF names is often not yet
+       stepped, so an on-time input moved one step - on the sender as
+       well. The render task re-stamps what it truly missed (pat_walker:
+       THE LATE PATH) and applies it at its next step, as the watch
+       contract says: "applies IMMEDIATELY". */
+    uint8_t w = s_wki_w;
+    s_wki[w].valid = 0;                   /* the UI task reads entries
+                                             lock-free: publish last */
+    s_wki[w].stamp = exec_step;
+    s_wki[w].step = exec_step;
+    s_wki[w].act = act;
+    s_wki[w].arg = arg;
+    s_wki[w].anchor = anchor;
+    s_wki[w].done = 0;
+    __atomic_store_n(&s_wki[w].valid, 1, __ATOMIC_RELEASE);
+    s_wki_w = (uint8_t)((w + 1) & 31);
     for (int i = 0; i < WKF_N; i++)       /* input invalidates the
                                              future (doctrine 15) */
         s_wkf[i].valid = 0;
-    if (exec_step <= s_wk_steps && s_wk_steps)
-        s_wko.resync = 1;                 /* late: replay consumes
-                                             the log at the right
-                                             step */
 }
 
 void whm_ui_ota_progress(uint32_t kb) { s_otui.got_kb = kb; }
@@ -3783,14 +3928,24 @@ static void pat_walker(int64_t t)
     uint8_t n = s_w_n;
     int64_t anchor = t / WK_ANCHOR_US;
     if (anchor != s_wk_anchor) {
-        if (s_wk_anchor > 0 &&
-            (anchor - s_wk_anchor > 1000000 ||
-             s_wk_anchor - anchor > 1000000)) {
+        /* the NEXT window is a rollover; anything else - pattern entry
+           (anchor invalidated), boot, a TSF jump - is a re-entry */
+        bool rollover = s_wk_anchor >= 0 && anchor == s_wk_anchor + 1;
+        if (s_wk_anchor >= 0 && !rollover) {
+            /* 0.74.0 (FS-13): this compared WINDOW indices with
+               1,000,000 (~19 years of windows) and never fired */
             whm_lts();
-            printf("walker: RE-ANCHOR delta %+.1fs (epoch moved - "
-                   "world will rebase)\n",
-                   (double)(anchor - s_wk_anchor) / 1e6);
+            printf("walker: RE-ANCHOR %+lld windows (%+.0f s) - the clock "
+                   "moved, the world rebases\n",
+                   (long long)(anchor - s_wk_anchor),
+                   (double)(anchor - s_wk_anchor) *
+                       ((double)WK_ANCHOR_US / 1e6));
         }
+        /* is an owner audible RIGHT NOW? (any authentic keyframe inside
+           the seize window - heard even while this unit showed other
+           screens). Read before respawn resets the book. */
+        bool heard = s_wko.rx_us > 0 && t >= s_wko.rx_us &&
+                     t - s_wko.rx_us < 3500000;
         s_wk_anchor = anchor;
         s_wk_steps = 0;            /* THE ORDERED EPOCH: settle the
             camera into the new window BEFORE respawn computes its
@@ -3817,15 +3972,34 @@ static void pat_walker(int64_t t)
         s_wk_last_chunk = INT32_MIN;
         memset(s_wkh, 0, sizeof(s_wkh));
         s_wkh_w = 0;
+        if (!rollover && heard) {
+            /* RE-ENTRY WITH A LIVE OWNER (0.74.0, the architecture
+               review's FS-10): the Cold Open crowns strip 0 by local law
+               - right when the whole fleet turns the window together,
+               wrong for ONE unit coming back: its first keyframes
+               outranked the real owner's last claim and every panel
+               adopted its freshly replayed walker - he teleported. Crown
+               nobody: the real owner's next keyframe crowns itself
+               (own_tsf 0 takes any claim); 3.5 s of silence falls back
+               to the geometric seize below. */
+            s_wko.owner = 0xFF;
+            s_wko.burst = 0;
+            whm_lts(); printf("walker: re-entry - listening for the owner\n");
+        }
     }
     uint32_t want = (uint32_t)((t - s_wk_anchor * WK_ANCHOR_US)
                                / WK_TICK_US);
-    if (s_wko.resync) {          /* ownership just arrived: the
-                                     adopted pose IS current - pay no
-                                     step debt from this window */
+    if (s_wko.resync) {          /* a seize or a snap storm: restart
+                                     the silence clock */
         s_wko.resync = 0;
-        s_wk_steps = want;   /* closed-form cam needs no escort */
-        s_wk_replaying = false;
+        /* NO STEP IS EVER SKIPPED (0.74.0, caught by the two-panel
+           harness): this used to jump the counter to 'want' - "pay no
+           step debt". A live unit owes 0 or 1 step, so a seize silently
+           dropped one step of the world: the new owner, and every
+           follower that adopted it, ran one step off the pure timeline,
+           and a panel that re-entered later replayed the TRUE timeline -
+           60 px away. Real debt (a stalled task) is paid by the quiet
+           replay below like any other. */
         s_wko.rx_us = whm_wifi_tsf_now();
     }
     while (s_wk_steps < want) {
@@ -3840,12 +4014,19 @@ static void pat_walker(int64_t t)
            read-only and the wire is silent. */
         bool wk_live = (want - s_wk_steps) <= 3;
         s_wk_replaying = !wk_live;
-        if (s_wk.st == WK_SHIMMY) {        /* cling to the left bezel */
-            s_wk.x = wk_cam(ts) + 2.0f;
-            s_wk.tgt = wk_cam(ts) + (float)n * 64.0f;  /* right edge */
+        /* THE LATE PATH (0.74.0, B-11): an input of this window whose
+           step this sim already took - it arrived after its moment -
+           applies at THIS step. Never in the shadow: there is no shadow
+           here. USER mode still ends 300 steps after the sender's stamp,
+           on every unit at once. */
+        for (int ii = 0; ii < 32; ii++) {
+            if (s_wki[ii].valid && !s_wki[ii].done &&
+                s_wki[ii].anchor == s_wk_anchor &&
+                s_wki[ii].step < s_wk_steps)
+                s_wki[ii].step = s_wk_steps;
         }
-        wk_step(ts, n);
-        wk_cam_sync();                 /* exact to this step */
+        wk_advance_one(ts, n);         /* cling, step, camera: the ONE
+                                          definition the shadow shares */
         if ((s_wk_steps % 32u) == 0u && s_w_n > 1) {
             int w9 = s_or_wr & 7;      /* the ladder's rung */
             wk_oracle_hash(&s_or_h[w9], &s_or_hs[w9]);
@@ -3995,6 +4176,7 @@ static void pat_walker(int64_t t)
         }
         s_wk_steps++;
     }
+    if (s_w_n > 1) wk_cam_belt();     /* a posted type-10, at its step */
 
     float cam = wk_cam(t);
     int ox = (int)lroundf(cam) + (int)s_w_idx * 64;
@@ -4349,10 +4531,24 @@ static void pat_walker(int64_t t)
                 }
                 bool emit = K > 0;
                 if (emit) {
+                /* THE SHADOW SNAPSHOT (0.74.0, FS-7): EVERYTHING
+                   wk_advance_one() can write - the walker, the step
+                   counter, the camera and its progress mark, the scroll
+                   readout, the reward ring, the control block (a 'walk
+                   to <x>' arriving in the shadow first used to clear the
+                   live seek: he stopped ~4 px short), the fire and
+                   hammock anchors. tools/gates/walker_shadow_check.py
+                   proves this list complete against wk_step's writes. */
                 __typeof__(s_wk) save = s_wk;
                 uint32_t sv_steps = s_wk_steps;
                 int32_t sv_chunk = s_wk_last_chunk;
                 double sv_cam = s_cam_acc;
+                uint32_t sv_cam_done = s_cam_done;
+                float sv_scroll = s_wk_scroll;
+                __typeof__(s_wkc) sv_wkc = s_wkc;
+                float sv_fire_x = s_fire_x;
+                bool sv_fire_done = s_fire_done;
+                float sv_ham_ax = s_ham_ax, sv_ham_bx = s_ham_bx;
                 uint8_t sv_seen[sizeof(s_wk_seen)];
                 memcpy(sv_seen, s_wk_seen, sizeof(s_wk_seen));
                 uint8_t sv_wr = s_wk_seen_wr;
@@ -4360,27 +4556,34 @@ static void pat_walker(int64_t t)
                     shadow leakage (triplicated @321/321/320 entries
                     in his log): futures must not write history */
                 for (uint32_t k2 = 0; k2 < K; k2++) {
-                    s_wk_steps++;
-                    s_cam_acc += ((double)WK_TICK_US / 1e6) *
-                                 (double)WK_CAM_SPD *
-                                 (double)s_wk_scroll;
                     int64_t fts = s_wk_anchor * WK_ANCHOR_US +
-                                  (int64_t)s_wk_steps * WK_TICK_US;
-                    wk_step(fts, n);
+                                  (int64_t)(s_wk_steps + 1) * WK_TICK_US;
+                    wk_advance_one(fts, n);   /* the live loop's step */
+                    s_wk_steps++;
                 }
-                float fx = s_wk.x;
-                int8_t fy = (int8_t)lroundf(s_wk.y * 2.0f);
-                uint8_t fst = (uint8_t)s_wk.st;
-                int8_t fdir = (int8_t)s_wk.dir;
-                uint16_t ftm = (uint16_t)s_wk.timer;
-                float ftg = s_wk.tgt;
-                float fvx = s_wk.vx;
-                uint32_t fstep = s_wk_steps;
+                /* THE WHOLE FUTURE POSE (0.74.0, FS-2): 6 of the 14
+                   fields - vy spd sdir phase turn_cd fresh - used to go
+                   out from the PRESENT, read after the restore below:
+                   followers ran the stride K+1 steps old (a different
+                   frame on ~25% of walking steps). And the LABEL is the
+                   live convention: the pose a follower holds mid-step
+                   at counter L is the state after the step at ts(L+1) -
+                   so this state, one past its counter, is labelled
+                   s_wk_steps - 1. */
+                __typeof__(s_wk) fut = s_wk;
+                uint32_t fstep = s_wk_steps - 1;
                 s_wk_shadowing = false;
                 s_wk = save;
                 s_wk_steps = sv_steps;
                 s_wk_last_chunk = sv_chunk;
                 s_cam_acc = sv_cam;
+                s_cam_done = sv_cam_done;
+                s_wk_scroll = sv_scroll;
+                s_wkc = sv_wkc;
+                s_fire_x = sv_fire_x;
+                s_fire_done = sv_fire_done;
+                s_ham_ax = sv_ham_ax;
+                s_ham_bx = sv_ham_bx;
                 memcpy(s_wk_seen, sv_seen, sizeof(s_wk_seen));
                 s_wk_seen_wr = sv_wr;
                 {
@@ -4389,6 +4592,7 @@ static void pat_walker(int64_t t)
                         wkp_ctr = 0;
                         s_wkp_poke = false;
                         whm_sync_wkparams_send(s_wk_anchor,
+                            s_cam_done,         /* increments in cam */
                             (float)s_cam_acc,   /* SEMANTIC: cam
                                                    POSITION now */
                             (uint8_t)s_w_n);
@@ -4396,11 +4600,12 @@ static void pat_walker(int64_t t)
                 }
                 if (!s_wk_replaying) {
                     s_wk_txn++;
-                whm_sync_wkb_send(s_wko.owner, fx, fy, fst, fdir,
-                                  ftm, fstep, ftg, fvx,
-                              s_wk.vy, s_wk.spd, s_wk.sdir,
-                              s_wk.phase, s_wk.turn_cd,
-                              s_wk.fresh);
+                whm_sync_wkb_send(s_wko.owner, fut.x,
+                                  (int8_t)lroundf(fut.y * 2.0f),
+                                  (uint8_t)fut.st, (int8_t)fut.dir,
+                                  (uint16_t)fut.timer, fstep, fut.tgt,
+                                  fut.vx, fut.vy, fut.spd, fut.sdir,
+                                  fut.phase, fut.turn_cd, fut.fresh);
                 }
                 }
             }
@@ -4752,23 +4957,41 @@ void whm_ui_pattern_off(void)
  * advertised. Screens ride the /2 line (33.3ms) to keep sensor-poll
  * cadence sane; motion-critical renderers ride /1. */
 #define FRAME_US 16667LL
+/* ONE CLOCK PER WAIT (0.74.0, the architecture review's FS-3): 'next' was
+   set on TSF and then awaited on "TSF, or uptime while TSF reads 0" - so a
+   Wi-Fi drop compared uptime (~10^9 us) against a TSF deadline (~10^13)
+   and the UI task spun until the link came back, display frozen; and a
+   router reboot (TSF restarts near 0) froze it until the new TSF passed
+   the old deadline - weeks. Now the deadline is awaited on the clock that
+   set it; a change of clock, a clock that runs backwards, or a deadline
+   that uptime says is long gone starts the wait over on the clock of the
+   moment; a wait that wakes a whole frame late renders the CURRENT line,
+   so a stalled unit rejoins the grid instead of drawing the past. */
 static int64_t ui_frame_wait_div(int div)
 {
     int64_t per = FRAME_US * (int64_t)div;
-    int64_t t = whm_wifi_tsf_now();
-    if (t <= 0) t = esp_timer_get_time();     /* solo fallback grid */
-    int64_t next = ((t / per) + 1) * per;
-    int64_t left = next - t;
-    if (left > 3000) {
-        vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 2000) / 1000)));
-    }
     for (;;) {
-        t = whm_wifi_tsf_now();
-        if (t <= 0) t = esp_timer_get_time();
-        if (t >= next) break;
-        esp_rom_delay_us(200);
+        int64_t t = whm_wifi_tsf_now();
+        bool tsf = t > 0;
+        if (!tsf) t = esp_timer_get_time();   /* solo fallback grid */
+        int64_t next = ((t / per) + 1) * per;
+        int64_t left = next - t;
+        int64_t give_up = esp_timer_get_time() + left + 2000;
+        if (left > 3000) {
+            vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 2000) / 1000)));
+        }
+        for (;;) {
+            int64_t t2 = whm_wifi_tsf_now();
+            bool tsf2 = t2 > 0;
+            if (!tsf2) t2 = esp_timer_get_time();
+            if (tsf2 != tsf || t2 < t - per) break;    /* clock changed */
+            if (t2 >= next + per) return (t2 / per) * per;   /* woke late */
+            if (t2 >= next) return next;
+            if (esp_timer_get_time() > give_up) break;  /* clock stalled */
+            esp_rom_delay_us(200);
+        }
+        esp_rom_delay_us(200);       /* a flapping clock can't spin us */
     }
-    return next;
 }
 
 static void ui_resume_screens(void)

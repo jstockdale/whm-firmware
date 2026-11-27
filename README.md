@@ -57,6 +57,7 @@ TSF, TOFU-pins its peers (~15s), and the anchor mints + wraps the fleet key.
     mp3 list|play n|next    # THIS unit (solo); 'mp3 help' for all
     mp3 fleet play <n>      # EVERY unit, sample-synced; this unit conducts
     mp3 fleet next|prev|pause|resume|stop   # the whole show
+    mp3 fleet vol <0-100>   # every unit's volume, one deadline (saved)
     mp3 diag off            # silence the 1Hz [A] ledger
     keys [forget <name>]    # identity + TOFU pin management
     secure [strict on|off]  # the Seal: state-plane enforcement
@@ -119,7 +120,7 @@ golden-hash lock lands with RSK M2.
 | 4 | 172 +16 sealed | Mode-A show session (conductor, epoch, start position, track + sha; STOP / PAUSE flags) |
 | 8 | 52 +16 sealed | Mode-A conductor beacon (epoch, tsf, smoothed phase) |
 | 9 | +16 sealed | walker keyframe (30Hz, owner truth) |
-| 10 | +16 sealed | wkparams (anchor, cam position, scroll Q8) |
+| 10 | +16 sealed | wkparams (anchor, cam position + `step` = the camera increments it holds, scroll Q8); a follower compares at that step and corrects only a gap >1.5 px (0.74.0) |
 | 11 | +16 sealed | walker input |
 | 13 | 88 | IDENT (name + ed25519 + x25519 pks; TOFU) |
 | 14 | 112 | KEYWRAP (fleet key, per-peer X25519 AEAD) |

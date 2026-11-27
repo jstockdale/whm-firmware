@@ -183,6 +183,11 @@ and 0.73.1 never lock - their beacons die at the receive door).
    Both units print "[modeA] show over: the show's clock jumped" within
    a second of rejoining - no long silence, no runaway. Restart the
    show by hand.
+12. Fleet volume (0.74.0): `mp3 fleet vol 30` on Two (any unit, not
+   only the conductor) -> "30 on every unit at one deadline"; both
+   panels print "mp3 vol: 30 (saved)" ~1/3 s later, together; `mp3` on
+   each shows `vol 30`. Reboot one -> still 30. `fleet mp3 fleet vol 50`
+   -> each unit sets 50 once (no second broadcast).
 
 ## T13 - the DJ stream (Mode B, ~15 min) - the 0.73.3 crash fix
 Both panels flashed 0.73.3; use a **44.1 kHz** track (most MP3s are).
@@ -202,6 +207,29 @@ Both panels flashed 0.73.3; use a **44.1 kHz** track (most MP3s are).
    -> Two (now idle) tunes back in.
 6. Kill One's power mid-stream -> Two prints "stream from One ended"
    within ~2 s and goes quiet (never a hang).
+
+## T14 - the walker in lockstep (0.74.0, ~15 min) - Round F1
+Both panels flashed 0.74.0; `walk diag` on both; `fleet pattern walker`.
+1. Stroll 5 min, standing at the bezel: ground, platform edges and
+   houses cross it with no 1-px step and no beat between the panels;
+   the walker's two halves line up whenever he straddles it.
+   PASS: on the panel that is NOT the conductor, zero
+   `walker: ORACLE DIVERGENCE` and `[W] or=` climbing ~1/s; zero
+   `at-step SNAP`, zero `CAM SNAP`, zero `snap storm` on both.
+   (0.73.3 on your router: ORACLE DIVERGENCE every rung, SNAPs of
+   3-12 px, the follower's camera +0.05..-0.8 px off and moving.)
+2. A 10-minute window turn (the [W] `step=` restarts near 0): both
+   respawn him together, no SNAP afterwards.
+3. Re-entry: on Two `screen clock`, wait 30 s, `pattern walker` -> Two
+   prints "re-entry - listening for the owner" and draws the SAME
+   walker as One from its first frame (no teleport, no divergence).
+4. Inputs: `walk jump`, `walk right`, `walk to <x>` from either
+   panel. The sending panel reacts at once (25 ms law); the other
+   joins within your Wi-Fi's delay (up to ~0.3 s), then the two are
+   identical again - at most one SNAP per input, none afterwards.
+5. Router reboot (FS-3, now safe): both displays keep running through
+   the drop; the walker re-anchors ("RE-ANCHOR ... windows") and both
+   panels agree again within seconds. (0.73.3: displays freeze.)
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

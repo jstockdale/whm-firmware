@@ -38,7 +38,7 @@ void        whm_ui_nye_join(const char *from, const char *tz,
                             int year, int64_t start_tsf);
 void        whm_ui_fw_test(int mode, int fast);
 void        whm_ui_fw_sparkle(int secs);
-void        whm_ui_cam_set(float c);
+void        whm_ui_cam_set(int64_t anchor, uint32_t step, float c);
 void        whm_ui_oracle_rx(uint32_t step, uint8_t a8,
                              uint64_t h, uint16_t hs);
 void        whm_ui_scroll_q8(uint8_t *now8, uint8_t *tgt8);

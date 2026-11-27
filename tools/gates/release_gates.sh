@@ -19,6 +19,44 @@ g() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; R=1; fi; }
 g "version $V in binary (version.txt sole source)" \
   '[ "$(strings build/whm_bringup.bin | grep -c "^$V\$")" -ge 1 ]'
 
+# ---- 0.74.0: the walker in lockstep (Round F1) -------------------------
+# behavioural - run against 0.73.3 and failed there:
+g "WALKER: frame wait survives clock loss; two real panels draw in lockstep" \
+  'sh tools/walker/run_walker_harness.sh main 400 > "$SP/walker.txt" 2>&1'
+g "FS-7: the shadow sim restores everything it can write" \
+  'python3 -I tools/gates/walker_shadow_check.py > "$SP/shadow.txt" 2>&1'
+# structural - the cure is present where the behaviour lives:
+g "FS-1/FS-2: one step definition; the whole future pose on the wire" \
+  'grep -q "wk_advance_one(fts, n);   /\* the live loop" main/ui.c && grep -q "uint32_t fstep = s_wk_steps - 1;" main/ui.c && grep -q "fut.vx, fut.vy, fut.spd, fut.sdir," main/ui.c'
+g "CAM BELT: posted by rx, compared at its step by the render task" \
+  'grep -q "whm_ui_cam_set(a10, s10, c10);" main/sync.c && grep -q "if (s_w_n > 1) wk_cam_belt();" main/ui.c && ! grep -q "s_cam_acc = (double)c;" main/ui.c && grep -q "s_cam_done,         /\* increments in cam \*/" main/ui.c'
+g "FS-3: one clock per frame wait; no stranded fleet deadline" 'python3 -I - <<PY
+import sys
+s = open("main/ui.c").read()
+f = s[s.index("static int64_t ui_frame_wait_div(int div)"):]; f = f[:f.index("\n}\n")]
+q = open("main/sync.c").read()
+ok = ("if (tsf2 != tsf || t2 < t - per) break;" in f and "give_up" in f
+      and "return (t2 / per) * per;" in f
+      and "if (s_fq[i].at > now + 30000000LL) {" in q)
+sys.exit(0 if ok else 1)
+PY'
+g "SEIZE: no step of the world is ever skipped" \
+  '! grep -q "s_wk_steps = want;" main/ui.c'
+g "RESPAWN: the whole walker, fire, hammock and control block" 'python3 -I - <<PY
+import sys
+s = open("main/ui.c").read()
+f = s[s.index("static void wk_respawn(int64_t t, uint8_t n)"):]; f = f[:f.index("\n}\n")]
+ok = all(x in f for x in ("memset(&s_wk, 0, sizeof(s_wk));", "s_fire_done = false;",
+                          "s_ham_ax = s_ham_bx = 0.0f;", "memset(&s_wkc, 0, sizeof(s_wkc));"))
+sys.exit(0 if ok else 1)
+PY'
+g "B-11: inputs keep their window; the render task re-stamps the late" \
+  'grep -q "s_wki\[ii\].anchor != s_wk_anchor" main/ui.c && grep -q "s_wkc.until = s_wki\[ii\].stamp + 300;" main/ui.c && grep -q "s_wki\[ii\].step < s_wk_steps)" main/ui.c'
+g "FS-10/FS-13: re-entry listens first; RE-ANCHOR can fire" \
+  'grep -q "re-entry - listening for the owner" main/ui.c && grep -q "bool rollover = s_wk_anchor >= 0 && anchor == s_wk_anchor + 1;" main/ui.c'
+g "MP3 FLEET VOL: one signed line, the broadcast copy sets locally" \
+  'grep -q "if (!strcmp(fv, \"vol\")) return mp3_fleet_vol(" main/console.c && grep -q "if (bcast) {" main/console.c && grep -aq "mp3 fleet vol <0-100>" build/whm_bringup.bin'
+
 # ---- 0.73.3: the DJ crash and the adversarial review -------------------
 # behavioural - each run against the code it cures and failed there:
 g "STACK: mp3, DJ and console tasks fit with 1 KB (compiled code)" \

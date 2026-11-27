@@ -661,6 +661,7 @@ static void mp3_usage(void)
 "    mp3 fleet pause         pause every unit (the spot is remembered)\n"
 "    mp3 fleet resume        resume every unit from that spot\n"
 "    mp3 fleet stop          stop every unit (solo ones too)\n"
+"    mp3 fleet vol <0-100>   set every unit's volume (each saves it)\n"
 "    mp3 fleet [status]      conductor, sync error, servo, beacons\n"
 "  NOTES:\n"
 "    'fleet mp3 play|next|prev' = 'mp3 fleet ...': the sender conducts.\n"
@@ -839,6 +840,45 @@ static bool mp3_bcast_is_show(int argc, char **argv)
     return false;                         /* stop, vol, list, ... */
 }
 
+/* 'mp3 fleet vol <n>' (0.74.0, the owner's ask): every unit's volume, at
+   one deadline. Rides the signed fleet line as the solo verb - 'mp3 vol
+   n' - so every firmware that knows 'mp3 vol' obeys it, the sender
+   included (the send self-defers). Volume is per unit and not part of
+   the show, so any unit may issue it, as any unit may conduct. A copy
+   that arrived as a broadcast ('fleet mp3 fleet vol n') reaches every
+   unit already: it sets this one only, never re-broadcasts (N x N). */
+static int __attribute__((noinline)) mp3_fleet_vol(const char *arg,
+                                                   bool bcast)
+{
+    int vv;
+    if (!arg || !mp3_track_arg(arg, &vv) || vv > 100) {
+        printf("mp3 fleet vol <0-100>  (this unit: %u)\n",
+               (unsigned)whm_mp3_vol());
+        return arg ? 1 : 0;
+    }
+    if (bcast) {
+        whm_mp3_set_vol((uint8_t)vv);
+        printf("mp3 vol: %d (saved)\n", vv);
+        return 0;
+    }
+    char line[16] = "mp3 vol ";          /* digits by hand: no printf
+                                            engine on this stack */
+    char *p = line + 8;
+    if (vv >= 100) *p++ = '1';
+    if (vv >= 10) *p++ = (char)('0' + (vv / 10) % 10);
+    *p++ = (char)('0' + vv % 10);
+    *p = 0;
+    if (whm_sync_fleet_send_to(NULL, line) != ESP_OK) {
+        whm_mp3_set_vol((uint8_t)vv);
+        printf("mp3 fleet vol: fleet send failed (sync off?) - set on this "
+               "unit only: %d\n", vv);
+        return 1;
+    }
+    printf("mp3 fleet vol: %d on every unit at one deadline (each saves "
+           "it)\n", vv);
+    return 0;
+}
+
 static int cmd_mp3(int argc, char **argv)
 {
     const char *v = argc >= 2 ? argv[1] : "status";
@@ -895,6 +935,8 @@ static int cmd_mp3(int argc, char **argv)
             !strcmp(fv, "stop")) {
             return mp3_fleet_verb(fv, -1);
         }
+        if (!strcmp(fv, "vol")) return mp3_fleet_vol(argc >= 4 ? argv[3]
+                                                               : NULL, bc);
         printf("mp3 fleet: unknown '%s'\n", fv);
         mp3_usage();
         return 1;
@@ -1944,7 +1986,7 @@ static const cmd_ent_t k_cmds[] = {
                                                       "SSH server (pubkey-only, :22) status + keys", cmd_ssh_row },
     { "ble",        "ble [pair [secs]|off]",          "wh-link BLE (pair window/status)", cmd_ble },
     { "life",       "life [pal|next|reset]",          "game-of-life colors",           cmd_life },
-    { "mp3",        "mp3 [list|play n|next|prev|pause|stop|vol n|fleet play n|fleet next|fleet stop|help]",
+    { "mp3",        "mp3 [list|play n|next|prev|pause|stop|vol n|fleet play n|fleet next|fleet stop|fleet vol n|help]",
                                                       "music; 'mp3 help': solo vs fleet show", cmd_mp3 },
     { "timer",      "timer [start|stop|pause|reset|set|default]",
                                                       "countdown; beeps + grabs screen", cmd_timer },

@@ -1,0 +1,190 @@
+/* Per-panel stand-ins for everything main/ui.c's walker path calls outside
+ * ui.c. Compiled once per panel (-DUNIT=0/1); every definition is named
+ * u<UNIT>_<symbol>, matching the renamed references in that panel's copy
+ * of ui.c. Signatures are checked against the firmware's own headers. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/time.h>
+#include <time.h>
+#include "esp_err.h"
+#include "ui.h"
+#include "sync.h"
+#include "settings.h"
+#include "wifi_tsf.h"
+#include "display_hal.h"
+#include "gfx5x7.h"
+#include "hx.h"
+
+#define CAT_(a, b, c) a##b##_##c
+#define CAT(a, b, c) CAT_(a, b, c)
+#define F(name) CAT(u, UNIT, name)
+/* the stub must have the firmware's exact type */
+#define CHECK(name) _Static_assert(__builtin_types_compatible_p( \
+        __typeof__(&F(name)), __typeof__(&name)), #name " signature")
+
+/* ---- clocks ------------------------------------------------------- */
+int64_t F(whm_wifi_tsf_now)(void) { return hx_tsf(UNIT); }
+CHECK(whm_wifi_tsf_now);
+int64_t F(esp_timer_get_time)(void) { return hx_uptime(UNIT); }
+int F(gettimeofday)(struct timeval *tv, void *tz)
+{
+    (void)tz;
+    int64_t w = hx_wall_us(UNIT);
+    tv->tv_sec = (time_t)(w / 1000000);
+    tv->tv_usec = (suseconds_t)(w % 1000000);
+    return 0;
+}
+time_t F(time)(time_t *t)
+{
+    time_t s = (time_t)(hx_wall_us(UNIT) / 1000000);
+    if (t) *t = s;
+    return s;
+}
+void F(esp_rom_delay_us)(uint32_t us) { hx_delay(UNIT, (int64_t)us); }
+void F(vTaskDelay)(uint32_t t) { hx_delay(UNIT, (int64_t)t * 10000); }
+uint32_t F(esp_random)(void) { return 0x12345678u; }
+void F(whm_lts)(void) { }
+CHECK(whm_lts);
+
+/* ---- console: every line the panel prints goes to the driver -------- */
+int F(printf)(const char *fmt, ...)
+{
+    static char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    hx_log(UNIT, buf);
+    return n;
+}
+int F(puts)(const char *s) { hx_log(UNIT, s); return 1; }
+int F(putchar)(int c) { char b[2] = { (char)c, 0 }; hx_log(UNIT, b); return c; }
+
+/* ---- display: pixels into the driver's framebuffer ------------------ */
+void F(whm_display_set_pixel)(uint16_t x, uint16_t y, uint8_t r, uint8_t g,
+                              uint8_t b)
+{
+    hx_pixel(UNIT, x, y, r, g, b);
+}
+CHECK(whm_display_set_pixel);
+void F(whm_display_clear)(void) { }
+CHECK(whm_display_clear);
+void F(whm_display_fill)(uint8_t r, uint8_t g, uint8_t b)
+{
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) hx_pixel(UNIT, x, y, r, g, b);
+}
+CHECK(whm_display_fill);
+void F(whm_display_fill_rect)(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                              uint8_t r, uint8_t g, uint8_t b)
+{
+    for (int j = y; j < y + h; j++)
+        for (int i = x; i < x + w; i++) hx_pixel(UNIT, i, j, r, g, b);
+}
+CHECK(whm_display_fill_rect);
+void F(whm_display_flip)(void) { }
+CHECK(whm_display_flip);
+uint16_t F(whm_display_width)(void) { return 64; }
+CHECK(whm_display_width);
+uint16_t F(whm_display_height)(void) { return 64; }
+CHECK(whm_display_height);
+void F(gfx_set_clip)(uint16_t x0, uint16_t x1) { (void)x0; (void)x1; }
+CHECK(gfx_set_clip);
+void F(gfx_clear_clip)(void) { }
+CHECK(gfx_clear_clip);
+void F(gfx_text)(int16_t x, uint16_t y, const char *s, uint8_t scale,
+                 uint8_t r, uint8_t g, uint8_t b)
+{
+    (void)x; (void)y; (void)s; (void)scale; (void)r; (void)g; (void)b;
+}
+CHECK(gfx_text);
+uint16_t F(gfx_text_width)(const char *s, uint8_t scale)
+{
+    return (uint16_t)(strlen(s) * 6u * scale);
+}
+CHECK(gfx_text_width);
+
+/* ---- settings: nothing stored - every key reads as absent ---------- */
+esp_err_t F(whm_settings_get_u8)(const char *k, uint8_t *o)
+{ (void)k; (void)o; return ESP_ERR_NOT_FOUND; }
+CHECK(whm_settings_get_u8);
+esp_err_t F(whm_settings_get_u32)(const char *k, uint32_t *o)
+{ (void)k; (void)o; return ESP_ERR_NOT_FOUND; }
+CHECK(whm_settings_get_u32);
+esp_err_t F(whm_settings_get_str)(const char *k, char *o, size_t n)
+{ (void)k; (void)o; (void)n; return ESP_ERR_NOT_FOUND; }
+CHECK(whm_settings_get_str);
+esp_err_t F(whm_settings_set_u8)(const char *k, uint8_t v)
+{ (void)k; (void)v; return ESP_OK; }
+CHECK(whm_settings_set_u8);
+esp_err_t F(whm_settings_set_u32)(const char *k, uint32_t v)
+{ (void)k; (void)v; return ESP_OK; }
+CHECK(whm_settings_set_u32);
+
+/* ---- the fleet: what sync.c would put on the wire ------------------ */
+bool F(whm_sync_is_conductor)(void) { return hx_is_conductor(UNIT) != 0; }
+CHECK(whm_sync_is_conductor);
+uint32_t F(whm_sync_lead_ms)(void) { return 333; }
+CHECK(whm_sync_lead_ms);
+void F(whm_sync_lat_apply)(void) { }
+CHECK(whm_sync_lat_apply);
+esp_err_t F(whm_sync_dayclock_send)(uint8_t f, uint16_t m)
+{ (void)f; (void)m; return ESP_OK; }
+CHECK(whm_sync_dayclock_send);
+
+esp_err_t F(whm_sync_wkb_send)(uint8_t owner, float x, int8_t y, uint8_t st,
+                               int8_t dir, uint16_t timer, uint32_t step,
+                               float tgt, float vx, float vy, float spd,
+                               int8_t sdir, uint8_t phase, uint8_t turn_cd,
+                               uint8_t fresh)
+{
+    hx_kf_t k = { owner, x, y, st, dir, timer, step, hx_tsf(UNIT), tgt, vx,
+                  vy, spd, sdir, phase, turn_cd, fresh };
+    hx_net_send(UNIT, 9, &k, (int)sizeof(k));
+    return ESP_OK;
+}
+CHECK(whm_sync_wkb_send);
+
+#if CAM_V2          /* 0.74.0: the camera mark travels with the camera */
+esp_err_t F(whm_sync_wkparams_send)(int64_t anchor, uint32_t cam_step,
+                                    float cam, uint8_t strips)
+{
+    (void)strips;
+    hx_cam_t c = { anchor, cam_step, cam };
+    hx_net_send(UNIT, 10, &c, (int)sizeof(c));
+    return ESP_OK;
+}
+#else               /* 0.73.x: step = the walker's counter at send */
+extern uint32_t F(whm_ui_walk_step)(void);
+esp_err_t F(whm_sync_wkparams_send)(int64_t anchor, float cam,
+                                    uint8_t strips)
+{
+    (void)strips;
+    hx_cam_t c = { anchor, F(whm_ui_walk_step)(), cam };
+    hx_net_send(UNIT, 10, &c, (int)sizeof(c));
+    return ESP_OK;
+}
+#endif
+CHECK(whm_sync_wkparams_send);
+
+esp_err_t F(whm_sync_oracle_send)(uint8_t a8, uint32_t step, uint64_t h,
+                                  uint16_t hs)
+{
+    hx_or_t o = { a8, step, h, hs };
+    hx_net_send(UNIT, 16, &o, (int)sizeof(o));
+    return ESP_OK;
+}
+CHECK(whm_sync_oracle_send);
+
+extern void F(whm_ui_walk_input_rx)(uint8_t act, uint32_t exec_step,
+                                    float arg);
+esp_err_t F(whm_sync_walk_input_send)(uint8_t act, uint32_t exec_step,
+                                      float arg)
+{
+    hx_in_t in = { act, exec_step, arg };
+    hx_net_send(UNIT, 11, &in, (int)sizeof(in));
+    F(whm_ui_walk_input_rx)(act, exec_step, arg);    /* self-apply */
+    return ESP_OK;
+}
+CHECK(whm_sync_walk_input_send);

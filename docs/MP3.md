@@ -1,6 +1,6 @@
 # MP3 playback and the fleet SHOW (Mode A v4) – spec of record
 
-fleet 0.73.3 · 2026-11-27 · owner: John Stockdale
+fleet 0.74.0 · 2026-11-27 · owner: John Stockdale
 
 ## 1. The model (one sentence each)
 
@@ -21,6 +21,13 @@ fleet 0.73.3 · 2026-11-27 · owner: John Stockdale
   for everyone.
 - Panel gestures on the music screen (tap-2 = pause/resume, hold = next)
   act on the show when the unit is in one, solo otherwise.
+- **Fleet volume** (0.74.0): `mp3 fleet vol <0-100>` sets every unit's
+  volume at one deadline – the signed fleet line `mp3 vol <n>`, the
+  sender included; each unit saves it. Volume is per unit and not part
+  of the show, so any unit may issue it, as any unit may conduct. A copy
+  that arrives as a broadcast (`fleet mp3 fleet vol <n>`) sets that unit
+  only and never re-broadcasts. With sync off it sets this unit and says
+  so. `fleet mp3 vol <n>` (the generic executor) still works the same way.
 
 `mp3 help` prints the full grammar. `mp3 fleet 3` (the pre-0.73 numeric
 form) still works.

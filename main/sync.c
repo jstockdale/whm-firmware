@@ -916,9 +916,14 @@ static void recv_task(void *arg)
             if (!seal_rx(rbuf, n, (int)sizeof(whm_wkp_t),
                          "wkparams")) continue;
             float c10;
-            memcpy(&c10, rbuf + 16, 4);    /* cam POSITION (owner
-                                              authoritative snap) */
-            whm_ui_cam_set(c10);
+            int64_t a10;
+            uint32_t s10;
+            memcpy(&a10, rbuf + 8, 8);     /* the owner's window */
+            memcpy(&c10, rbuf + 16, 4);    /* cam POSITION (owner) */
+            memcpy(&s10, rbuf + 24, 4);    /* ...after s10 increments */
+            /* posted, never applied here (0.74.0): the render task
+               compares it at its step - see whm_ui_cam_set */
+            whm_ui_cam_set(a10, s10, c10);
             continue;
         }
         if (rbuf[5] == 33 &&
@@ -1621,8 +1626,22 @@ static bool pop_due_ex(char *out, size_t olen, char *origin,
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) now = esp_timer_get_time();
     bool got = false;
+    char lost[48] = "";
     portENTER_CRITICAL(&s_fq_mux);
     for (uint8_t i = 0; i < s_fq_n; i++) {
+        if (s_fq[i].at > now + 30000000LL) {
+            /* STRANDED (0.74.0, with FS-3): a deadline set on a clock
+               this unit no longer reads - TSF lost, or a router reboot
+               restarted it near 0 - would wait for weeks, and four of
+               them filled the queue: every later fleet line silently
+               refused. Leads are <= 1 s; nothing legitimate is 30 s
+               out. Dropped, and said so below. */
+            strlcpy(lost, s_fq[i].line, sizeof(lost));
+            for (uint8_t j = i + 1; j < s_fq_n; j++) s_fq[j - 1] = s_fq[j];
+            s_fq_n--;
+            i--;
+            continue;
+        }
         if (s_fq[i].at <= now) {
             s_fq_last_at = s_fq[i].at;
             strlcpy(out, s_fq[i].line, olen);
@@ -1635,6 +1654,11 @@ static bool pop_due_ex(char *out, size_t olen, char *origin,
         }
     }
     portEXIT_CRITICAL(&s_fq_mux);
+    if (lost[0]) {
+        whm_lts();
+        printf("fleet: dropped '%s' - its deadline was set on a clock this "
+               "unit no longer has (TSF lost or restarted)\n", lost);
+    }
     return got;
 }
 
@@ -1754,14 +1778,18 @@ esp_err_t whm_sync_walk_input_send(uint8_t act, uint32_t exec_step,
  * (every ~5 s from the owner + poked on a new subscriber), never
  * baked into keyframes. 24 bytes packed LE. */_Static_assert(sizeof(whm_wkp_t) == 28, "wkp wire");
 
-esp_err_t whm_sync_wkparams_send(int64_t anchor, float cam_speed,
-                                 uint8_t strips)
+esp_err_t whm_sync_wkparams_send(int64_t anchor, uint32_t cam_step,
+                                 float cam, uint8_t strips)
 {
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
+    /* 'step' (0.74.0) = the camera increments summed into 'cam' - not
+       the walker's step counter, which runs one ahead of it: the
+       receiver compares its own camera at exactly this mark. The monitor
+       only orders by it - unchanged for it. */
     whm_wkp_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                     .type = 10, .anchor = anchor,
-                    .step = whm_ui_walk_step(),
-                    .cam_speed = cam_speed, .wver = 2,
+                    .step = cam_step,
+                    .cam_speed = cam, .wver = 2,
                     .strips = strips };
     {   /* rsv2 -> SCROLL Q8 (additive, letter 9): now | tgt<<8.
            Receivers integrate the shared ramp between snaps -
