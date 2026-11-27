@@ -111,6 +111,12 @@ void F(cJSON_Delete)(cJSON *c)
 }
 int F(cJSON_IsArray)(const cJSON *c) { return c && c->type == cJSON_Array; }
 int F(cJSON_IsNumber)(const cJSON *c) { return c && c->type == cJSON_Number; }
+int F(cJSON_GetArraySize)(const cJSON *a)
+{
+    int n = 0;
+    for (const cJSON *c = a ? a->child : NULL; c; c = c->next) n++;
+    return n;
+}
 cJSON *F(cJSON_GetObjectItem)(const cJSON *o, const char *k)
 {
     if (!o || o->type != cJSON_Object) return NULL;

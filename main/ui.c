@@ -26,6 +26,7 @@
  */
 #include "ui.h"
 #include "whm_media.h"
+#include "whm_defer.h"
 #include "esp_console.h"
 
 #include <string.h>
@@ -296,10 +297,17 @@ static struct { uint32_t step; float x; int8_t yq1;
                 uint8_t valid; } s_wkf[WKF_N];
 static uint32_t s_wkf_ok, s_wkf_snap, s_wkf_stale;
 static uint32_t s_wk_txn, s_wk_rxn, s_wk_wm, s_wk_ms;  /* wire tallies for [W] */
+static uint32_t s_ln_late, s_ln_late_max, s_ln_lost;  /* FS-5 flip tallies for
+                                                         [W] (ui_line_wait) */
+static uint32_t s_ln_draw_max;   /* the longest draw since the last [W] line */
 static struct { uint32_t step; uint8_t from, to; } s_wkh[8];
 static uint8_t s_wkh_w;
 static bool s_wk_shadowing;      /* shadow steps: no trace writes */
 static bool s_wk_pure;
+/* the owner's asks, armed by a fleet input (0.74.2): bit0 'walk ride' (the
+   next step he walks on the ground), bit1 'walk base' (the next top-level
+   edge with clear air below - he heads up to find one). World state. */
+static uint8_t s_wk_egg;
 static volatile bool s_wk_replaying;
 static volatile bool s_walk_diag = true;
 void whm_ui_hud(bool on) { s_hud = on; }     /* 1Hz [W] ledger */
@@ -363,8 +371,10 @@ enum { WK_WALK, WK_CLIMB, WK_LADDER, WK_SLIDE, WK_FALL, WK_IDLE,
        WK_SHIMMY, WK_POP,
        WK_BASE,
        WK_GOFIRE, WK_FIREB, WK_FIRES, WK_FIRED,  /* Robin: campfire */
-       WK_GOHAM, WK_HAMS, WK_HAMI, WK_HAMD };    /* Robin: hammock,
+       WK_GOHAM, WK_HAMS, WK_HAMI, WK_HAMD,     /* Robin: hammock,
                                                     machine staged */
+       WK_RIDE };                                /* 0.74.2 (hidden) */
+#define WK_NSTATES 25
 static float s_fire_x; static bool s_fire_done;
 static float s_ham_ax, s_ham_bx;            /* CANOPY: the owner's sport, 64px */                      /* bezel-wrap ritual */
 
@@ -715,6 +725,7 @@ static float wk_scout(float x, int8_t dir)
 
 
 static float wk_daylight_at(int64_t t);   /* defined below */
+static float wk_synth_at(int64_t t);      /* defined below */
 
 /* CANOPY eligibility - both pure f(chunk geometry) */
 static bool wk_base_top(int fy)
@@ -1136,6 +1147,7 @@ typedef struct __attribute__((packed)) {
     uint32_t scr_step;
     float fire_x, ham_ax, ham_bx;
     uint8_t fire_done, fw_hold, pure, seen_wr;
+    uint8_t egg;                 /* s_wk_egg (0.74.2) */
     uint16_t n_in;               /* inputs applied this window */
     float spd_user;              /* the speed the user set (act 6) */
     __typeof__(s_wks) wks;       /* the running show (FS-8) */
@@ -1163,6 +1175,7 @@ static void wk_world_save(wk_world_t *w)
     w->fw_hold = s_fw_hold ? 1 : 0;
     w->pure = s_wk_pure ? 1 : 0;
     w->seen_wr = s_wk_seen_wr;
+    w->egg = s_wk_egg;
     w->n_in = s_wk_n_in;
     w->spd_user = s_spd_user;
     w->wks = s_wks;
@@ -1189,6 +1202,7 @@ static void wk_world_load(const wk_world_t *w)
     s_fw_hold = w->fw_hold != 0;
     s_wk_pure = w->pure != 0;
     s_wk_seen_wr = w->seen_wr;
+    s_wk_egg = w->egg;
     s_wk_n_in = w->n_in;
     s_spd_user = w->spd_user;
     s_wks = w->wks;
@@ -1465,6 +1479,16 @@ static void wk_step(int64_t t, uint8_t n)
             continue;
         }
         if (a == 8) { s_wk_pure = s_wki[ii].arg != 0.0f; continue; }
+        /* the owner's asks (0.74.2): one ask, one ride (or one door) -
+           an ask that comes while he is already at it is the same ask */
+        if (a == 9) {                                /* walk ride */
+            if (s_wk.st != WK_RIDE) s_wk_egg |= 1;
+            continue;
+        }
+        if (a == 10) {                               /* walk base */
+            if (s_wk.st != WK_BASE) s_wk_egg |= 2;
+            continue;
+        }
         if (a == 7) continue;        /* a test show: the schedule holds it
                                         (wk_inputs_drain), the step only
                                         counts it - and a late one still
@@ -1565,15 +1589,16 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.tgt = (float)sl->ybot;
             break;
         }
-        if (lu && (r % 100) <
-            (uint32_t)(wk_reward_fun(0x40000000 ^ lu->x) * 60.0f)) {
+        bool up_ask = (s_wk_egg & 2) != 0;  /* 'walk base': up we go */
+        if (lu && (up_ask || (r % 100) <
+            (uint32_t)(wk_reward_fun(0x40000000 ^ lu->x) * 60.0f))) {
             wk_mark(0x40000000 ^ lu->x);
             s_wk.st = WK_LADDER;
             s_wk.tgt = (float)lu->ytop;
             s_wk.fresh = 1;
             break;
         }
-        if (ld && (r % 100) <
+        if (ld && !up_ask && (r % 100) <
             (uint32_t)(wk_reward_fun(0x40000000 ^ ld->x) * 30.0f)) {
             wk_mark(0x40000000 ^ ld->x);
             s_wk.st = WK_LADDER;
@@ -1591,7 +1616,8 @@ static void wk_step(int64_t t, uint8_t n)
                     c->p[k].y < fy) {
                     int dh = fy - c->p[k].y;
                     float rw = wk_reward_plat(id + d, k);
-                    uint32_t gate = (uint32_t)(rw * 90.0f) + 8;
+                    uint32_t gate = up_ask ? 100u
+                                           : (uint32_t)(rw * 90.0f) + 8;
                     if (dh <= 9 && (wk_rnd(0xB1u ^
                             (uint32_t)((id + d) * 8 + k)) % 100)
                             < gate) {
@@ -1630,12 +1656,16 @@ static void wk_step(int64_t t, uint8_t n)
                 s_wk.vy = -1.5f;
                 s_wk.vx = (float)s_wk.dir *
                           ((float)hg + 2.0f) / 15.0f;
-            } else if (fy <= WK_GROUND - 26 && wk_base_top(fy) &&
+            } else if (fy <= WK_GROUND - 26 &&
                        wk_base_clear(s_wk.x, fy, s_wk.dir) &&
-                       (wk_rnd(0xD1u) % 12) == 0) {
+                       (up_ask || (wk_base_top(fy) &&
+                                   (wk_rnd(0xD1u) % 12) == 0))) {
                 /* THE CANOPY: top level + clear air below - once
                    in a while (stateless rarity, no cooldown byte
-                   to leak) he commits to the door. */
+                   to leak) he commits to the door. 'walk base'
+                   (0.74.2) commits him at the first high edge with
+                   clear air below, top level or not. */
+                s_wk_egg &= (uint8_t)~2u;
                 s_wk.st = WK_BASE;
                 s_wk.phase = 0;
                 s_wk.timer = 0;
@@ -1658,6 +1688,20 @@ static void wk_step(int64_t t, uint8_t n)
         if (fabsf(off) > 60.0f && away && !s_wk.turn_cd) {
             s_wk.dir = off > 0 ? -1 : 1;   /* leash, once, latched */
             s_wk.turn_cd = 50;
+        } else if (fy >= WK_GROUND &&
+                   ((s_wk_egg & 1) ||
+                    (!s_wk.turn_cd && !s_wk_pure && r % 2400 == 41 &&
+                     wk_synth_at(t) > 0.5f))) {
+            /* THE NIGHT RIDE (0.74.2, the owner's egg): now and then
+               under the synth sky - about every 15 minutes of it -
+               or when 'walk ride' asked, he hops on his little cycle
+               and tears around the glass. Pure f(state, rnd, t). */
+            s_wk_egg &= (uint8_t)~1u;
+            s_wk.st = WK_RIDE;
+            s_wk.timer = 300;              /* 10 s in the saddle */
+            s_wk.phase = 0;
+            s_wk.vx = (float)s_wk.dir * 0.3f;
+            s_wk.vy = 0;
         } else if (fy >= WK_GROUND && !s_wk.turn_cd &&
                    r % 2600 == 3) {        /* the camping ritual */
             s_wk.tgt = center + 26.0f;
@@ -2029,6 +2073,45 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.st = WK_WALK;
         }
         break;
+    case WK_RIDE: {
+        /* throttle up to a cruise, a sharp turn at the edge of the
+           fleet's glass, a hop over any gap in the road; the last
+           second he coasts, then the kickstand and a breath */
+        float v = fabsf(s_wk.vx);
+        if (s_wk.timer > 30) { v += 0.08f; if (v > 1.9f) v = 1.9f; }
+        else v *= 0.92f;
+        s_wk.phase++;
+        bool air = s_wk.y < (float)WK_GROUND || s_wk.vy != 0.0f;
+        if (air) {
+            s_wk.vy += 0.2f;
+            s_wk.y += s_wk.vy;
+            if (s_wk.y >= (float)WK_GROUND) {
+                s_wk.y = WK_GROUND;
+                s_wk.vy = 0;
+                if (wk_in_open_gap(s_wk.x))     /* rim rescue */
+                    s_wk.x += (float)s_wk.dir * 4.0f;
+            }
+        } else if (wk_in_open_gap(s_wk.x + (float)s_wk.dir *
+                                  (v * 6.0f + 2.0f))) {
+            s_wk.vy = -1.6f;                     /* the jump */
+        }
+        float off3 = s_wk.x - center;
+        if ((off3 > 56.0f && s_wk.dir > 0) ||
+            (off3 < -56.0f && s_wk.dir < 0)) {
+            s_wk.dir = (int8_t)-s_wk.dir;        /* the turn */
+            v *= 0.35f;
+        }
+        s_wk.vx = (float)s_wk.dir * v;
+        s_wk.x += s_wk.vx;
+        if (s_wk.timer) s_wk.timer--;
+        if (!s_wk.timer && !air) {
+            s_wk.st = WK_IDLE;                   /* the kickstand */
+            s_wk.timer = 30;
+            s_wk.vx = 0;
+            s_wk.turn_cd = 60;
+        }
+        break;
+    }
     }
     WK_ST_TRACE();
 }
@@ -3710,7 +3793,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
     uint8_t sg = (uint8_t)(0 + f * 42.0f);
     uint8_t sb = (uint8_t)(2 + f * 100.0f);
     if (sw > 0.0f) {                       /* purple night, pink low */
-        /* THE WHOLE GLASS (0.74.1, the owner's page dots): this branch
+        /* THE WHOLE GLASS (0.74.2, the owner's page dots): this branch
            painted only the sky above the horizon, so the rows under the
            ground kept whatever the last SCREEN drew - its page dots rode
            over the walker from 03:00 to 05:00. Fill first, as the plain
@@ -4596,14 +4679,15 @@ static void wk_sprite(int lx, int y, int64_t t)
     uint8_t sr, sg, sb;
     hsv_rgb((uint16_t)((t / 90000) % 360), 230, 255, &sr, &sg, &sb);
     int squat = (s_wk.st == WK_CROUCH || s_wk.st == WK_LAND ||
-                 s_wk.st == WK_FIREB) ? 2
+                 s_wk.st == WK_FIREB || s_wk.st == WK_RIDE) ? 2
               : (s_wk.st == WK_SIT || s_wk.st == WK_SETUP ||
                  s_wk.st == WK_PACK || s_wk.st == WK_FIRES ||
                  s_wk.st == WK_FIRED) ? 3 : 0;
     for (int dy2 = -11 + squat; dy2 <= -9 + squat; dy2++)
         for (int dx2 = -1; dx2 <= 1; dx2++)
             wk_px(lx + dx2, y + dy2, br, bg, bb);
-    int scarf_stream = (s_wk.st == WK_JUMP) ? 2 : 0;
+    int scarf_stream = (s_wk.st == WK_JUMP ||
+                        (s_wk.st == WK_RIDE && fabsf(s_wk.vx) > 0.8f)) ? 2 : 0;
     if (s_wk_alt_scarf) { sr = 22; sg = 148; sb = 138; }
     wk_px(lx, y - 8 + squat, sr, sg, sb);
     wk_px(lx - s_wk.dir, y - 8 + squat, sr, sg, sb);
@@ -4707,6 +4791,47 @@ static void wk_sprite(int lx, int y, int64_t t)
                       cr9, cg9, cb9);
             }
         }
+    } else if (s_wk.st == WK_RIDE) {
+        /* THE NIGHT RIDE: a little cycle - two wheels, a rainbow-lit
+           frame, a headlight - and behind it a light trail in every
+           colour, as long as he is fast. Pure f(pose, t). */
+        int8_t d = s_wk.dir;
+        float sp = fabsf(s_wk.vx);
+        int L = (int)(sp * 9.0f);
+        if (L > 18) L = 18;
+        for (int i = 0; i < L; i++) {             /* the light trail */
+            uint8_t cr9, cg9, cb9;
+            uint8_t v9 = (uint8_t)(255 - (i * 200) / (L ? L : 1));
+            hsv_rgb((uint16_t)(((t / 12000) + (uint32_t)i * 20) % 360), 255,
+                    v9, &cr9, &cg9, &cb9);
+            wk_px(lx - (5 + i) * d, y - 2, cr9, cg9, cb9);
+            if (i < L / 2)
+                wk_px(lx - (5 + i) * d, y - 3, cr9 / 3, cg9 / 3, cb9 / 3);
+        }
+        const int wx[2] = { lx - 3 * d, lx + 3 * d };
+        for (int w = 0; w < 2; w++) {             /* wheels: tyre + hub */
+            for (int dy3 = -1; dy3 <= 1; dy3++)
+                for (int dx3 = -1; dx3 <= 1; dx3++) {
+                    bool hub = !dx3 && !dy3;
+                    bool spoke = ((s_wk.phase >> 1) & 1) ? (dx3 == 0)
+                                                         : (dy3 == 0);
+                    uint8_t c9 = hub ? 200 : spoke ? 120 : 70;
+                    wk_px(wx[w] + dx3, y - 2 + dy3, c9, c9, (uint8_t)(c9 + 20));
+                }
+        }
+        for (int k = 0; k < 6; k++) {             /* the frame, rainbow-lit */
+            uint8_t cr9, cg9, cb9;
+            hsv_rgb((uint16_t)(((t / 30000) + (uint32_t)k * 60) % 360), 220,
+                    255, &cr9, &cg9, &cb9);
+            int fx = lx + (k - 2) * d;
+            wk_px(fx, y - 3 - (k >= 4 ? 1 : 0), cr9, cg9, cb9);
+        }
+        wk_px(lx + 3 * d, y - 5, 200, 200, 210);   /* fork + bar */
+        wk_px(lx + 2 * d, y - 6, 200, 200, 210);
+        wk_px(lx + d, y - 5, br, bg, bb);         /* hands on the bar */
+        wk_px(lx + 4 * d, y - 4, 255, 250, 220);  /* the headlight */
+        wk_px(lx + 5 * d, y - 4, 120, 110, 70);   /* ...and its glow */
+        wk_px(lx + 6 * d, y - 4, 50, 46, 30);
     } else if (s_wk.st == WK_POP) {
         uint8_t pr, pg, pb;                        /* arrival sparkle */
         hsv_rgb((uint16_t)((t / 15000) % 360), 255, 255, &pr, &pg, &pb);
@@ -4755,6 +4880,56 @@ static void wk_sprite(int lx, int y, int64_t t)
             wk_px(lx - d, y - 5, br, bg, bb);
         }
     }
+}
+
+/* WALK STATS (0.74.2, the owner: "I have never seen our walker base jump
+   ... how can we tell if that code path ever runs?"): every state the
+   walker ENTERS, as this panel drew it - counted on the render side, so a
+   re-run of the past or the shadow's look ahead never counts - with when
+   it last happened. Bookkeeping only: no step reads it. 'walk stats'. */
+static uint32_t s_wst_n[WK_NSTATES];
+static int64_t s_wst_last[WK_NSTATES];       /* uptime of the last entry */
+static int64_t s_wst_on_us, s_wst_last_t;    /* walker time, the last frame */
+static uint8_t s_wst_prev = 0xFF;
+static void wk_stats_note(int64_t t)
+{
+    int64_t up = esp_timer_get_time();
+    if (s_wst_last_t && up - s_wst_last_t < 500000)
+        s_wst_on_us += up - s_wst_last_t;      /* the pattern was up */
+    s_wst_last_t = up;
+    uint8_t st = s_wk.st;
+    if (st < WK_NSTATES && st != s_wst_prev) {
+        s_wst_n[st]++;
+        s_wst_last[st] = up;
+    }
+    s_wst_prev = st;
+    (void)t;
+}
+
+void whm_ui_walk_seen(void)
+{
+    static const char *nm[WK_NSTATES] = { "walk", "climb", "ladder",
+        "slide", "fall", "idle", "crouch", "jump", "land", "go-chair",
+        "setup", "sit", "pack", "shimmy", "pop", "BASE JUMP", "go-fire",
+        "fire-build", "fire-sit", "fire-douse", "go-hammock", "ham-setup",
+        "hammock", "ham-down", "ride" };
+    int64_t up = esp_timer_get_time();
+    unsigned m = (unsigned)(s_wst_on_us / 60000000LL);
+    printf("walk stats: the states this panel drew the walker enter since "
+           "boot (%uh%02um of walker on this panel)\n", m / 60, m % 60);
+    for (int i = 0; i < WK_NSTATES; i++) {
+        if (i == WK_RIDE && !s_wst_n[i]) continue;   /* a secret till seen */
+        if (!s_wst_n[i]) {
+            printf("  %-11s       0   never\n", nm[i]);
+            continue;
+        }
+        unsigned ago = (unsigned)((up - s_wst_last[i]) / 1000000LL);
+        printf("  %-11s %7lu   last %u:%02u:%02u ago\n", nm[i],
+               (unsigned long)s_wst_n[i], ago / 3600, (ago / 60) % 60,
+               ago % 60);
+    }
+    printf("  (a base jump needs a top-level edge with clear air below and "
+           "a 1-in-12 roll there: about once per 8 h of walker)\n");
 }
 
 static void pat_walker(int64_t t)
@@ -5299,7 +5474,9 @@ static void pat_walker(int64_t t)
             }
         }
     }
-    if (s_wk.st != WK_HAMI && wlx >= -6 && wlx <= 70)
+    if (s_wk.st != WK_HAMI && ((wlx >= -6 && wlx <= 70) ||
+                               (s_wk.st == WK_RIDE && wlx >= -24 &&
+                                wlx <= 88)))      /* the trail reaches */
         wk_sprite(wlx, (int)lroundf(s_wk.y), t);
     /* THE GUARD SCAR (owner's field find): the overlay was braced
        inside the sprite's on-screen check - strips without the
@@ -5450,13 +5627,14 @@ static void pat_walker(int64_t t)
                     "SLID","FALL","IDLE","CRCH","JUMP","LAND",
                     "GOCH","SETP","SIT ","PACK","SHIM","POP ",
                     "BASE","GOFR","FIRB","FIRS","FIRD",
-                    "GOHM","HAMS","HAMI","HAMD" };
-                uint8_t sti = s_wk.st < 24 ? s_wk.st : 0;
+                    "GOHM","HAMS","HAMI","HAMD","RIDE" };
+                uint8_t sti = s_wk.st < WK_NSTATES ? s_wk.st : 0;
                 whm_lts();
                 printf("[W] step=%lu lag=%ld st=%s own=%u%s "
                        "sx=%+.1f cam=%.1f kf ok=%lu or=%lu snap=%lu "
                        "stale=%lu wm=%lu ms=%lu pr=%d pn=%ld "
-                       "tx=%lu rx=%lu%s\n",
+                       "tx=%lu rx=%lu draw<=%.1fms flip late=%lu/%.1fms "
+                       "lost=%lu%s\n",
                        (unsigned long)s_wk_steps,
                        (long)((int64_t)want - (int64_t)s_wk_steps),
                        stn[sti],
@@ -5486,7 +5664,12 @@ static void pat_walker(int64_t t)
                           pn9; }),
                        (unsigned long)s_wk_txn,
                        (unsigned long)s_wk_rxn,
+                       (double)s_ln_draw_max / 1000.0,
+                       (unsigned long)s_ln_late,
+                       (double)s_ln_late_max / 1000.0,
+                       (unsigned long)s_ln_lost,
                        s_wk_replaying ? " REPLAY" : "");
+                s_ln_draw_max = 0;           /* per [W] line */
             }
         }
         /* the plaza is drawn on EVERY panel at the same place on its
@@ -5494,6 +5677,7 @@ static void pat_walker(int64_t t)
            the zone label) - the look the owner has approved */
         wk_nye_scene(cam, t);
         fw_render_all(t);
+        wk_stats_note(t);
     }
     if (s_hud) {                     /* 0.59.3's wrap never landed
                                         here - hud off left this tag
@@ -5704,6 +5888,10 @@ static volatile screen_t s_screen = SCR_HOME;
 static volatile pattern_t s_pattern = P_CYCLE;
 static volatile screen_t s_return_scr = SCR_HOME;   /* where to resume */
 static volatile ui_mode_t s_return_mode = M_SCR_HOLD;
+/* a pattern that started over a text message returns to the message
+   (0.74.2, 0.74.1 review #10: every live stream ended a text banner on
+   every panel - media is a pattern, and 'pattern off' went to screens) */
+static volatile bool s_pat_over_text = false;
 static volatile bool s_name_dirty = false;
 
 void whm_ui_name_dirty(void) { s_name_dirty = true; }
@@ -5727,6 +5915,7 @@ static bool wall_now(struct tm *lt, suseconds_t *usec)
 }
 
 static void ui_resume_screens(void);
+static char s_text[128];
 
 bool whm_ui_pattern_active(const char **name)
 {
@@ -5749,6 +5938,13 @@ void whm_ui_pattern_media(void)
 void whm_ui_pattern_off(void)
 {
     if (s_mode == M_PAT_HOLD || s_mode == M_PAT_CYCLE) {
+        if (s_pat_over_text) {
+            s_pat_over_text = false;
+            s_mode = M_TEXT;               /* the message is still set */
+            s_gen++;
+            ESP_LOGI(TAG, "resumed text \"%s\"", s_text);
+            return;
+        }
         ui_resume_screens();
     }
 }
@@ -5776,7 +5972,21 @@ void whm_ui_pattern_off(void)
    the frame never came. Now a stall puts the grid on uptime for 2 s - the
    TSF is tried again after that, and a frozen one never returns a line */
 static int64_t s_fw_stall_up;
-static int64_t ui_frame_wait_div(int div)
+/* THE FLIP AT THE LINE (0.74.2, the architecture review's FS-5): the
+   walker drew the line's frame AFTER the line and flipped whenever its
+   draw finished - 2 to 9 ms past the line, a different amount on every
+   panel (its own scene, PSRAM, the radio's interrupts): skew between the
+   panels that no clock could take out. Now its wait wakes 'ahead' before
+   the line, the frame for the line is drawn in that time, and the flip
+   waits for the line itself on the clock the wait used (ui_line_wait). A
+   draw that overruns the lead flips late, as every draw did before; a
+   clock that goes or jumps flips at once. The grid, the clock rules and
+   the stall rule are the same as ever - the wait runs on the clock
+   shifted by 'ahead' (0: the plain grid wait). */
+#define UI_AHEAD_US 8000LL
+static bool s_fw_tsf;              /* the clock the last frame wait used */
+static int64_t s_fw_woke;          /* uptime the last frame wait returned */
+static int64_t ui_frame_wait_ex(int div, int64_t ahead)
 {
     int64_t per = FRAME_US * (int64_t)div;
     for (;;) {
@@ -5784,6 +5994,7 @@ static int64_t ui_frame_wait_div(int div)
         int64_t t = stalled ? 0 : whm_wifi_tsf_now();
         bool tsf = t > 0;
         if (!tsf) t = esp_timer_get_time();   /* solo fallback grid */
+        t += ahead;
         int64_t next = ((t / per) + 1) * per;
         int64_t left = next - t;
         int64_t give_up = esp_timer_get_time() + left + 2000;
@@ -5794,9 +6005,18 @@ static int64_t ui_frame_wait_div(int div)
             int64_t t2 = stalled ? 0 : whm_wifi_tsf_now();
             bool tsf2 = t2 > 0;
             if (!tsf2) t2 = esp_timer_get_time();
+            t2 += ahead;
             if (tsf2 != tsf || t2 < t - per) break;    /* clock changed */
-            if (t2 >= next + per) return (t2 / per) * per;   /* woke late */
-            if (t2 >= next) return next;
+            if (t2 >= next + per) {                    /* woke late */
+                s_fw_tsf = tsf;
+                s_fw_woke = esp_timer_get_time();
+                return (t2 / per) * per;
+            }
+            if (t2 >= next) {
+                s_fw_tsf = tsf;
+                s_fw_woke = esp_timer_get_time();
+                return next;
+            }
             if (esp_timer_get_time() > give_up) {      /* clock stalled */
                 if (tsf) s_fw_stall_up = esp_timer_get_time() + 2000000;
                 break;
@@ -5804,6 +6024,34 @@ static int64_t ui_frame_wait_div(int div)
             esp_rom_delay_us(200);
         }
         esp_rom_delay_us(200);       /* a flapping clock can't spin us */
+    }
+}
+static int64_t ui_frame_wait_div(int div) { return ui_frame_wait_ex(div, 0); }
+
+/* the flip's wait: until the line 'tf' on the clock the frame wait used.
+   Never longer than the lead (plus slack): a clock that is gone, jumped,
+   or frozen returns at once - the frame flips late rather than never. */
+static void ui_line_wait(int64_t tf)
+{
+    int64_t now0 = esp_timer_get_time();
+    int64_t give_up = now0 + UI_AHEAD_US + 2000;
+    int64_t dr = now0 - s_fw_woke;            /* the draw: wake to here */
+    if (dr > (int64_t)s_ln_draw_max) s_ln_draw_max = (uint32_t)dr;
+    for (;;) {
+        int64_t now = s_fw_tsf ? whm_wifi_tsf_now() : esp_timer_get_time();
+        if (s_fw_tsf && now <= 0) { s_ln_lost++; return; }  /* link gone */
+        int64_t left = tf - now;
+        if (left <= 0) {
+            if (left < -500) {             /* the draw overran the lead */
+                s_ln_late++;
+                if ((uint32_t)-left > s_ln_late_max)
+                    s_ln_late_max = (uint32_t)-left;
+            }
+            return;
+        }
+        if (left > UI_AHEAD_US + 1000) { s_ln_lost++; return; }  /* jumped */
+        if (esp_timer_get_time() > give_up) { s_ln_lost++; return; }
+        esp_rom_delay_us(left > 200 ? 200u : (uint32_t)left);
     }
 }
 
@@ -5852,7 +6100,7 @@ bool whm_ui_screen_set(const char *name)
     return false;
 }
 
-static char s_text[128] = "";
+static char s_text[128] = "";      /* (declared above for pattern_off) */
 typedef struct {
     bool span;
     uint8_t size;           /* 0 auto, 1, 2 */
@@ -5872,6 +6120,7 @@ void whm_ui_text_cfg(bool span, uint8_t size, uint8_t scroll,
 
 void whm_ui_text_clear(void)
 {
+    s_pat_over_text = false;             /* a pattern over it ends to screens */
     if (s_mode == M_TEXT) ui_resume_screens();
 }
 
@@ -5883,6 +6132,7 @@ void whm_ui_show_text(const char *msg)
         s_return_mode = s_mode;
     }
     s_mode = M_TEXT;
+    s_pat_over_text = false;
     s_gen++;
     ESP_LOGI(TAG, "text mode: \"%s\"", s_text);
 }
@@ -5895,6 +6145,9 @@ bool whm_ui_pattern_set(const char *name)
             if (s_mode == M_SCR_AUTO || s_mode == M_SCR_HOLD) {
                 s_return_scr = s_screen;
                 s_return_mode = s_mode;
+                s_pat_over_text = false;
+            } else if (s_mode == M_TEXT) {
+                s_pat_over_text = true;    /* s_return_* stay the text's */
             }
             s_mode = (i == P_CYCLE) ? M_PAT_CYCLE : M_PAT_HOLD;
             s_gen++;
@@ -6388,9 +6641,10 @@ void whm_ui_overlay(const char *msg, bool span, uint8_t size,
 bool whm_ui_overlay_active(void) { return s_ovl.on; }
 
 static void ui_overlay_draw(int64_t tf);   /* defined just below */
-static void ui_present(int64_t t)
+static void ui_present_ex(int64_t t, bool at_line)
 {
     ui_overlay_draw(t);
+    if (at_line) ui_line_wait(t);        /* FS-5: the flip AT the line */
     whm_display_flip();
     /* THE SPLICE WINDOW (owner's tearing report, driver forensics):
        GdmaDma::flip_buffer() splices the descriptor chain and
@@ -6413,6 +6667,7 @@ static void ui_present(int64_t t)
             esp_rom_delay_us(200);
     }
 }
+static void ui_present(int64_t t) { ui_present_ex(t, false); }
 
 static void ui_present(int64_t t);   /* fwd: single flip choke point */
 
@@ -7775,6 +8030,10 @@ void whm_ui_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    /* this task's printf goes to a ring, printed by a low task: a console
+       that isn't reading never holds a frame again (FS-5, whm_defer.h) */
+    if (!whm_defer_stdout())
+        ESP_LOGW(TAG, "console defer unavailable - printing directly");
     button_init();
     timer_load_default();
 
@@ -7962,10 +8221,12 @@ void whm_ui_task(void *arg)
                 continue;
             }
             if (p == P_WANDER || p == P_WALKER) {
-                int64_t tf = ui_frame_wait_div(1);   /* 60fps master */
+                /* 60fps master, drawn AHEAD of its line and flipped AT it
+                   (FS-5) */
+                int64_t tf = ui_frame_wait_ex(1, UI_AHEAD_US);
                 if (p == P_WALKER) pat_walker(tf);
                 else pat_wander(tf);
-                ui_present(tf);
+                ui_present_ex(tf, true);
                 continue;
             }
             if (entering) {

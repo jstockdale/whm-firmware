@@ -24,6 +24,7 @@ cJSON *cJSON_Parse(const char *s);
 void cJSON_Delete(cJSON *c);
 int cJSON_IsArray(const cJSON *c);
 int cJSON_IsNumber(const cJSON *c);
+int cJSON_GetArraySize(const cJSON *a);
 cJSON *cJSON_GetObjectItem(const cJSON *o, const char *k);
 char *cJSON_GetStringValue(const cJSON *c);
 cJSON *cJSON_CreateArray(void);

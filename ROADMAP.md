@@ -16,11 +16,13 @@ Status: v0.69.1 - phase 0 long complete. Originals in docs/.
   panel draws each frame on the same grid line (host harness,
   tools/video). Screen share and camera need `whmcast.py --serve`
   (a secure context); the panel's own page plays video files.
-  Bench verdict pending: BENCH-PROTOCOL T15.
+  0.74.2: casts need the fleet's write token (`http token`), and two
+  casters settle on one lane. Bench verdict pending: BENCH-PROTOCOL T15.
 - RECORDED video (.whm on SD): plays fleet-wide from one start slot
-  (0.74.1); files get there by `PUT /media` inside a `media recv`
-  window or by `sync media`. Bench verdict pending (T15). Not built:
-  GIF/PNG/JPEG on the panel, playlists, a power governor.
+  (0.74.1); files get there by `PUT /media` with the write token
+  (0.74.2; names may have spaces) or by `sync media`. Bench verdict
+  pending (T15). Not built: GIF/PNG/JPEG on the panel, playlists, a
+  power governor.
 - P3 DDP/ArtNet ingest: backlog - the standards route for
   computer-driven pixels at scale.
 

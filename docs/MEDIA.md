@@ -1,21 +1,32 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.74.1)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.74.2)
 
 What this document describes is what `main/whm_media.c`, the type-15
-code in `main/sync.c` and `main/http_svc.c` do in 0.74.1, and what the
+code in `main/sync.c` and `main/http_svc.c` do in 0.74.2, and what the
 host harness (`tools/video/`) checks. Where something has only been
 checked on the host, it says so.
 
+**0.74.2 in one paragraph.** Writes need the panel's **write token**
+(below): a cast, an upload and the upload preflight are refused (401)
+without it, and the 0.74.1 upload window (`media recv`) is gone. Names
+may contain spaces. A refusal reads the whole body before it answers, so
+a client sees the reason instead of a connection reset; a full card is
+507. Two panels casting at once settle on one lane everywhere. A short
+TSF dropout no longer ends a `.whm`. The peer table moves a name only on
+a verified announce.
+
 ## What works
 
-| Path | Status in 0.74.1 | Checked by |
+| Path | Status in 0.74.2 | Checked by |
 |---|---|---|
 | Browser → one panel's `/live` → type-15 → every panel | Works. Video file over plain http; screen share and camera through `whmcast.py --serve` (a secure context). Every panel shows each frame on the same 60 Hz grid line. | `tools/video` e2e scenarios; `browser_test.py` (headless Chromium) |
 | `tools/whmcast.py` → panels | Works (file or screen). Refusals stop it with the panel's reason and exit 1. | `tools_test.py`, e2e scenarios |
 | `.whm` on the card → `media play` / `fleet media play` | Works. Every panel computes the same frame on the same grid line; the panel returns to its screen at the end. | `file`, `fleet-late`, `races`, `parser` scenarios |
-| Host → panel card | Works: `PUT /media/<name>` inside an upload window, or `sync media <host>` between panels. | `upload`, `sanitize` scenarios, `tools_test.py` |
+| Host → panel card | Works: `PUT /media/<name>` with the write token, or `sync media <host>` between panels. | `upload`, `sanitize` scenarios, `tools_test.py` |
 
-Hardware has not run any of this yet; see "Limits" and the bench
-procedure (docs/BENCH-PROTOCOL.md, T14).
+At the bench, 0.74.2-rc1 ran on two panels for the walker, the fleet OTA,
+`http token` and `media status`; casting and uploads have run in the
+host model alone. See "Limits" and the bench procedure
+(docs/BENCH-PROTOCOL.md, T15).
 
 ## The `.whm` container
 
@@ -64,17 +75,25 @@ loaded it).
   line the UI task is drawing.
 - **The screen.** The panel stays on its current screen or pattern until
   150 ms before the downbeat, then shows the media pattern. When a
-  non-looping file ends, on `media stop`, or if the TSF jumps back (a
-  router reboot), it returns to the screen or pattern it came from. A
-  panel that leaves the media pattern (button, `screen …`, `pattern
-  off`) closes the file.
+  non-looping file ends, or on `media stop`, it returns to the screen,
+  pattern or text it came from. A panel that leaves the media pattern
+  (button, `screen …`, `pattern off`) closes the file.
+- **The show clock.** A TSF that reads 0 for a moment (a Wi-Fi blip)
+  holds the last frame and the movie carries on when it reads again.
+  Only a TSF that comes back on another timeline – more than 1 s behind
+  its last reading, or after a gap more than 1 s from where it should
+  be (a router reboot) – ends the movie ("media: the show clock jumped
+  (a new TSF timeline) - media stopped"). 0.74.1 ended it on any read
+  of 0.
 - **Drawing.** The decoded frame is kept in PSRAM and redrawn on every
   grid line, so both HUB75 buffers always carry it. 0.74.0 drew only on
   a frame change while the UI flipped every line, so the panel
   alternated between the frame and the old buffer at 30 Hz.
 - **Card reads.** The index is built a few frames at a time, ahead of
-  need; the next frame is read after the flip, so the grid line it falls
-  due on draws from RAM.
+  need, and the next frame is read in the same call, after the flip, so
+  the grid line it falls due on draws from RAM – at 30 and 60 fps alike
+  (0.74.1 read in the draw above 30 fps). The harness counts card reads
+  made inside the draw: 0.
 - **One owner.** `media play/stop/live` only post a request; the UI task
   opens, reads and closes the file and frees its buffers, and the newest
   request wins. 0.74.0 opened the file on the console task while the UI
@@ -91,13 +110,15 @@ Any encoder POSTs one RLE frame per request to one panel, the
 **ingest panel**:
 
     POST http://<panel>/stream/frame?w=128&h=64&pts=<ms>    body = RLE
+    Authorization: Bearer <token>          (or ?t=<token> in the URL)
 
 | Reply | Meaning |
 |---|---|
 | 200 `ok seq N, due +400 ms, unicast x2` | queued here and sent to 2 peers (`broadcast x1` when none is known) |
+| 401 | no write token, or the wrong one (see "The write token") |
 | 400 | `w`/`h` outside 1..512 / 1..64, `pts` missing, or the body is not RLE of exactly w × h pixels |
 | 413 | body larger than w·h·4 |
-| 409 | another client is casting to this panel, the lane belongs to another ingest panel, or `media stop` muted it here – each until 3 s idle |
+| 409 | another client is casting to this panel; another panel is casting to the fleet ("Two is casting to the fleet - cast there, or wait until it idles 3 s (one lane)"); or `media stop` muted it here – each until 3 s idle |
 | 503 | no TSF (not on Wi-Fi), no PSRAM for the ring, or the ring is full (fps too high) |
 
 The ingest panel stamps each frame with an absolute **due TSF**: its
@@ -119,10 +140,15 @@ due is one number carried by every fragment, panels agree on the line.
   150 ms before its due line; the panel returns to its screen or
   pattern 3 s after the last complete frame. `media live` puts the
   pattern up at once and waits up to 60 s for a sender.
-- **One sender.** The lane belongs to the sender of its first frame until
-  that sender is silent for 3 s; another panel's frames are dropped
-  meanwhile. One HTTP client (one IP address) per ingest panel,
-  likewise.
+- **One lane, one sender.** The lane belongs to the sender of its first
+  frame until that sender is silent for 3 s; another panel's frames are
+  dropped meanwhile. Two ingest panels that start within a few frames of
+  each other used to split the fleet – each panel kept whichever it heard
+  first. Now the lower node name (case-insensitive) wins on every panel:
+  a lower-named sender takes the lane from a higher one, never the
+  reverse, and an ingest panel refuses its own client (409) while it
+  hears another sender – even one it has muted. One HTTP client (one IP
+  address) per ingest panel, likewise.
 - **`media stop`** during a stream returns that panel to its screen and
   ignores the stream until it pauses for 3 s.
 - **The ring.** `WHM_LIVE_SLOTS` = 400 ms × 30 fps + 4 = 16 slots of
@@ -167,19 +193,33 @@ are dropped). The receive buffer is a static 1536 B (0.74.0's 320 B
 stack buffer kept 296 B of each 1124 B fragment – B-5).
 
 **Fan-out.** The ingest panel sends each fragment by **unicast** to every
-peer in the unicast peer table (`whm_sync_upeers`, sync.h: learned from
-the source address of each peer's announce, same subnet only, one entry
-per address, expired after 20 s), fragment by fragment across peers, in
-bursts of 6 datagrams with 600 µs between bursts; an `ENOMEM` from the
-stack backs off 500 µs and retries up to 40 times. Only when no peer is
-known does it broadcast – held by the AP until its DTIM beacon, sent at
-the basic rate without ACK or retry. `status` prints the table.
+peer in the unicast peer table (`whm_sync_upeers`, sync.h), fragment by
+fragment across peers, in bursts of 6 datagrams with 600 µs between
+bursts; an `ENOMEM` from the stack backs off 500 µs and retries up to 40
+times. The pauses block (an esp_timer wake, `main/whm_nap.c`); 0.74.1
+spun through them on the httpd task and starved the tasks below it.
+Only when no peer is known does it broadcast – held by the AP until its
+DTIM beacon, sent at the basic rate without ACK or retry. `status`
+prints the table.
+
+**The peer table** learns addresses from announces, same subnet only,
+one entry per address, expired after 20 s. Since 0.74.2 each keyed panel
+also sends a **verified copy** of its announce, sealed over the announce
+and the panel's own IPv4 address (docs/SEAL.md), so a copy replayed from
+another address fails. A verified copy places its name at its address
+and removes that name's other entries; a bare announce (unsealed – a
+0.74.1 panel, or a LAN host) only refreshes an entry for that exact name
+and address, can never move a verified name or take a verified
+address, and holds at most two addresses per name.
 
 ### Clients
 
-- **The panel's page**, `http://<panel>/live`: pick a video file; W, H
-  and fps are clamped to 512, 64 and 30; every refusal shows with its
-  status and reason. Browsers expose screen share and camera only in a
+- **The panel's page**, `http://<panel>/live`: paste the write token
+  into its token field (or open `http://<panel>/live#t=<token>`; the
+  page keeps it in the browser and drops it from the address bar), pick
+  a video file; W, H and fps are clamped to 512, 64 and 30; every
+  refusal shows with its status and reason, and a 401 says where the
+  token comes from. Browsers expose screen share and camera only in a
   secure context (https, or http://localhost), which a panel's plain
   http page is not – the page says so and disables those two buttons.
 - **`tools/whmcast.py --serve`** fetches that same page from the panel,
@@ -191,33 +231,71 @@ the basic rate without ACK or retry. `status` prints the table.
       python3 tools/whmcast.py --host "$HOST" --serve "$PORT"
       # then open http://localhost:8090/live
 
+  It forwards the page's own token if the page sent one, else its own
+  (`--token`, `$WHM_TOKEN`, or one fetched over ssh as below).
+
 - **`tools/whmcast.py`** casts a file (`--file`, decoded by ffmpeg as it
   plays) or the screen (needs `mss` and Pillow), paced on the wall
   clock: a late frame is skipped so `pts` stays true. It stops on any
   4xx with the panel's reason and exits 1; ten failed frames in a row
-  also end it.
+  also end it. The token: `--token`, else `$WHM_TOKEN`, else it runs
+  `ssh -o BatchMode=yes <panel> http token` (`--ssh user@host` to name
+  another target) – so a panel you can ssh into needs nothing else.
+
+## The write token
+
+Every write over HTTP – a live frame, an upload, the upload preflight –
+needs the panel's write token: `Authorization: Bearer <token>`, or
+`?t=<token>` in the URL. Reads (`/`, `/manifest`, `/media/<f>` GET,
+`/live`) stay open.
+
+    http token          # at the panel: prints the token alone on a line
+    TOKEN=$(ssh one.local http token)      # from a computer, over ssh
+
+- **One token per fleet.** A panel holding the fleet key derives it
+  (keyed BLAKE2b of a fixed label, 24 hex characters), so every panel in
+  a fleet has the same token and a token taken from one works on all.
+  It changes only when the fleet key does.
+- **A panel without a fleet key** keeps its own random token in NVS;
+  `http token new` replaces it. On a keyed panel `token new` is refused
+  (the token follows the key).
+- **Never over the fleet link.** `fleet http …` is refused on every
+  panel: a fleet line's output stays on each panel, and a line from the
+  link must not change anyone's token. `ssh <panel> <line>` runs one
+  console line and returns its output and exit status (127 unknown
+  command, 2 an error), which is what makes the one-liner above work.
+- `http` alone prints the endpoints and which token is in use.
 
 ## Getting `.whm` files onto the panels
 
-**Upload window.** HTTP has no authentication on these panels. Writes are
-therefore accepted only inside a window an operator opens at a console:
+**Uploads** need the write token (0.74.1's upload window and `media
+recv` are gone):
 
-    media recv [secs]          # this panel, default 120 s, max 3600, 0 closes
-    fleet media recv [secs]    # every panel - a SIGNED fleet line only
+    PUT http://<panel>/media/<name>      body = the file, Content-Length set
+    Authorization: Bearer <token>
 
-An unsigned (legacy 212 B) fleet line cannot open it. While it is open:
+- `name`: 5..63 bytes ending `.whm` or `.mp3` (any case), none of
+  `/ \ : * ? " < > |`, no leading dot or space. Spaces are fine (URL-
+  encode them: `My%20Song.mp3`); on a console line, quote them:
+  `media play "My Clip.whm"`, `fleet media play "My Clip.whm"` (the
+  fleet line keeps the quotes).
+- Before the first byte is written, in this order: no token (401), a bad
+  name (400), no Content-Length (411), over 64 MiB (413), the file is
+  playing here (409), no card (503), less free space than the file plus
+  1 MiB (507). Every refusal reads the rest of the body before it
+  answers (up to 64 MiB, 60 s), so the client reads the reason – 0.74.1
+  answered with the body unread and lwIP reset the connection over it.
+- **Preflight:** `GET /upload?n=<name>&s=<bytes>` (with the token)
+  answers the same refusals without the body: 200 = go. A 0.74.1 panel
+  answers 404 there; whmcast then just sends.
+- The body goes to `<name>.up`, then replaces `<name>`; a `.whm` whose
+  header is wrong is deleted (400). If the card fills during the write,
+  the rest of the body is read and dropped and the answer is 507. 201 =
+  stored; the file's SHA-256 replaces the name's line in the card's hash
+  cache.
 
-    PUT http://<panel>/media/<name>      body = the file
-
-- `name`: `[A-Za-z0-9._-]`, 5..63 characters, no leading `.`, ending
-  `.whm` or `.mp3` (any case). Anything else is 400.
-- At most 64 MiB (413). The body goes to `<name>.up`, then replaces
-  `<name>`; a `.whm` whose header is wrong is deleted (400). A file that
-  is playing on that panel is refused (409).
-- Anyone on the LAN can upload while the window is open; close it with
-  `media recv 0` when done.
-
-From a computer (validates the names and `.whm` files first):
+From a computer (validates the names and `.whm` files first, preflights
+each panel, and fetches the token over ssh again on a 401):
 
     HOSTS=one.local,two.local
     python3 tools/whmconv.py clip.mp4 clip.whm --size 128x64 --fps 12
@@ -225,9 +303,10 @@ From a computer (validates the names and `.whm` files first):
 
 **Between panels**, `sync media <host>` pulls every `.mp3` and `.whm` that
 differs. Every name in the remote manifest must pass the rule above;
-others are refused and printed ("refused 'My Song.mp3' …"). This
-includes `.mp3` names with spaces, which 0.74.0 replicated: rename them
-on the source panel.
+others are refused and printed. Names with spaces now pass. A whole-file
+pull is hashed as it lands; a mismatch with the source's hash keeps the
+file and says so. The manifest holds 64 files (0.74.1: 24, shared with
+the mp3 list); past that it says how many were left out.
 
 ## Limits
 
@@ -238,14 +317,17 @@ on the source panel.
 - **Airtime:** unicast sends one copy per follower. A 128 × 64 frame of
   natural video is 10–30 KB (8–22 fragments). Broadcast fallback through
   a DTIM AP carried 10 fps of ~5 KB frames in the host model.
-- **Trust:** `POST /stream/frame` is open to the LAN while the lane is
-  free. Type-15 is sealed, but in grace mode (`secure` off) an unsealed
-  fragment is honoured, as for every sealed type; `secure strict on`
-  refuses it. The peer table learns from type-1 announces, which are not
-  sealed (audit B-4): a LAN host can add a destination – never a second
-  copy to one address, never one off the subnet.
+- **Trust:** writes over HTTP need the write token. The token travels in
+  clear over plain http on the LAN (there is no TLS on the panels): a
+  host that can sniff the LAN can learn it. Type-15 is sealed, but in
+  grace mode (`secure` off) an unsealed fragment is honoured, as for
+  every sealed type; `secure strict on` refuses it. A LAN host can still
+  add an address under a new name with a bare announce (audit B-4) –
+  never move a verified panel's name, never a second copy to one
+  address, never one off the subnet.
 - **Mixed firmware:** 0.74.0 panels parse layout 3 as their old layout and
-  may draw garbage; flash every panel.
+  may draw garbage; 0.74.1 panels take uploads without a token and
+  ignore verified announce copies; flash every panel.
 - **Late joiners:** a panel that reboots during a `.whm` does not rejoin
   it; nothing about a running file is on the wire.
 - **Not built:** GIF/PNG/JPEG playback on the panel, playlists, a power

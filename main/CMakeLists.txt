@@ -19,6 +19,8 @@ idf_component_register(
         "sync.c"
         "http_svc.c"
         "ota.c"
+        "whm_nap.c"
+        "whm_defer.c"
     INCLUDE_DIRS "."    PRIV_REQUIRES
         bt whlink
         spi_flash esp_wifi esp_netif esp_event nvs_flash esp_timer

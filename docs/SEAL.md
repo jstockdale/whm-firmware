@@ -149,13 +149,39 @@ Coverage – which packets carry the SEAL (call sites):
 | 33   | MX beacon       | 0.72.7 block | 4-slot (from,seq) ring + self-skip      |
 | 4    | Mode A session  | rx type-4    | 4-slot (from,seq) ring + self-skip (0.73) |
 | 8    | Mode A beacon   | rx type-8    | current show's conductor + epoch only   |
-| 15   | LIVE fragment   | rx type-15 (0.74.1) | exact geometry per fragment; one sender per lane until it idles 3 s; due no more than 1 s ahead and not past; per-fragment mask drops duplicates |
+| 15   | LIVE fragment   | rx type-15 (0.74.1) | exact geometry per fragment; one sender per lane until it idles 3 s (0.74.2: the lower name wins a tie, on every panel); due no more than 1 s ahead and not past; per-fragment mask drops duplicates |
+| 16   | oracle rung     | rx type-16      | judged only at its step, final rungs only (0.74.2) |
+| 17   | dayclock        | rx type-17      | latest wins (a minute of day, idempotent) |
+| 18   | WORLD (0.74.2)  | rx type-18      | compared with this panel's own world at its step (byte for byte); a different one is adopted only from the panel it holds as owner (or while it holds none), and not while this panel holds a newer input the owner hasn't applied yet (~2 s) |
+| 1v   | announce, verified copy (0.74.2) | rx `n == ANNV_LEN + 16` | its own tag construction (below); moves a name in the unicast peer table, nothing else |
 
 Deliberately outside the SEAL: type 3 (its own signed plane, below);
 13/14 (self-authenticating by construction); and – flagged as open
-debt – 1 announce, 2 life edge, 6 DJ, 7 NYE (4 PLAY joined the SEAL in
-0.73, 15 LIVE in 0.74.1), which today ride magic/ver/size checks only.
-Queued for the strict era.
+debt – 1 announce (bare; its verified copy is below), 2 life edge, 6 DJ,
+7 NYE (4 PLAY joined the SEAL in 0.73, 15 LIVE in 0.74.1), which today
+ride magic/ver/size checks only. Queued for the strict era.
+
+Type 1, the verified copy (0.74.2, the 0.74.1 review's #3). A bare
+announce from any LAN host naming itself "Two" used to move Two's entry
+in the unicast peer table to the forger's address – one packet a second
+took a real panel off every unicast fan-out. A keyed panel now sends,
+beside each announce, a verified copy: the 62 B announce ‖ a 4 B
+extension (`whm_annx_t`: its one-way-delay p95 in 0.1 ms, 0 with fewer
+than 8 samples; reserved 2 B) ‖ a 16 B tag. The tag is BLAKE2b keyed with
+the fleet key over the 66 B **and the sender's own IPv4 address** (4 B,
+network order), which is not on the wire: the receiver supplies the
+source address it saw. A copy replayed from another address fails ("…
+fails its tag (another key, or replayed from a new address)", said once
+per 10 s). Only a verified copy moves a name or evicts an address; a
+bare announce refreshes an entry at its own address, adds a new name, or
+keeps a second address beside an unverified name until one expires. The
+p95 it carries feeds the adaptive fleet lead (`sync`).
+
+The HTTP write token (0.74.2, docs/MEDIA.md) is derived from the fleet
+key, not sent: `BLAKE2b-keyed(fleet key, "whm http write token v1")`,
+first 12 bytes as 24 hex digits. Every keyed panel computes the same
+token; a key rotation changes it. A panel without a key keeps a random
+one in NVS (`sec/http_tok`).
 
 Type 15 (0.74.1, docs/MEDIA.md). Each fragment is sealed on its own:
 the tag covers the 52 B header and the payload that follows it, so the
@@ -178,13 +204,18 @@ Command plane v3 (284 B; tx `sync.c:1915` sign / `:745-783` verify)
   at 212 (sender's TSF now) ‖ `sig[64]` at 220 = Ed25519 over bytes
   `[0, 220)` – struct AND nonce are under the signature.
 - Sign: `whm_id_sign(sc, 220, sc+220)` → `crypto_eddsa_sign`
-  (crypto_id.c:90-93). Sent ×3; log "tx NB cmd v3 SIGNED x3".
+  (crypto_id.c:90-93). Sent by unicast to every peer in the table,
+  then ×3 by broadcast (0.74.2); log "tx NB cmd v3 SIGNED -> N of M
+  peers by unicast + broadcast:7777 x3".
 - Verify, in order: pinned pk required (else drop with the
   idents-cadence hint) → `whm_id_verify(ppk, rbuf, 220, rbuf+220)`
-  → per-sender replay table[4]: duplicate nonce is silent (that's
-  shots 2–3 of our own burst – real replays stay visible),
-  non-monotonic or outside ±10 s of local TSF ⇒
-  "REPLAY/EXPIRED … DROPPED". Legacy 212 B unsigned commands are
+  → per-sender replay table[4]: a copy of any of that sender's last 8
+  accepted nonces is silent (the burst's other shots, and since 0.74.2
+  the unicast copy's broadcast twins); a new nonce outside ±10 s of
+  local TSF, or more than 2 s older than the newest accepted, ⇒
+  "REPLAY/EXPIRED … DROPPED". (0.74.1 required each nonce to be newer
+  than the last; a unicast copy of line B can now overtake line A's
+  broadcast copies by up to a DTIM.) Legacy 212 B unsigned commands are
   honored with a loud grace line ("signing enforced next release").
 - Execution: `exec_at` TSF deadline – every unit runs the line at
   the same instant (this is why `fleet knock knock neo` opens every
@@ -212,8 +243,9 @@ Known limitations (stated, not hidden)
   outside each type's dedupe/ordering window is possible. The
   step/seq disciplines bound the impact; a per-packet counter under
   the tag is the strict-era upgrade path.
-- 1/2/6/7 unauthenticated today (listed above); 4 sealed since 0.73,
-  15 since 0.74.1.
+- 1/2/6/7 unauthenticated today (listed above; 1 has a verified copy
+  since 0.74.2); 4 sealed since 0.73, 15 since 0.74.1, 18 since it was
+  born (0.74.2).
 
 Appendix – primary sources
 - `main/sync.c` : seal core 196-241 · idents/wraps 475-513 ·

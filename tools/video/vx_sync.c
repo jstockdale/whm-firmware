@@ -23,3 +23,25 @@ void hv_sync_t15(uint32_t *rx, uint32_t *door, uint32_t *tx, uint32_t *fail)
 /* a datagram sealed with this panel's fleet key (the forger's view of a
    keyed member) */
 int hv_sync_seal(uint8_t *buf, int len) { return seal_tx(buf, len); }
+/* the announce copy's tag for a given address (0.74.2; a forger who holds
+   the key - i.e. a replay of a real copy - checks the address binding) */
+void hv_sync_ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16])
+{
+#if !HV_OLD && defined(WHM_ANN_VERIFIED)
+    ann_tag(p, n, ip, tag);
+#else
+    (void)p; (void)n; (void)ip;
+    memset(tag, 0, 16);
+#endif
+}
+
+/* the adaptive fleet lead (0.74.2), and why */
+uint32_t hv_sync_lead_eff(char *why, int wn)
+{
+#if !HV_OLD && defined(WHM_ANN_VERIFIED)
+    return lead_eff_us(why, (size_t)wn);
+#else
+    if (why && wn) why[0] = 0;
+    return fleet_lead_us();
+#endif
+}

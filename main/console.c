@@ -1111,6 +1111,31 @@ static int cmd_oracle(int argc, char **argv)
 
 /* ---------------------------------------------------------------- fleet */
 
+/* one argument back onto a console line, quoted so that every unit splits
+   it exactly as this one did (0.74.2): 'fleet media play "My Clip.whm"'
+   lost its quotes in the join and ran 'media play My Clip.whm' (two
+   arguments) everywhere. esp_console_split_argv opens a quote only at the
+   start of an argument and inside one honours \" and \\ - so an argument
+   with a space, a quote or a backslash, or an empty one, travels as
+   "..." with those two escaped. False if it does not fit. */
+static bool line_add_arg(char *line, size_t n, const char *a)
+{
+    size_t o0 = strlen(line), o = o0;
+    bool q = !a[0] || strpbrk(a, " \"\\") != NULL;
+    size_t need = (o ? 1 : 0) + (q ? 2 : 0) + strlen(a);
+    for (const char *p = a; q && *p; p++) need += *p == '"' || *p == '\\';
+    if (o0 + need + 1 > n) return false;        /* line untouched */
+    if (o) line[o++] = ' ';
+    if (q) line[o++] = '"';
+    for (; *a; a++) {
+        if (q && (*a == '"' || *a == '\\')) line[o++] = '\\';
+        line[o++] = *a;
+    }
+    if (q) line[o++] = '"';
+    line[o] = 0;
+    return true;
+}
+
 static int cmd_fleet(int argc, char **argv)
 {
     if (whm_sync_role() != WHM_SYNC_CONDUCTOR) {
@@ -1141,8 +1166,11 @@ static int cmd_fleet(int argc, char **argv)
     }
     char line[160] = "";
     for (int i = first; i < argc; i++) {
-        if (line[0]) strlcat(line, " ", sizeof(line));
-        strlcat(line, argv[i], sizeof(line));
+        if (!line_add_arg(line, sizeof(line), argv[i])) {
+            printf("fleet: the line is too long (%u bytes max)\n",
+                   (unsigned)sizeof(line) - 1);
+            return 1;
+        }
     }
     esp_err_t err = whm_sync_fleet_send_to(target, line);
     if (err != ESP_OK) printf("fleet send failed (sync off?)\n");
@@ -1165,7 +1193,7 @@ static void keys_cb(const char *n, const uint8_t *pk)
 }
 /* the verb lives with the player (whm_media.c, 0.74.1): play/stop/live
    only post to the UI task, 'fleet media play' starts from the line's
-   shared deadline, 'media recv' opens the upload window */
+   shared deadline (uploads take the write token - 'http token')  */
 static int cmd_media(int argc, char **argv)
 {
     return whm_media_cmd(argc, argv);
@@ -1185,6 +1213,56 @@ static int cmd_secure(int argc, char **argv)
     printf("secure: fleet key %s | strict %s\n",
            kf ? "PRESENT" : "absent (anchor mints; wraps every 3s)",
            st ? "ON" : "off (grace)");
+    return 0;
+}
+
+/* THE WRITE TOKEN (0.74.2): POST /stream/frame and PUT /media/<f> need it.
+   'http token' prints it alone on one line, so a script can take it:
+   TOKEN=$(ssh one.local http token). Never over the fleet link: a fleet
+   line's output stays on each panel, and a line from the link must not
+   replace anyone's token. */
+static int cmd_http(int argc, char **argv)
+{
+    if (whm_sync_exec_ctx(NULL, 0, NULL)) {
+        printf("http: not over the fleet link - run it at the panel "
+               "(USB, or: ssh <panel> http token)\n");
+        return 1;
+    }
+    bool tok = argc >= 2 && strcmp(argv[1], "token") == 0;
+    if (argc >= 2 && !tok) {
+        printf("usage: http [token [new]]\n");
+        return 1;
+    }
+    if (tok && argc >= 3) {
+        if (strcmp(argv[2], "new") != 0) {
+            printf("usage: http token [new]\n");
+            return 1;
+        }
+        if (!whm_sync_http_token_new()) {
+            printf("http token: this panel uses the fleet's token (from the "
+                   "fleet key) - it changes only with the key\n");
+            return 1;
+        }
+    }
+    char t[25];
+    if (!whm_sync_http_token(t, sizeof(t))) {
+        printf("http token: unavailable (NVS)\n");
+        return 1;
+    }
+    if (tok) {
+        printf("%s\n", t);
+        return 0;
+    }
+    bool st;
+    bool kf = whm_sync_secure_status(&st);
+    printf("http: port 80 - GET / /manifest /media/<f> /live /walk /fw\n"
+           "  writes need the token: POST /stream/frame, PUT /media/<f>\n"
+           "  (header 'Authorization: Bearer <token>', or ?t=<token>)\n"
+           "token: %s\n"
+           "  'http token' prints it; 'http token new' replaces a panel's "
+           "own\n",
+           kf ? "the fleet's (from the fleet key - every member takes it)"
+              : "this panel's own (no fleet key yet)");
     return 0;
 }
 
@@ -1359,12 +1437,33 @@ static int cmd_walk(int argc, char **argv)
             uint16_t med, p95, mx; uint8_t n2;
             whm_sync_lat_stats(&med, &p95, &mx, &n2);
             printf("walk lat: n=%u median=%ums p95=%ums max=%ums "
-                   "(law: <=25ms median)\n", n2, med, p95, mx);
+                   "(input sent here -> applied here; law: <=25ms "
+                   "median)\n", n2, med, p95, mx);
+            whm_sync_owd_stats(&med, &p95, &mx, &n2);
+            printf("net:      n=%u median=%u.%ums p95=%u.%ums max=%u.%ums "
+                   "(one-way, fleet lines + keyframes heard here, on the "
+                   "shared TSF)\n", n2, med / 10, med % 10, p95 / 10,
+                   p95 % 10, mx / 10, mx % 10);
+            return 0;
+        }
+        if (!strcmp(argv[1], "stats")) {           /* 0.74.2 */
+            whm_ui_walk_seen();
+            return 0;
+        }
+        if (!strcmp(argv[1], "ride") || !strcmp(argv[1], "base")) {
+            /* hidden (0.74.2): the owner's asks - a fleet-wide input, at
+               one step on every panel */
+            bool ride = argv[1][0] == 'r';
+            uint32_t ex = whm_ui_walk_send(ride ? 9 : 10, 0.0f);
+            printf("walk: %s @step %lu\n", ride
+                   ? "saddle up - he rides at his next step on the ground"
+                   : "the door - he climbs to the top and jumps at the first "
+                     "edge with clear air below", (unsigned long)ex);
             return 0;
         }
         if (!strcmp(argv[1], "auto")) act = 0;
-        else if (!strcmp(argv[1], "left")) act = 1;
-        else if (!strcmp(argv[1], "right")) act = 2;
+        else if (!strcmp(argv[1], "left") || !strcmp(argv[1], "l")) act = 1;
+        else if (!strcmp(argv[1], "right") || !strcmp(argv[1], "r")) act = 2;
         else if (!strcmp(argv[1], "stop")) act = 3;
         else if (!strcmp(argv[1], "jump")) act = 4;
         else if (!strcmp(argv[1], "to") && argc >= 3) {
@@ -1638,9 +1737,18 @@ static int cmd_sync(int argc, char **argv)
     if (strcmp(argv[1], "auto") == 0) {
         return whm_sync_auto() == ESP_OK ? 0 : 1;
     }
+    if (strcmp(argv[1], "lead") == 0 && argc >= 4 &&
+        strcmp(argv[2], "adapt") == 0) {
+        bool on = strcmp(argv[3], "off") != 0;
+        whm_sync_set_lead_adapt(on);
+        printf("fleet lead: adaptive %s (saved)%s\n", on ? "ON" : "off",
+               on ? " - the configured lead is its ceiling" : "");
+        return 0;
+    }
     if (strcmp(argv[1], "lead") == 0 && argc >= 3) {
         whm_sync_set_lead_ms((uint32_t)atoi(argv[2]));
-        printf("fleet lead set (saved)\n");
+        printf("fleet lead set (saved; with 'sync lead adapt on' it is "
+               "the ceiling)\n");
         return 0;
     }
     if (strcmp(argv[1], "prio") == 0 && argc >= 3) {
@@ -1938,14 +2046,15 @@ static const cmd_ent_t k_cmds[] = {
     { "factory",    "factory confirm",                "erase all settings + reboot",   cmd_factory },
     { "oracle",     "oracle",                         "consult the eight ball",        cmd_oracle },
     { "fleet",      "fleet [@node] <console line>",   "run a command fleet-wide or on one node",   cmd_fleet },
-    { "media",      "media list|status|play <f> [loop|once]|stop|live|recv [s]", "P1: .whm player, live lane, upload window", cmd_media },
+    { "media",      "media list|status|play <f> [loop|once]|stop|live", "P1: .whm player, live lane", cmd_media },
+    { "http",       "http [token [new]]",             "HTTP: the write token (casts, uploads)", cmd_http },
     { "secure",     "secure [strict on|off]",         "state-plane seal status/enforce", cmd_secure },
     { "keys",       "keys [forget <name>]",           "identity + TOFU pins", cmd_keys },
     { "status",     "status",                         "fleet + software state (see sysinfo for hw)", cmd_status },
     { "clock",      "clock label <..> | 12|24",       "clock label / 12-24h display",    cmd_clock },
     { "vol",        "vol [1-100]",                    "beep/chime/tone volume",        cmd_vol },
                 { "hud",        "hud [on|off]", "strip corner tags 1/2 2/2", cmd_hud },
-{ "walk",       "walk [l|r|stop|jump|to <x>|auto|speed|diag [off]]", "drive the walker (P1) / scroll", cmd_walk },
+{ "walk",       "walk [l|r|stop|jump|to <x>|auto|speed|diag [off]|lat|stats]", "drive the walker (P1) / scroll", cmd_walk },
 { "fw",         "",                               "",                                  cmd_fw },  /* hidden */
     { "chime",      "chime",                          "play the boot chime",           cmd_chime },
     { "tone",       "tone <hz> [ms]",                 "play one note",                 cmd_tone },

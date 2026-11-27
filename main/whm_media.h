@@ -81,6 +81,8 @@ typedef enum {
     WHM_LV_E_FULL = -8,         /* every slot busy */
     WHM_LV_E_DUP = -9,          /* duplicate fragment or frame */
     WHM_LV_E_MISMATCH = -10,    /* header disagrees with its frame's */
+    WHM_LV_E_OTHER = -11,       /* (local ingest) another panel casts to
+                                   the fleet - one lane, one sender */
 } whm_lv_rc_t;
 /* rx task: one authenticated type-15 fragment (sync.c checked the door
    and the seal). Returns a whm_lv_rc_t. */
@@ -106,8 +108,9 @@ typedef struct {
     char     file[64];
     uint32_t fi, nframes, indexed;
     char     sender[16];
+    char     other[16];             /* the ingest a local cast lost to */
     uint32_t frag_ok, frames_ready, frames_shown, frames_skipped;
-    uint32_t drop[11];              /* by -whm_lv_rc_t */
+    uint32_t drop[12];              /* by -whm_lv_rc_t */
     uint32_t reanchors, ring_used;
     int32_t  lead_ms;               /* last stamped/received due - now */
 } whm_media_stats_t;

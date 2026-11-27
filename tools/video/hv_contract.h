@@ -15,7 +15,7 @@ enum {                               /* whm_lv_rc_t */
     HV_LV_E_SHAPE = -1, HV_LV_E_CLOCK = -2, HV_LV_E_LATE = -3,
     HV_LV_E_AHEAD = -4, HV_LV_E_SENDER = -5, HV_LV_E_MUTED = -6,
     HV_LV_E_NORING = -7, HV_LV_E_FULL = -8, HV_LV_E_DUP = -9,
-    HV_LV_E_MISMATCH = -10,
+    HV_LV_E_MISMATCH = -10, HV_LV_E_OTHER = -11,
 };
 typedef struct {                     /* whm_sync_upeer_t */
     char     name[16];

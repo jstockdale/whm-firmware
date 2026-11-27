@@ -31,6 +31,7 @@
  * usage: walker [seconds]   (prints one line per scenario x seed)
  */
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,8 +57,10 @@
     DECL_IN(U)                                                               \
     int u##U##_whm_ui_pattern_set(const char *name);                        \
     void u##U##_whm_ui_nye_join(const char *, const char *, int, int64_t);  \
-    void u##U##_whm_ui_sky_offset(int64_t);                                  \
-    void u##U##_whm_ui_sky_tz(int);                                          \
+    /* weak: an older tree (0.74.1 and before) has no fleet sky clock - */ \
+    /* the harness still builds against it, to watch it fail */            \
+    void u##U##_whm_ui_sky_offset(int64_t) __attribute__((weak));            \
+    void u##U##_whm_ui_sky_tz(int) __attribute__((weak));                    \
     void u##U##_hx_render_as(int idx, int64_t t);                            \
     void u##U##_whm_ui_walk_speed(float v);
 #if WK_V3            /* 0.74.2: windowed inputs, the WORLD packet */
@@ -99,10 +102,12 @@ static long g_fw_delays;
 static int g_flip_at = -1, g_flip_to;  /* change mode after N delays */
 static jmp_buf g_fw_jail;
 
+static int64_t g_tsf_frz;             /* mode 3: the TSF stopped here */
 int64_t hx_tsf(int u)
 {
     if (g_tsf_mode == 1) return 0;
     if (g_tsf_mode == 2) return g_now - g_tsf_reboot + 5000000;
+    if (g_tsf_mode == 3) return g_tsf_frz;
     return g_now + g_tsf_off[u];
 }
 
@@ -111,7 +116,10 @@ void hx_delay(int u, int64_t us)
     (void)u;
     if (!g_fw_test) return;
     g_now += us;
-    if (++g_fw_delays == g_flip_at) g_tsf_mode = g_flip_to;
+    if (++g_fw_delays == g_flip_at) {
+        if (g_flip_to == 3) g_tsf_frz = hx_tsf(0);
+        g_tsf_mode = g_flip_to;
+    }
     if (g_fw_delays > 2000000) longjmp(g_fw_jail, 1);   /* ~400 s spun */
 }
 int64_t hx_uptime(int u) { return g_now - g_t0 + g_up0[u]; }
@@ -131,6 +139,7 @@ static struct {
          unexpected, lines;
 } g_c[2];
 static int g_verbose;
+static int g_seen_print;          /* HX_SEEN: print the panels' walk stats */
 static char g_unexp[256];
 /* inputs: the first ~latency after one is NOT expected to be in step -
    the other panel cannot apply what has not reached it yet (B-11: it
@@ -153,7 +162,7 @@ void hx_log(int u, const char *l)
     if (strstr(l, "seizing")) g_c[u].seize++;
     if (strstr(l, "adopted - I own")) g_c[u].adopt++;
     if (strstr(l, "re-entry")) g_c[u].reentry++;
-    if (g_verbose && (strstr(l, "walker") || strstr(l, "[W]")))
+    if (g_seen_print || (g_verbose && (strstr(l, "walker") || strstr(l, "[W]"))))
         printf("  [%c %+9.3fs] %s%s", 'A' + u, (g_now - g_t0) / 1e6, l,
                l[0] && l[strlen(l) - 1] == '\n' ? "" : "\n");
 }
@@ -226,7 +235,8 @@ typedef struct {
 #define QN 4096
 static pkt_t g_q[QN];
 static int g_qn;
-static int g_net;               /* 0 LAN, 1 DTIM, 2 DTIM + 10% loss */
+static int g_net;               /* 0 LAN, 1 DTIM, 2 DTIM + 10% loss,
+                                   3 FAST, 4 FAST + loss (below) */
 static uint64_t g_rng;
 static long g_sent, g_lost;
 static double rnd(void)
@@ -235,25 +245,51 @@ static double rnd(void)
     return (double)(g_rng >> 11) / 9007199254740992.0;
 }
 
+static void net_enqueue(int u, int type, const void *p, int len, int64_t at)
+{
+    if (g_qn >= QN) { fprintf(stderr, "queue full\n"); exit(2); }
+    pkt_t *k = &g_q[g_qn++];
+    k->at = at; k->to = 1 - u; k->type = type;
+    memcpy(&k->p, p, (size_t)len);
+}
+static int64_t at_lan(int64_t sent) { return sent + 1000 + (int64_t)(rnd() * 3000.0); }
+static int64_t at_dtim(int64_t sent)         /* the AP holds it for the DTIM */
+{
+    const int64_t dtim = 307200;
+    int64_t up = sent + 1000;
+    return ((up - g_t0 + dtim - 1) / dtim) * dtim + g_t0 + 500 +
+           (int64_t)(rnd() * 2500.0);
+}
+
+/* FAST (3, 4): the owner's AP with 0.74.2's fast path (sync.c send_fast):
+   walker inputs (11) and WORLDs (18) go to the peer by unicast - the link
+   rate, at once, the MAC retrying - plus one broadcast copy the AP holds
+   for the DTIM; keyframes (9) by unicast, a broadcast copy one time in
+   30; the camera mark (10), the oracle (16) and the NYE beacon by
+   broadcast as before. Loss (4): 10% of broadcasts, 1% of unicasts (MAC
+   retries make unicast loss rare). tools/gates checks sync.c keeps
+   exactly these types on the fast path. */
+static int g_kf_n;
 void hx_net_send(int u, int type, const void *p, int len)
 {
     int64_t sent = g_now + 1500;          /* end of the sender's render */
     if (g_census) return;
     g_sent++;
-    if (g_net == 2 && rnd() < 0.10) { g_lost++; return; }
-    int64_t at;
-    if (g_net == 0) {
-        at = sent + 1000 + (int64_t)(rnd() * 3000.0);
-    } else {                              /* AP holds it for the DTIM */
-        const int64_t dtim = 307200;
-        int64_t up = sent + 1000;
-        at = ((up - g_t0 + dtim - 1) / dtim) * dtim + g_t0 +
-             500 + (int64_t)(rnd() * 2500.0);
+    if (g_net >= 3) {
+        bool fast = type == 11 || type == 18 || type == 9;
+        int bc = type == 9 ? ((g_kf_n++ % 30) == 0) : (fast ? 1 : 1);
+        if (fast) {
+            if (g_net == 4 && rnd() < 0.01) g_lost++;
+            else net_enqueue(u, type, p, len, at_lan(sent));
+        }
+        for (int i = 0; i < bc; i++) {
+            if (g_net == 4 && rnd() < 0.10) { g_lost++; continue; }
+            net_enqueue(u, type, p, len, at_dtim(sent));
+        }
+        return;
     }
-    if (g_qn >= QN) { fprintf(stderr, "queue full\n"); exit(2); }
-    pkt_t *k = &g_q[g_qn++];
-    k->at = at; k->to = 1 - u; k->type = type;
-    memcpy(&k->p, p, (size_t)len);
+    if (g_net == 2 && rnd() < 0.10) { g_lost++; return; }
+    net_enqueue(u, type, p, len, g_net == 0 ? at_lan(sent) : at_dtim(sent));
 }
 
 static void deliver(const pkt_t *k)
@@ -399,8 +435,15 @@ static const input_t k_in_back[] = {          /* 5: the review's R4/R5 */
     { 450.0, 0, 1, 0 },
     { -1, 0, 0, 0 },
 };
+static const input_t k_in_egg[] = {           /* 6: the owner's asks (0.74.2) */
+    { 20.0, 0, 9, 0 },     /* walk ride, from A */
+    { 60.0, 1, 10, 0 },    /* walk base, from B: up he goes, then the door */
+    { 200.0, 1, 9, 0 },    /* ride again, from B */
+    { 201.0, 0, 9, 0 },    /* ...and from A a second later (one ride) */
+    { -1, 0, 0, 0 },
+};
 static const input_t *const k_scripts[] = {
-    NULL, k_in_field, k_in_race, k_in_fw, k_in_speed, k_in_back,
+    NULL, k_in_field, k_in_race, k_in_fw, k_in_speed, k_in_back, k_in_egg,
 };
 static int g_input_lead = 1;   /* steps ahead an input is stamped (HX_LEAD) */
 
@@ -486,7 +529,9 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
     g_wall_off[1] = c->woff1;
     u0_hx_setup(0, 2);
     u1_hx_setup(1, 2);
-    if (getenv("HX_NO_SKY") == NULL) {   /* both have heard A's announce */
+    if (getenv("HX_NO_SKY") == NULL &&   /* both have heard A's announce */
+        u0_whm_ui_sky_offset && u1_whm_ui_sky_offset &&
+        u0_whm_ui_sky_tz && u1_whm_ui_sky_tz) {
         int64_t off = hx_wall_us(0) - hx_tsf(0);
         g_unit = 0; u0_whm_ui_sky_offset(off); u0_whm_ui_sky_tz(0);
         g_unit = 1; u1_whm_ui_sky_offset(off); u1_whm_ui_sky_tz(0);
@@ -669,6 +714,14 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
     for (int q = 0; q < 2; q++) { r.rb[q] = s[q].rollbacks; r.rs[q] = s[q].resyncs; }
     r.wok = s[1].wld_ok; r.wdef = s[1].wld_defer; r.wstale = s[1].wld_stale;
     if (bad_since >= 0) r.bad_outside++;     /* still out at the end */
+    if (getenv("HX_SEEN")) {                 /* 'walk stats' of both panels */
+        extern void u0_whm_ui_walk_seen(void) __attribute__((weak)),
+                    u1_whm_ui_walk_seen(void) __attribute__((weak));
+        g_seen_print = 1;
+        if (u0_whm_ui_walk_seen) { g_unit = 0; u0_whm_ui_walk_seen(); }
+        if (u1_whm_ui_walk_seen) { g_unit = 1; u1_whm_ui_walk_seen(); }
+        g_seen_print = 0;
+    }
     return r;
 }
 static int frame_wait_test(void)
@@ -709,6 +762,103 @@ static int frame_wait_test(void)
     }
     g_fw_test = 0;
     return ok;
+}
+
+/* THE FLIP AT THE LINE (0.74.2, FS-5): the walker's wait wakes one lead
+   (8 ms) before its grid line, the frame for the line is drawn, and the
+   flip waits for the line itself - on the clock the wait used. Pass: every
+   wake lands one lead before a grid line (within the spin's step), every
+   flip lands ON its line (within 0.25 ms), a draw that overruns the lead
+   flips at once and is tallied late, and a clock that goes (link drop),
+   jumps (AP reboot) or freezes during the flip's wait never holds the flip
+   past the lead - and the grid carries on after it. */
+#if HX_FS5
+int64_t u0_hx_frame_wait_ex(int div, int64_t ahead);
+void u0_hx_line_wait(int64_t tf);
+int u0_hx_fw_tsf(void);
+void u0_hx_ln_tally(uint32_t *late, uint32_t *late_max, uint32_t *lost);
+#endif
+static int flip_line_test(void)
+{
+#if !HX_FS5
+    printf("FLIPLINE this tree flips when its draw ends (no flip at the "
+           "line) | FAIL\n");
+    return 0;
+#else
+    const int64_t per = 16667, ahead = 8000;
+    struct { const char *what; int64_t draw; int to; } st[] = {
+        { "steady, 3 ms draw      ", 3000, -1 },
+        { "steady, 7.5 ms draw    ", 7500, -1 },
+        { "draw overruns (11 ms)  ", 11000, -1 },
+        { "link drops mid-wait    ", 3000, 1 },
+        { "AP reboots mid-wait    ", 3000, 2 },
+        { "TSF freezes mid-wait   ", 3000, 3 },
+    };
+    int ok = 1;
+    g_fw_test = 1;
+    for (unsigned i = 0; i < sizeof(st) / sizeof(st[0]); i++) {
+        g_t0 = g_now = (13266LL * 600 + 580) * 1000000LL + 1234;
+        g_tsf_reboot = g_now + 1000000;
+        g_tsf_mode = 0;
+        uint32_t l0, m0, x0;
+        u0_hx_ln_tally(&l0, &m0, &x0);
+        int bad_grid = 0, bad_wake = 0, bad_flip = 0, frozen = 0, lates = 0;
+        int64_t worst_wake = 0, worst_flip = 0, worst_held = 0;
+        for (int k = 0; k < 40; k++) {
+            g_fw_delays = 0;
+            g_flip_at = -1;
+            if (setjmp(g_fw_jail)) { frozen = 1; break; }
+            int64_t r = u0_hx_frame_wait_ex(1, ahead);
+            int on_tsf = u0_hx_fw_tsf();
+            int64_t now = on_tsf ? hx_tsf(0) : hx_uptime(0);
+            if (r % per) bad_grid++;
+            int64_t wake = now - (r - ahead);      /* >= 0: not early */
+            bool after = st[i].to >= 0 && k == 11;  /* a clock change's
+                                                       first frame */
+            if (!after && (wake < 0 || wake > 400)) bad_wake++;
+            if (!after && wake > worst_wake) worst_wake = wake;
+            g_now += st[i].draw;                   /* the frame is drawn */
+            if (st[i].to >= 0 && k == 10) {        /* the clock goes now */
+                g_flip_at = g_fw_delays + 3;
+                g_flip_to = st[i].to;
+            }
+            int64_t t0 = g_now;
+            u0_hx_line_wait(r);
+            int64_t held = g_now - t0;
+            if (held > worst_held) worst_held = held;
+            int64_t fl = (on_tsf ? hx_tsf(0) : hx_uptime(0)) - r;
+            if (st[i].to >= 0 && k == 10) {
+                if (held > ahead + 2400) bad_flip++;    /* never held */
+            } else if (st[i].draw > ahead) {
+                if (held != 0) bad_flip++;              /* flip at once */
+                lates++;
+            } else {
+                if (fl < 0 || fl > 250) bad_flip++;     /* ON the line */
+                if (fl > worst_flip) worst_flip = fl;
+            }
+        }
+        uint32_t l1, m1, x1;
+        u0_hx_ln_tally(&l1, &m1, &x1);
+        int tally_ok = st[i].draw > ahead
+            ? (l1 - l0 == (uint32_t)lates && m1 >= 2800 && m1 <= 3400 &&
+               x1 == x0)
+            : (l1 == l0 && x1 - x0 == (st[i].to >= 0 ? 1u : 0u));
+        int pass = !frozen && !bad_grid && !bad_wake && !bad_flip && tally_ok;
+        ok &= pass;
+        printf("FLIPLINE %s | %s | wake <= %.2f ms after line-%d ms | flip "
+               "<= %.3f ms after the line | longest flip wait %.2f ms | late "
+               "%u (max %.2f ms) lost %u | %s\n", st[i].what,
+               frozen ? "FROZE" : bad_grid ? "OFF THE GRID" : "grid lines",
+               worst_wake / 1000.0, (int)(ahead / 1000), worst_flip / 1000.0,
+               worst_held / 1000.0, l1 - l0,
+               l1 > l0 ? m1 / 1000.0 : 0.0, x1 - x0,
+               pass ? "PASS" : "FAIL");
+        if (frozen) break;
+    }
+    g_tsf_mode = 0;
+    g_fw_test = 0;
+    return ok;
+#endif
 }
 
 static int report(const scen_t *c, int seed, const res_t *r)
@@ -799,34 +949,65 @@ int main(int argc, char **argv)
         { "AWAY-DTIM   ", F, 1, 5, 0, 100, 400,    D, 0, 0, 0, 0, 10, 640 },
         { "NYE         ", F, 1, 0, 0, 0, 0, 33 * 86400 + 86040, 40000, -30000,
                                                     0, 0, 4, 1320 },
+        /* 0.74.2 W10: the owner's AP with the fast path - inputs must be
+           STRICT (no frame after an input differs) as on a plain LAN */
+        { "FIELD-FAST  ", F, 3, 0, 0, 0, 0,        D, 0, 0, 0, 0, 10 },
+        { "INPUT-FAST  ", F, 3, 1, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
+        { "RACE-FAST   ", F, 3, 2, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
+        { "SPEEDS-FAST ", F, 3, 4, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
+        { "LOSS-FAST   ", F, 4, 1, 0, 0, 0,        D, 0, 0, 0, 0, 10 },
+        { "AWAY-FAST   ", F, 3, 5, 0, 100, 400,    D, 0, 0, 0, 0, 10, 640 },
+        /* the night ride and the door, asked for: every frame of both on
+           both panels, strict; and under the synth sky on its own */
+        { "EGG-FAST    ", F, 3, 6, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
+        { "EGG-DTIM    ", F, 1, 6, 0, 0, 0,        D, 0, 0, 0, 0, 4 },
+        { "SYNTH-RIDE  ", F, 3, 6, 0, 0, 0, 3 * 3600 + 30 * 60, 40000, -30000, 0, 0, 2, 0, 1 },
         { "XREJ", F, 1, 0, 0, 0, 0,                D, 0, 0, 0, 0, 10 },   /* debug */
     };
     if (getenv("HX_CENSUS")) {             /* the ritual census */
         static const char *stn[] = { "WALK", "CLIMB", "LADDER", "SLIDE",
             "FALL", "IDLE", "CROUCH", "JUMP", "LAND", "GOCHAIR", "SETUP",
             "SIT", "PACK", "SHIMMY", "POP", "BASE", "GOFIRE", "FIREB",
-            "FIRES", "FIRED", "GOHAM", "HAMS", "HAMI", "HAMD" };
+            "FIRES", "FIRED", "GOHAM", "HAMS", "HAMI", "HAMD", "RIDE" };
         typedef struct {
             double hours; long steps, enter[32];
-            long walkoff, w_high, w_high_top, w_high_top_clear, w_hop;
+            long walkoff, w_high, w_high_top, w_high_top_clear, w_hop, w_high_clear;
+            long synth_steps, windows, held;
         } cen_t;
         extern void u0_hx_census(int64_t, double, cen_t *);
         double hours = atof(getenv("HX_CENSUS"));
         g_census = 1;
-        g_t0 = g_now = (13266LL * 600) * 1000000LL;
+        /* the TSF the census starts at: the owner's router's (~92 days;
+           floats in an absolute world run out of precision there - 0.74.0
+           moved in 0.5 px steps), or HX_CENSUS_T0 windows of 600 s */
+        long long w0 = getenv("HX_CENSUS_T0") ? atoll(getenv("HX_CENSUS_T0"))
+                                              : 13266LL;
+        g_t0 = g_now = (w0 * 600) * 1000000LL;
         g_wall0 = DAY0 * 1000000LL;                 /* from midnight */
         u0_hx_setup(0, 2);
         cen_t c;
         u0_hx_census(g_t0, hours, &c);
-        printf("RITUAL CENSUS: %.0f simulated hours (%ld steps), 2-panel "
-               "world, wall clock from 00:00\n", c.hours, c.steps);
-        for (int i = 0; i < 24; i++)
-            printf("  %-8s entered %8ld times  (%.1f per hour)\n", stn[i],
-                   c.enter[i], c.enter[i] / c.hours);
+        /* rates over the steps the census itself ran (a window's entry
+           replay - after a held show window - is not counted) */
+        double hr = c.steps * 0.033 / 3600.0;
+        double shr = c.synth_steps * 0.033 / 3600.0;
+        printf("RITUAL CENSUS: %.0f simulated hours (%ld steps = %.2f h "
+               "counted; %ld windows, %ld held by a show), 2-panel world, "
+               "wall clock from 00:00\n", c.hours, c.steps, hr, c.windows,
+               c.held);
+        for (int i = 0; i < 25; i++)
+            printf("  %-8s entered %8ld times  (%.2f per hour)\n", stn[i],
+                   c.enter[i], hr > 0 ? c.enter[i] / hr : 0.0);
+        printf("  synth sky (> 0.5): %.2f h counted; RIDE %.2f per synth "
+               "hour (one per %.1f synth min)\n", shr,
+               shr > 0 ? c.enter[24] / shr : 0.0,
+               c.enter[24] ? shr * 60.0 / c.enter[24] : 0.0);
         printf("  walk-offs from a platform: %ld; of those high enough "
                "(fy <= %d): %ld; also top level: %ld; also clear air below: "
-               "%ld; preempted by a leap: %ld\n", c.walkoff, 57 - 26,
-               c.w_high, c.w_high_top, c.w_high_top_clear, c.w_hop);
+               "%ld; preempted by a leap: %ld; high + clear, any level "
+               "('walk base' takes these): %ld\n", c.walkoff, 57 - 26,
+               c.w_high, c.w_high_top, c.w_high_top_clear, c.w_hop,
+               c.w_high_clear);
         return 0;
     }
     int nbad = 0;
@@ -834,6 +1015,13 @@ int main(int argc, char **argv)
     if (!only || !strcmp(only, "FRAMEWAIT")) {
         pid_t pid = fork();
         if (pid == 0) { int k = frame_wait_test(); fflush(stdout); _exit(k ? 0 : 1); }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;
+    }
+    if (!only || !strcmp(only, "FLIPLINE")) {
+        pid_t pid = fork();
+        if (pid == 0) { int k = flip_line_test(); fflush(stdout); _exit(k ? 0 : 1); }
         int st = 0;
         waitpid(pid, &st, 0);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;

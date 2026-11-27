@@ -1,5 +1,6 @@
 # WHM - Prebuilt Flash Package
-version: v0.62.0
+version: in the tarball's name, and printed at boot and by `status`
+(the build takes it from version.txt - the only place it is written)
 
 Waveshare ESP32-S3-RGB-Matrix (N32R16) + P2.5 64x64 1/32 HUB75E.
 ESP-IDF v5.5.2, fullclean, gate-verified (diags=0, whlink PASS).

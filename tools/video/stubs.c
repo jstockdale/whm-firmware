@@ -78,6 +78,13 @@ time_t F(time)(time_t *t)
     return s;
 }
 void F(esp_rom_delay_us)(uint32_t us) { hv_sleep(UNIT, (int64_t)us); }
+/* main/whm_nap.c's blocking sub-tick wait: in the sim both are a sleep of
+   the calling task - the difference (spin vs block) is CPU the sim does
+   not model; tools/gates checks that sync.c never spins in the fan-out */
+/* the UI task is between its frame wait and the flip (vx_ui.c) */
+void F(hv_draw_mark)(int on) { hv_in_draw[UNIT] = on; }
+void F(whm_nap_init)(void) { }
+void F(whm_nap_us)(uint32_t us) { hv_sleep(UNIT, (int64_t)us); }
 void F(vTaskDelay)(TickType_t t) { hv_sleep(UNIT, (int64_t)t * 10000); }
 void F(vTaskDelete)(TaskHandle_t t) { (void)t; for (;;) hv_sleep(UNIT, 1000000000LL); }
 TaskHandle_t F(xTaskGetCurrentTaskHandle)(void) { return hv_cur_task(); }
@@ -269,6 +276,40 @@ esp_err_t F(nvs_set_u8)(nvs_handle_t h, const char *k, uint8_t v)
     snprintf(kk, sizeof(kk), "nvs%u.%s", (unsigned)h, k);
     return F(whm_settings_set_u8)(kk, v);
 }
+/* blobs (0.74.2: the write token of a panel without a fleet key) */
+static struct { char k[40]; uint8_t v[64]; size_t n; bool on; } s_blob[8];
+esp_err_t F(nvs_get_blob)(nvs_handle_t h, const char *k, void *o, size_t *len)
+{
+    for (int i = 0; i < 8; i++)
+        if (s_blob[i].on && s_blob[i].n && !strcmp(s_blob[i].k, k) && h == 1) {
+            if (o && *len < s_blob[i].n) return ESP_ERR_NVS_INVALID_LENGTH;
+            if (o) memcpy(o, s_blob[i].v, s_blob[i].n);
+            *len = s_blob[i].n;
+            return ESP_OK;
+        }
+    return ESP_ERR_NVS_NOT_FOUND;
+}
+esp_err_t F(nvs_set_blob)(nvs_handle_t h, const char *k, const void *v, size_t len)
+{
+    if (h != 1 || len > 64) return ESP_FAIL;
+    int f = -1;
+    for (int i = 0; i < 8; i++)
+        if (s_blob[i].on && !strcmp(s_blob[i].k, k)) { f = i; break; }
+    for (int i = 0; f < 0 && i < 8; i++) if (!s_blob[i].on) f = i;
+    if (f < 0) return ESP_ERR_NO_MEM;
+    strlcpy(s_blob[f].k, k, sizeof(s_blob[f].k));
+    memcpy(s_blob[f].v, v, len);
+    s_blob[f].n = len;
+    s_blob[f].on = true;
+    return ESP_OK;
+}
+esp_err_t F(nvs_erase_key)(nvs_handle_t h, const char *k)
+{
+    (void)h;
+    for (int i = 0; i < 8; i++)
+        if (s_blob[i].on && !strcmp(s_blob[i].k, k)) s_blob[i].on = false;
+    return ESP_OK;
+}
 esp_err_t F(nvs_commit)(nvs_handle_t h) { (void)h; return ESP_OK; }
 void F(nvs_close)(nvs_handle_t h) { (void)h; }
 
@@ -308,6 +349,13 @@ int F(rename)(const char *a, const char *c)
 int F(unlink)(const char *p) { char b[600]; return unlink(sdp(p, b, sizeof(b))); }
 bool F(whm_storage_mounted)(void) { return true; }
 CHECK(whm_storage_mounted);
+esp_err_t F(whm_storage_stats)(uint32_t *total_mb, uint32_t *free_mb)
+{
+    *total_mb = 1024;
+    *free_mb = (uint32_t)hv_card_free_mb[UNIT];
+    return ESP_OK;
+}
+CHECK(whm_storage_stats);
 
 /* ---- Wi-Fi ----------------------------------------------------------- */
 esp_err_t F(whm_wifi_ip4)(uint32_t *ip, uint32_t *mask)
@@ -484,8 +532,11 @@ esp_err_t F(httpd_query_key_value)(const char *q, const char *k, char *v, size_t
 }
 esp_err_t F(httpd_req_get_hdr_value_str)(httpd_req_t *r, const char *f, char *v, size_t n)
 {
-    if (strcasecmp(f, "Range") || !R(r)->range[0]) return ESP_ERR_NOT_FOUND;
-    strlcpy(v, R(r)->range, n);
+    const char *x = !strcasecmp(f, "Range") ? R(r)->range
+                  : !strcasecmp(f, "Authorization") ? R(r)->auth : "";
+    if (!x[0]) return ESP_ERR_NOT_FOUND;
+    if (strlen(x) >= n) return ESP_ERR_HTTPD_RESULT_TRUNC;
+    strlcpy(v, x, n);
     return ESP_OK;
 }
 int F(httpd_req_to_sockfd)(httpd_req_t *r) { return (int)R(r)->client_ip; }
@@ -508,8 +559,11 @@ void F(hv_dispatch)(hv_req_t *q)
         if (!m) continue;
         esp_err_t e = s_uris[i].handler(&r);
         if (!q->status) q->status = e == ESP_OK ? 200 : -1;
-        if (e != ESP_OK && q->body_off < q->body_len && !q->resp_len)
-            q->status = -1;                   /* closed without a reply */
+        /* ESP_FAIL closes the socket; with body bytes still unread lwIP
+           RESETS it, and the reset destroys any reply already written
+           (0.74.1 review #1: the old model counted that reply as heard) */
+        if (e != ESP_OK && q->body_off < q->body_len)
+            q->status = -1;
         return;
     }
     q->status = 405;
@@ -604,16 +658,21 @@ CHECK(whm_mp3_progress);
         console task. 'media' runs the real cmd_media (extracted from
         console.c at build time, gen_console.c) ----------------------- */
 extern int F(hv_cmd_media)(int argc, char **argv);
+extern int F(hv_cmd_fleet)(int argc, char **argv);
+extern int F(hv_cmd_http)(int argc, char **argv);
 extern void F(hv_sync_strict)(int on);
+/* ESP-IDF's own splitter (components/console/split_argv.c, compiled in by
+   run_video_harness.sh): quotes and escapes split exactly as on a panel */
+size_t hv_split_argv(char *line, char **argv, size_t argv_size);
 static int run_line(const char *line)
 {
     char buf[200], *argv[12];
-    int argc = 0;
     strlcpy(buf, line, sizeof(buf));
-    for (char *t = strtok(buf, " "); t && argc < 12; t = strtok(NULL, " "))
-        argv[argc++] = t;
+    int argc = (int)hv_split_argv(buf, argv, 12);
     if (!argc) return 0;
     if (!strcmp(argv[0], "media")) return F(hv_cmd_media)(argc, argv);
+    if (!strcmp(argv[0], "fleet")) return F(hv_cmd_fleet)(argc, argv);
+    if (!strcmp(argv[0], "http")) return F(hv_cmd_http)(argc, argv);
     if (!strcmp(argv[0], "screen") && argc > 1)
         return F(whm_ui_screen_set)(argv[1]) ? 0 : 1;
     if (!strcmp(argv[0], "pattern") && argc > 1) {
@@ -623,10 +682,6 @@ static int run_line(const char *line)
     if (!strcmp(argv[0], "secure") && argc > 2) {
         F(hv_sync_strict)(!strcmp(argv[2], "on"));
         return 0;
-    }
-    if (!strcmp(argv[0], "fleet") && argc > 1) {
-        const char *rest = line + 6;
-        return F(whm_sync_fleet_send_to)(NULL, rest) == ESP_OK ? 0 : 1;
     }
     if (!strcmp(argv[0], "sync") && argc > 2 && !strcmp(argv[1], "media"))
         return F(whm_media_sync)(argv[2]) == ESP_OK ? 0 : 1;

@@ -48,6 +48,13 @@ const char *k_names[HV_UNITS] = { "One", "Two", "Three" };
 net_cfg_t g_net;
 net_stats_t g_ns;
 int hv_mask_host;
+int hv_card_free_mb[HV_UNITS];
+int hv_in_draw[HV_UNITS];
+/* the client's Authorization header (0.74.2 write token): "auto" sends
+   "Bearer <the serving panel's own token>" - an operator who ran 'http
+   token' there; "" sends none; anything else is sent as typed */
+static char g_auth[96] = "auto";
+void sim_http_auth(const char *a) { snprintf(g_auth, sizeof(g_auth), "%s", a ? a : ""); }
 int hv_unit_down[HV_UNITS];          /* 1: unplugged - nothing in or out */
 shown_log_t g_shown[HV_UNITS];
 t15_t *g_t15;
@@ -299,7 +306,13 @@ int64_t sim_tsf(int u)
     if (g_net.tsf_jump_at && g_now >= g_net.tsf_jump_at) return g_now - g_net.tsf_jump_by;
     return g_now;
 }
-int64_t hv_tsf(int u) { return sim_tsf(u); }
+int64_t hv_tsf(int u)
+{
+    if (g_net.tsf_drop_len && u == g_net.tsf_drop_u && g_now >= g_net.tsf_drop_at &&
+        g_now < g_net.tsf_drop_at + g_net.tsf_drop_len)
+        return 0;                       /* that panel's link is down */
+    return sim_tsf(u);
+}
 int64_t hv_uptime(int u) { return g_now - g_boot + 1000000 + (int64_t)u * 1234; }
 int64_t hv_wall_us(int u) { (void)u; return 1764000000LL * 1000000LL + (g_now - T0_TSF); }
 uint32_t hv_rand(int u) { return xs(&g_rng[u < 0 ? HV_UNITS : u]); }
@@ -444,6 +457,13 @@ int sim_http(int u, int method, const char *uri, const uint8_t *body, size_t len
     r->body = body; r->body_len = len;
     r->chunk = 1460;
     r->client_ip = client_ip;
+    if (!strcmp(g_auth, "auto")) {
+        char t[40];
+        if (U[u].whm_sync_http_token && U[u].whm_sync_http_token(t, sizeof(t)))
+            snprintf(r->auth, sizeof(r->auth), "Bearer %s", t);
+    } else {
+        snprintf(r->auth, sizeof(r->auth), "%s", g_auth);
+    }
     r->waiter = g_cur;
     if (g_hqn[u] == 32) die("http queue full");
     g_hq[u][g_hqn[u]++] = r;
@@ -540,6 +560,8 @@ static void mkd(const char *p) { mkdir(p, 0777); }
 void sim_reset(int n, const char *sdroot)
 {
     ufn_setup();
+    sim_http_auth("auto");
+    for (int u = 0; u < HV_UNITS; u++) hv_card_free_mb[u] = 900;
     g_nunits = n;
     g_now = T0_TSF;
     g_boot = g_now;

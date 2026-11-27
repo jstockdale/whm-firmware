@@ -7,14 +7,19 @@ and .whm/.mp3 uploads (docs/MEDIA.md).
   browser cast:    python3 tools/whmcast.py --host one.local --serve 8090
                    then open http://localhost:8090/live - screen share and
                    camera need a secure context, and localhost is one
-  upload:          python3 tools/whmcast.py --host one.local,two.local --upload a.whm b.mp3
-                   (open the window first: 'media recv' on the panel, or
-                   'fleet media recv' on the anchor)
+  upload:          python3 tools/whmcast.py --host one.local,two.local --upload a.whm "My Song.mp3"
+
+Casting and uploads need the panel's write token ('http token' on its
+console). Give it with --token or $WHM_TOKEN; with neither, whmcast asks
+the panel over ssh (`ssh <host> http token` - the key that opens its
+shell; --ssh names another ssh target, e.g. an alias). A fleet with a key
+shares one token; a panel without one has its own.
 
 Casting paces frames on the wall clock (late frames are skipped, so pts
 stays true), clamps --fps to 30 and the size to 512x64, and stops with a
-message on any refusal (HTTP 4xx). Exit 0 ok, 1 the panel refused or the
-link failed, 2 bad arguments or a missing dependency.
+message on any refusal (HTTP 4xx). Uploads ask the panel first (GET
+/upload), so a refusal never costs the transfer. Exit 0 ok, 1 the panel
+refused or the link failed, 2 bad arguments or a missing dependency.
 """
 import argparse
 import http.client
@@ -22,6 +27,7 @@ import http.server
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -35,6 +41,55 @@ MAX_FPS = 30                      # whm_media.h WHM_LIVE_MAX_FPS
 # spaces fine (URL-escaped on the wire); no / \ : * ? " < > | or control
 # characters; no leading dot/space, no space/dot right before the extension
 NAME_OK = re.compile(r'^(?![. ])[^/\\:*?"<>|\x00-\x1f\x7f]{1,59}(?<![ .])\.(?i:whm|mp3)$')
+TOKEN_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+TOKEN_HELP = ("the token is 'http token' on the panel's console (USB, or: ssh <panel> http "
+              "token); pass it with --token or WHM_TOKEN")
+
+
+def fetch_token(target):
+    """`ssh <target> http token` - the panel prints its write token alone."""
+    if not shutil.which("ssh"):
+        return None, "no ssh on PATH"
+    try:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target,
+                            "http token"], capture_output=True, text=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        return None, "ssh %s timed out" % target
+    except OSError as e:
+        return None, "ssh: %s" % e
+    out = r.stdout.strip()
+    if r.returncode == 0 and TOKEN_RE.match(out):
+        return out.lower(), None
+    why = (r.stderr.strip() or out or "exit %d" % r.returncode).splitlines()
+    return None, "ssh %s http token: %s" % (target, why[-1][:160] if why else "no output")
+
+
+class Tokens:
+    """--token / $WHM_TOKEN for every host, else each host's own over ssh."""
+
+    def __init__(self, given, ssh_target=None):
+        self.given = (given or os.environ.get("WHM_TOKEN", "")).strip()
+        self.ssh_target, self.cache = ssh_target, {}
+        if self.given and not TOKEN_RE.match(self.given):
+            sys.exit("whmcast: the token is 24 hex digits; got %r" % self.given[:40])
+
+    def get(self, host, fresh=False):
+        if self.given and not fresh:
+            return self.given
+        if host in self.cache and not fresh:
+            return self.cache[host]
+        tgt = self.ssh_target or host.split(":")[0]
+        print("whmcast: asking %s for its token over ssh..." % tgt)
+        tok, why = fetch_token(tgt)
+        if not tok:
+            print("whmcast: no token: %s\n         %s" % (why, TOKEN_HELP))
+            return None
+        self.cache[host] = tok
+        return tok
+
+
+def auth(tok):
+    return {"Authorization": "Bearer " + tok} if tok else {}
 
 
 class Panel:
@@ -60,7 +115,10 @@ class Panel:
         return 0, "unreachable"
 
 
-def cast(host, frames, w, h, fps):
+def cast(host, frames, w, h, fps, tokens):
+    tok = tokens.get(host)
+    if not tok:
+        return 1
     p = Panel(host)
     t0 = time.monotonic()
     k = sent = ok = skipped = streak = 0
@@ -75,7 +133,7 @@ def cast(host, frames, w, h, fps):
         if due > now:
             time.sleep(due - now)
         st, txt = p.req("POST", "/stream/frame?w=%d&h=%d&pts=%d" % (w, h, int(k * 1000 / fps)),
-                        body=rle(raw, w, h))
+                        body=rle(raw, w, h), headers=auth(tok))
         sent += 1
         k += 1
         if st == 200:
@@ -87,6 +145,8 @@ def cast(host, frames, w, h, fps):
             continue
         if 400 <= st < 500:
             print("whmcast: %s REFUSED frame %d: HTTP %d %s" % (host, k - 1, st, txt))
+            if st == 401:
+                print("         " + TOKEN_HELP)
             return 1
         streak += 1
         print("whmcast: frame %d not taken (%s) - %s" % (k - 1, "HTTP %d" % st if st else "no reply", txt))
@@ -112,7 +172,10 @@ def screen_frames(w, h):
             yield im.tobytes()
 
 
-def serve(host, port):
+def serve(host, port, tokens):
+    tok = tokens.get(host)
+    if not tok:
+        return 1
     p = Panel(host)
     st, page = p.req("GET", "/live")
     if st != 200:
@@ -146,13 +209,16 @@ def serve(host, port):
             body = self.rfile.read(n)
             if u.path != "/stream/frame":
                 return self.reply(404, "text/plain", "only /stream/frame here")
+            hd = auth(tok)                   # the page's own token wins
+            if self.headers.get("Authorization"):
+                hd = {"Authorization": self.headers["Authorization"]}
             with lock:                       # one panel connection, in order
-                code, txt = p.req("POST", self.path, body=body)
+                code, txt = p.req("POST", self.path, body=body, headers=hd)
             self.reply(code or 502, "text/plain", txt if code else "panel unreachable: " + txt)
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
     print("whmcast: serving %s's cast page - open http://localhost:%d/live" % (host, port))
-    print("         (frames go to http://%s/stream/frame; Ctrl-C ends)" % host)
+    print("         (frames go to http://%s/stream/frame with the token; Ctrl-C ends)" % host)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -160,29 +226,44 @@ def serve(host, port):
     return 0
 
 
-def upload(hosts, files):
+def upload(hosts, files, tokens):
     bad = 0
     for f in files:
         name = os.path.basename(f)
         if not NAME_OK.match(name):
-            sys.exit("whmcast: '%s' - panel names are [A-Za-z0-9._-], 5..63 chars, no "
-                     "leading '.', ending .whm or .mp3; rename it" % name)
+            sys.exit("whmcast: '%s' - a panel takes 5..63 bytes ending .whm or .mp3; spaces are "
+                     "fine, but not / \\ : * ? \" < > | or a leading dot or space; rename it" % name)
         if name.lower().endswith(".whm"):
             why = whm_check(f)
             if why:
                 sys.exit("whmcast: %s is not a valid .whm: %s" % (f, why))
     for host in hosts:
+        tok = tokens.get(host)
+        if not tok:
+            bad += len(files)
+            continue
         p = Panel(host, timeout=30)
         for f in files:
             name = os.path.basename(f)
             size = os.path.getsize(f)
+            q = "/upload?n=%s&s=%d" % (urllib.parse.quote(name, safe=""), size)
+            st, txt = p.req("GET", q, headers=auth(tok))
+            if st == 401 and not tokens.given:
+                tok = tokens.get(host, fresh=True) or tok     # a key arrived since
+                st, txt = p.req("GET", q, headers=auth(tok))
+            if st == 404:
+                st = 200                     # a 0.74.1 panel: no preflight
+            if st != 200:
+                print("whmcast: %s refuses %s (%d B): %s %s" % (host, name, size, st or "no reply",
+                                                                txt))
+                if st == 401:
+                    print("         " + TOKEN_HELP)
+                bad += 1
+                continue
             with open(f, "rb") as fh:
-                st, txt = p.req("PUT", "/media/" + urllib.parse.quote(name), body=fh,
-                                headers={"Content-Length": str(size)})
+                st, txt = p.req("PUT", "/media/" + urllib.parse.quote(name, safe=""), body=fh,
+                                headers=dict(auth(tok), **{"Content-Length": str(size)}))
             print("whmcast: %s <- %s (%d B): %s %s" % (host, name, size, st or "no reply", txt))
-            if st == 403:
-                print("         open the window first: 'media recv' on %s, or 'fleet media "
-                      "recv' on the anchor" % host)
             if st != 201:
                 bad += 1
     return 1 if bad else 0
@@ -196,7 +277,11 @@ def main():
     ap.add_argument("--file", help="cast this video/GIF (ffmpeg)")
     ap.add_argument("--serve", type=int, metavar="PORT", help="serve the cast page on localhost")
     ap.add_argument("--upload", nargs="+", metavar="FILE", help="PUT .whm/.mp3 files")
+    ap.add_argument("--token", help="the panel's write token ('http token'; default $WHM_TOKEN, "
+                    "else asked over ssh)")
+    ap.add_argument("--ssh", metavar="TARGET", help="ssh target for the token (default: the host)")
     a = ap.parse_args()
+    tokens = Tokens(a.token, a.ssh)
     hosts = [h.strip() for h in a.host.split(",") if h.strip()]
     if not hosts:
         ap.error("--host")
@@ -204,11 +289,11 @@ def main():
         for f in a.upload:
             if not os.path.isfile(f):
                 ap.error("no such file: %s" % f)
-        sys.exit(upload(hosts, a.upload))
+        sys.exit(upload(hosts, a.upload, tokens))
     if len(hosts) != 1:
         ap.error("cast and serve take one --host (the ingest panel fans out)")
     if a.serve:
-        sys.exit(serve(hosts[0], a.serve))
+        sys.exit(serve(hosts[0], a.serve, tokens))
     w, h = parse_size(a.size)
     fps = a.fps
     if not 0 < fps:
@@ -221,8 +306,8 @@ def main():
             ap.error("no such file: %s" % a.file)
         if not shutil.which("ffmpeg"):
             sys.exit("whmcast: --file needs ffmpeg on PATH (apt install ffmpeg / brew install ffmpeg)")
-        sys.exit(cast(hosts[0], frames_raw(a.file, w, h, fps), w, h, fps))
-    sys.exit(cast(hosts[0], screen_frames(w, h), w, h, fps))
+        sys.exit(cast(hosts[0], frames_raw(a.file, w, h, fps), w, h, fps, tokens))
+    sys.exit(cast(hosts[0], screen_frames(w, h), w, h, fps, tokens))
 
 
 if __name__ == "__main__":

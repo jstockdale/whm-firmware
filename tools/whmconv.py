@@ -62,15 +62,22 @@ def frames_raw(path, w, h, fps):
                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                          stdout=subprocess.PIPE)
     n = w * h * 3
+    done = False
     try:
         while True:
             b = p.stdout.read(n)
             if len(b) < n:
+                done = True
                 break
             yield b
     finally:
         p.stdout.close()
-        if p.wait() != 0:
+        if not done:
+            # the consumer stopped early (a refusal, Ctrl-C): ffmpeg dies of
+            # the closed pipe, which is not a decode error - say nothing
+            p.kill()
+            p.wait()
+        elif p.wait() != 0:
             raise SystemExit("whmconv: ffmpeg could not decode %s" % path)
 
 
@@ -121,6 +128,9 @@ def main():
     ap.add_argument("--check", metavar="WHM", help="validate a .whm and exit")
     a = ap.parse_args()
     if a.check:
+        if not os.path.isfile(a.check):
+            print("whmconv: no such file: %s" % a.check, file=sys.stderr)
+            sys.exit(2)
         why = check(a.check)
         print("%s: %s" % (a.check, why or "ok"))
         sys.exit(1 if why else 0)
@@ -130,21 +140,29 @@ def main():
     if not 0 < a.fps <= MAX_FPS:
         ap.error("--fps must be in (0, %d]" % MAX_FPS)
     if not os.path.exists(a.inp):
-        sys.exit("whmconv: no such file: %s" % a.inp)
+        print("whmconv: no such file: %s" % a.inp, file=sys.stderr)
+        sys.exit(2)
     need_ffmpeg()
     tmp = a.out + ".part"
     n = 0
-    with open(tmp, "wb") as f:
-        f.write(b"\0" * 32)
-        for raw in frames_raw(a.inp, w, h, a.fps):
-            p = rle(raw, w, h)
-            f.write(struct.pack("<I", len(p)))
-            f.write(p)
-            n += 1
-        if not n:
-            sys.exit("whmconv: %s gave no frames" % a.inp)
-        f.seek(0)
-        f.write(HDR.pack(b"WHMV", 1, 0, w, h, int(round(a.fps * 256)), n, 1 if a.loop else 0))
+    try:
+        with open(tmp, "wb") as f:
+            f.write(b"\0" * 32)
+            for raw in frames_raw(a.inp, w, h, a.fps):
+                p = rle(raw, w, h)
+                f.write(struct.pack("<I", len(p)))
+                f.write(p)
+                n += 1
+            if not n:
+                sys.exit("whmconv: %s gave no frames" % a.inp)
+            f.seek(0)
+            f.write(HDR.pack(b"WHMV", 1, 0, w, h, int(round(a.fps * 256)), n, 1 if a.loop else 0))
+    except BaseException:
+        try:                                  # no half-written .part left behind
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     os.replace(tmp, a.out)
     print(a.out, n, "frames", "%.1fKB" % (os.path.getsize(a.out) / 1024))
 

@@ -83,15 +83,21 @@ int       whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h,
 void      whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
                              uint32_t *txfail);
 
-/* ---- the unicast peer table (0.74.1) ---------------------------------
+/* ---- the unicast peer table (0.74.1; trust 0.74.2) --------------------
    Each peer's IPv4 is learned from the source address of its type-1
-   announce (and of a sealed type-8 beacon), keyed by node name, kept only
-   when it is on this unit's own subnet, one entry per address, and
-   expired after WHM_SYNC_UPEER_TTL_MS without a refresh. Announces are
-   unsealed today (audit B-4): a LAN host can add a destination, never a
-   second copy to one address, never one off the subnet. Use it to send
-   what would otherwise be a broadcast (held for DTIM, no ACK, basic rate)
-   to each panel directly. */
+   announce, keyed by node name, kept only when it is on this unit's own
+   subnet, one name per address, and expired after WHM_SYNC_UPEER_TTL_MS
+   without a refresh. A keyed 0.74.2 panel also sends a VERIFIED copy of
+   its announce: sealed with the fleet key over the announce and the
+   address it is sent from, so a replay from anywhere else fails. Only a
+   verified copy moves a name to a new address. An unverified note (the
+   plain announce, a sealed beacon, a 0.74.1 peer) refreshes an entry at
+   its own address, adds a new name, or keeps a second address beside an
+   unverified name until one expires - never more than two - and never
+   moves or evicts a verified entry. So a LAN host can add a destination
+   (a name the fleet has not verified) but cannot take a verified panel
+   off the table. Use it to send what would otherwise be a broadcast (held
+   for DTIM, no ACK, basic rate) to each panel directly. */
 #define WHM_SYNC_UPEER_TTL_MS 20000
 typedef struct {
     char     name[16];
@@ -111,8 +117,12 @@ void whm_sync_brief(int *role, int *fresh, int *stale,
 void whm_sync_set_tap(void (*cb)(const uint8_t *, int));
 void whm_sync_inject(const uint8_t *buf, int len, bool rebroadcast);
 esp_err_t whm_sync_fleet_send_to(const char *target, const char *line);
-uint32_t  whm_sync_lead_ms(void);
+uint32_t  whm_sync_lead_ms(void);          /* the configured lead */
 void      whm_sync_set_lead_ms(uint32_t ms);
+void      whm_sync_set_lead_adapt(bool on);  /* adaptive lead (0.74.2) */
+/* one-way delay of fast-path datagrams heard here, 0.1 ms units (0.74.2) */
+void      whm_sync_owd_stats(uint16_t *med_q, uint16_t *p95_q,
+                             uint16_t *max_q, uint8_t *n);
 void      whm_sync_defer_line(const char *line, int64_t at);
 void      whm_sync_defer_line_ex(const char *line, int64_t at,
                                  const char *origin, bool bcast);

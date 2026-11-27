@@ -47,6 +47,20 @@ void hx_state(hx_state_t *o)
 /* the frame grid's wait, exercised directly (FS-3): every screen's frame
    goes through it */
 int64_t hx_frame_wait(int div) { return ui_frame_wait_div(div); }
+#if HX_FS5
+/* the flip at the line (0.74.2, FS-5): the wait that wakes ahead, the
+   wait for the line, and the tallies the [W] line prints */
+int64_t hx_frame_wait_ex(int div, int64_t ahead)
+{
+    return ui_frame_wait_ex(div, ahead);
+}
+void hx_line_wait(int64_t tf) { ui_line_wait(tf); }
+int hx_fw_tsf(void) { return s_fw_tsf ? 1 : 0; }
+void hx_ln_tally(uint32_t *late, uint32_t *late_max, uint32_t *lost)
+{
+    *late = s_ln_late; *late_max = s_ln_late_max; *lost = s_ln_lost;
+}
+#endif
 
 
 /* PIXEL-PERFECT (0.74.1): draw the OTHER strip from this panel's own state
@@ -66,7 +80,9 @@ extern void hx_census_clock(int64_t t);       /* -> driver (stubs.c) */
 typedef struct {
     double hours;
     long steps, enter[32];
-    long walkoff, w_high, w_high_top, w_high_top_clear, w_hop;
+    long walkoff, w_high, w_high_top, w_high_top_clear, w_hop, w_high_clear;
+    long synth_steps, windows, held;   /* 0.74.2: steps under the synth sky
+                                          (> 0.5), windows, held windows */
 } hx_census_t;
 
 void hx_census(int64_t tsf0, double hours, hx_census_t *o)
@@ -78,7 +94,19 @@ void hx_census(int64_t tsf0, double hours, hx_census_t *o)
     while (t < end) {
         hx_census_clock(t);
         pat_walker(t);                 /* resets/replays at each window */
+        o->windows++;
+        /* a show HOLDS its window past the 600 s turn (0.74.2, W6): the
+           window runs to wk_window_end(), not to the next 600 s line -
+           stepping to the line and asking for "the next window" there
+           re-entered the held one forever (the census hung at the first
+           midnight show) */
+#if WK_V3
+        uint32_t win = wk_last_counter(s_wk_anchor) + 1u;
+        if (wk_window_end(s_wk_anchor) > (s_wk_anchor + 1) * WK_ANCHOR_US)
+            o->held++;
+#else                                  /* an older tree: no held windows */
         uint32_t win = (uint32_t)(WK_ANCHOR_US / WK_TICK_US);
+#endif
         while (s_wk_steps < win) {
             int64_t ts = s_wk_anchor * WK_ANCHOR_US +
                          (int64_t)(s_wk_steps + 1) * WK_TICK_US;
@@ -88,6 +116,9 @@ void hx_census(int64_t tsf0, double hours, hx_census_t *o)
             wk_advance_one(ts, s_w_n);
             s_wk_steps++;
             o->steps++;
+#if WK_V3
+            if (wk_synth_at(ts) > 0.5f) o->synth_steps++;
+#endif
             if (s_wk.st != pre.st && s_wk.st < 32) o->enter[s_wk.st]++;
             int fy = (int)lroundf(pre.y);
             /* the walk-off branch: WALK on a platform, then FALL, BASE or
@@ -104,11 +135,18 @@ void hx_census(int64_t tsf0, double hours, hx_census_t *o)
                     bool top = wk_base_top(fy);
                     bool clr = wk_base_clear(x2, fy, pre.dir);
                     s_wk.x = sx;
+                    if (clr) o->w_high_clear++;
                     if (top) { o->w_high_top++; if (clr) o->w_high_top_clear++; }
                 }
             }
         }
-        /* next window */
-        t = (s_wk_anchor + 1) * WK_ANCHOR_US + 1;
+        /* next window: the first instant past this one's end */
+#if WK_V3
+        int64_t nt = wk_window_end(s_wk_anchor) + 1;
+#else
+        int64_t nt = (s_wk_anchor + 1) * WK_ANCHOR_US + 1;
+#endif
+        if (nt <= t) nt = t + WK_ANCHOR_US;     /* never stand still */
+        t = nt;
     }
 }

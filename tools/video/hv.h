@@ -37,6 +37,8 @@ const char *hv_sd_root(int u);
 void    hv_file_hook(int u, const char *op);
 uint32_t hv_rand(int u);
 extern int hv_mask_host;                 /* 1: every peer is off-subnet */
+extern int hv_card_free_mb[HV_UNITS];    /* whm_storage_stats' free MB */
+extern int hv_in_draw[HV_UNITS];         /* UI task: frame wait .. flip */
 
 /* HTTP: one record per request, server and client side */
 typedef struct hv_req {
@@ -48,6 +50,7 @@ typedef struct hv_req {
     size_t chunk;               /* recv() delivers at most this per call */
     uint32_t client_ip;
     char range[48];
+    char auth[96];              /* Authorization: (0.74.2 write token) */
     int status;                 /* response */
     char status_line[64];
     char ctype[48];

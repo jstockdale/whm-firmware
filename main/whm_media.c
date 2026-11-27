@@ -91,6 +91,8 @@ static bool s_engaged;                /* the media pattern is up for us */
 EXT_RAM_BSS_ATTR static uint8_t s_cache[64 * 64 * 3];   /* frame on show */
 static bool s_cache_ok;
 static int64_t s_last_tsf;            /* clock-jump detection */
+static int64_t s_last_tsf_up;         /* ...the uptime it was read at */
+static bool s_tsf_gap;                /* no TSF since s_last_tsf: holding */
 
 typedef struct {
     FILE    *f;
@@ -132,6 +134,7 @@ static char s_from[16];               /* the sender holding the lane */
 static int64_t s_last_up;             /* uptime of its last accepted frag */
 static int64_t s_ready_up;            /* ...of its last COMPLETE frame */
 static char s_mute[16];               /* 'media stop'ped: ignored till idle */
+static char s_other[16];              /* the ingest a local cast lost to */
 static int64_t s_mute_up;
 static int64_t s_arm_until;           /* 'media live' arms without a sender */
 static int64_t s_ring_up;             /* uptime the ring was last used */
@@ -378,6 +381,7 @@ void whm_media_after_present(void)
     fp_t *p = &s_fp;
     if (s_state != MS_FILE || !p->f || p->ended || p->failed) return;
     int64_t t = whm_wifi_tsf_now();
+    if (t <= 0) return;                     /* no show clock: holding */
     int64_t nx = fp_due_frame(p, t + GRID_US);
     if (p->ended) { p->ended = false; return; }  /* the draw decides */
     if (nx < 0) nx = 0;
@@ -385,11 +389,14 @@ void whm_media_after_present(void)
         nx++;
         if (nx >= (int64_t)p->nframes) { if (!p->loop) return; nx = 0; }
     }
-    if ((uint32_t)nx < p->nidx) {
-        if (p->buf_fi != (int32_t)nx) fp_read(p, (uint32_t)nx);
-    } else {
-        fp_index(p, (uint32_t)nx, IDX_PER_IDLE);
-    }
+    /* index ahead AND read, in this one call (0.74.2, 0.74.1 review #4):
+       0.74.1 only indexed when the next frame was unindexed, and read it
+       on the NEXT call - above 30 fps that call is the draw of the line
+       it falls due on, and the card read landed before the flip */
+    if ((uint32_t)nx >= p->nidx)
+        fp_index(p, (uint32_t)nx + IDX_PER_IDLE, IDX_PER_IDLE);
+    if ((uint32_t)nx < p->nidx && p->buf_fi != (int32_t)nx)
+        fp_read(p, (uint32_t)nx);
 }
 
 /* ------------------------------------------------------------ LIVE ring */
@@ -492,9 +499,26 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
             }
             s_mute[0] = 0;
         }
+        /* ONE LANE, ONE SENDER (0.74.2, 0.74.1 review #5): a client
+           casting to a second panel split the fleet - each ingest kept
+           its own lane and every client heard 200. Now: (1) a panel that
+           has heard another ingest within the idle window refuses a local
+           cast even while that sender is muted here; (2) when two senders
+           are live at once, the lower name (strcasecmp) takes the lane on
+           every panel - the same answer everywhere, however the frames
+           raced - and the other's frames, and its client, are refused */
+        bool local = !strncmp(from, whm_sync_node_name(), 16);
+        if (local && s_mute[0] && strncmp(s_mute, from, 16) &&
+            up - s_mute_up < WHM_LIVE_IDLE_MS * 1000LL) {
+            strlcpy(s_other, s_mute, sizeof(s_other));
+            rc = WHM_LV_E_OTHER;
+            break;
+        }
         if (strncmp(s_from, from, 16)) {
-            if (s_from[0] && up - s_last_up < WHM_LIVE_IDLE_MS * 1000LL) {
-                rc = WHM_LV_E_SENDER;
+            if (s_from[0] && up - s_last_up < WHM_LIVE_IDLE_MS * 1000LL &&
+                strcasecmp(from, s_from) > 0) {
+                if (local) strlcpy(s_other, s_from, sizeof(s_other));
+                rc = local ? WHM_LV_E_OTHER : WHM_LV_E_SENDER;
                 break;
             }
             strlcpy(s_from, from, sizeof(s_from));   /* the lane changes */
@@ -806,13 +830,28 @@ void whm_media_poll(void)
           screen stays until the downbeat / the first frame's due line */
     int64_t t = whm_wifi_tsf_now();
     if (s_state != MS_OFF && !s_engaged && t > 0 && due_soon(t)) engage();
-    /* 4. the clock jumped (router reboot, link loss): nothing on the old
-          timeline can fall due on the new one */
-    bool jump = t <= 0 || (s_last_tsf > 0 && t < s_last_tsf - 1000000LL);
-    s_last_tsf = t;
+    /* 4. the clock jumped (a router reboot): nothing on the old timeline
+          can fall due on the new one. A DROPOUT is not a jump (0.74.2,
+          0.74.1 review #7: a 300 ms TSF blip ended a fleet .whm on that
+          one panel for good): the draw holds its last frame while there
+          is no TSF, and the show goes on if the clock comes back where the
+          uptime says it should be - more than 1 s off, it is a new one */
+    bool jump = false;
+    if (t > 0) {
+        if (s_last_tsf > 0) {
+            int64_t expect = s_last_tsf + (up - s_last_tsf_up);
+            jump = t < s_last_tsf - 1000000LL ||
+                   (s_tsf_gap && llabs(t - expect) > 1000000LL);
+        }
+        s_last_tsf = t;
+        s_last_tsf_up = up;
+        s_tsf_gap = false;
+    } else if (s_last_tsf > 0) {
+        s_tsf_gap = true;                     /* hold */
+    }
     if (jump && s_state != MS_OFF) {
-        printf("media: show clock %s - media stopped\n",
-               t <= 0 ? "lost" : "jumped back");
+        printf("media: the show clock jumped (a new TSF timeline) - media "
+               "stopped\n");
         if (s_state == MS_FILE) file_close();
         else lane_close(false);
         disengage();
@@ -855,8 +894,15 @@ void whm_media_poll(void)
 
 void whm_media_tick(int64_t tf)
 {
-    if (s_state == MS_LIVE && s_arena) live_draw(tf);
-    else if (s_state == MS_FILE) file_draw(tf);
+    /* tf must be on the show clock: without a TSF the frame wait paces on
+       the uptime instead, and a frame chosen from THAT would be garbage -
+       hold the last one (0.74.2, review #7) */
+    int64_t now = whm_wifi_tsf_now();
+    bool on_clock = now > 0 && tf > now - 200000 && tf < now + 200000;
+    if (on_clock) {
+        if (s_state == MS_LIVE && s_arena) live_draw(tf);
+        else if (s_state == MS_FILE) file_draw(tf);
+    }
     if (s_cache_ok) whm_display_blit_rgb888(0, 0, 64, 64, s_cache);
     else whm_display_clear();
 }
@@ -865,7 +911,8 @@ void whm_media_tick(int64_t tf)
 esp_err_t whm_media_play(const char *name, int64_t start, int loop_ovr)
 {
     if (!whm_media_name_ok(name) || !is_whm(name)) {
-        printf("media: '%s' is not a .whm name ([A-Za-z0-9._-])\n",
+        printf("media: '%s' is not a .whm name (5..63 bytes ending .whm, "
+               "no / \\ : * ? \" < > |; quote a name with spaces)\n",
                name ? name : "");
         return ESP_ERR_INVALID_ARG;
     }
@@ -902,6 +949,7 @@ void whm_media_stats(whm_media_stats_t *o)
     o->nframes = s_pub.nframes;
     o->indexed = s_pub.nidx;
     strlcpy(o->sender, s_from, sizeof(o->sender));
+    strlcpy(o->other, s_other, sizeof(o->other));
     o->ring_used = 0;
     for (int i = 0; i < WHM_LIVE_SLOTS; i++)
         o->ring_used += s_sl[i].st != LS_FREE;
@@ -917,8 +965,8 @@ int whm_media_list(void)
         if (is_whm(e->d_name)) printf("  [%d] %s\n", n++, e->d_name);
     }
     closedir(d);
-    if (!n) printf("  (no .whm files - see tools/whmconv.py; 'media recv' "
-                   "+ tools/whmcast.py --upload)\n");
+    if (!n) printf("  (no .whm files - see tools/whmconv.py and "
+                   "tools/whmcast.py --upload)\n");
     return n;
 }
 
@@ -940,16 +988,14 @@ static void status_print(void)
            (unsigned long)s.frag_ok, (unsigned long)s.frames_ready,
            (unsigned long)s.frames_shown, (unsigned long)s.frames_skipped);
     printf("       drops: shape %lu clock %lu late %lu ahead %lu sender %lu "
-           "muted %lu noring %lu full %lu dup %lu mismatch %lu\n",
+           "muted %lu noring %lu full %lu dup %lu mismatch %lu other %lu\n",
            (unsigned long)s.drop[1], (unsigned long)s.drop[2],
            (unsigned long)s.drop[3], (unsigned long)s.drop[4],
            (unsigned long)s.drop[5], (unsigned long)s.drop[6],
            (unsigned long)s.drop[7], (unsigned long)s.drop[8],
-           (unsigned long)s.drop[9], (unsigned long)s.drop[10]);
-    uint32_t left = 0;
-    printf("upload: %s", whm_http_upload_open(&left) ? "OPEN" : "closed");
-    if (left) printf(" (%lu s left)", (unsigned long)left);
-    printf("\n");
+           (unsigned long)s.drop[9], (unsigned long)s.drop[10],
+           (unsigned long)s.drop[11]);
+    printf("upload: PUT /media/<f> with the write token ('http token')\n");
 }
 
 int whm_media_cmd(int argc, char **argv)
@@ -992,27 +1038,13 @@ int whm_media_cmd(int argc, char **argv)
         return 0;
     }
     if (!strcmp(v, "recv")) {
-        long secs = argc >= 3 ? atol(argv[2]) : 120;
-        if (secs < 0) secs = 0;
-        if (secs > 3600) secs = 3600;
-        char org[17] = "";
-        bool bc = false;
-        if (whm_sync_exec_ctx(org, sizeof(org), &bc) &&
-            !whm_sync_exec_signed()) {
-            printf("media recv: REFUSED - an unsigned fleet line from %s "
-                   "cannot open the upload window\n", org);
-            return 1;
-        }
-        whm_http_upload_window((uint32_t)secs);
-        if (secs)
-            printf("media recv: upload window open %ld s - PUT "
-                   "http://<this-panel>/media/<name> (.whm/.mp3), e.g. "
-                   "tools/whmcast.py --upload <file>\n", secs);
-        else
-            printf("media recv: upload window closed\n");
+        /* 0.74.1's upload window: gone - an open window let anyone on the
+           LAN write the card. Uploads take the write token now. */
+        printf("media recv: not needed any more (0.74.2) - uploads take the "
+               "write token: 'http token' on the panel, or let "
+               "tools/whmcast.py --upload fetch it over ssh\n");
         return 0;
     }
-    printf("usage: media list|status|play <f.whm> [loop|once]|stop|live|"
-           "recv [secs]\n");
+    printf("usage: media list|status|play <f.whm> [loop|once]|stop|live\n");
     return 1;
 }

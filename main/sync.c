@@ -18,6 +18,7 @@
  */
 #include "freertos/idf_additions.h"
 #include "sync.h"
+#include "whm_nap.h"
 #include "crypto_id.h"
 #include "whm_media.h"
 #include "monocypher.h"
@@ -87,6 +88,14 @@ typedef struct __attribute__((packed)) {
     float temp_c;
     float rh;
 } whm_ann_t;
+/* the VERIFIED copy (0.74.2): the announce, this extension, then a 16-byte
+   tag over both and the sender's IPv4 (see ann_tag) */
+typedef struct __attribute__((packed)) {
+    uint16_t owd_p95_q;     /* my p95 one-way delay, 0.1 ms; 0 = no data */
+    uint16_t rsv;
+} whm_annx_t;
+#define ANNV_LEN ((int)(sizeof(whm_ann_t) + sizeof(whm_annx_t)))
+_Static_assert(sizeof(whm_ann_t) == 62 && ANNV_LEN == 66, "announce wire");
 
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -216,7 +225,9 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(whm_frame_t) == 52, "frame wire layout 3");
 #define T15_LVER 3
 static uint32_t s_t15_rx, s_t15_door, s_t15_tx, s_t15_txfail;
-static void upeer_note(const char *name, uint32_t ip);
+static void upeer_note(const char *name, uint32_t ip, bool ver,
+                       uint16_t owd_q);
+static void ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16]);
 static void defer_line(const char *line, int64_t at, const char *origin,
                        bool bcast, bool sig);
 
@@ -240,13 +251,30 @@ static int seal_tx(uint8_t *buf, int len)
     crypto_blake2b_keyed(buf + len, 16, s_kf, 32, buf, len);
     return len + 16;
 }
+/* one line per kind at most every 10 s, with what was held back (0.74.1
+   review #11: a stream under the boot-election key mismatch printed a
+   line per fragment - 300 lines for 300 datagrams) */
+static void seal_say(int kind, const char *fmt, const char *what)
+{
+    static int64_t last[2];
+    static uint32_t held[2];
+    int64_t now = esp_timer_get_time();
+    if (last[kind] && now - last[kind] < 10000000LL) { held[kind]++; return; }
+    last[kind] = now;
+    whm_lts();
+    printf(fmt, what);
+    if (held[kind]) printf(" (+%lu more in the last 10 s)", (unsigned long)held[kind]);
+    printf("\n");
+    held[kind] = 0;
+}
+
 static bool seal_rx(const uint8_t *b, int n, int base,
                     const char *what)
 {
     sec_load();
     if (n == base) {
         if (s_sec_strict) {
-            whm_lts(); printf("SEAL: UNSIGNED %s DROPPED (strict)\n", what);
+            seal_say(0, "SEAL: UNSIGNED %s DROPPED (strict)", what);
             return false;
         }
         if ((s_seal_grace_warns++ % 64) == 0) {
@@ -260,7 +288,7 @@ static bool seal_rx(const uint8_t *b, int n, int base,
         uint8_t t[16];
         crypto_blake2b_keyed(t, 16, s_kf, 32, b, base);
         if (crypto_verify16(b + base, t) == 0) return true;
-        whm_lts(); printf("SEAL: BAD TAG on %s - DROPPED\n", what);
+        seal_say(1, "SEAL: BAD TAG on %s - DROPPED", what);
         return false;
     }
     return !s_sec_strict && n == base + 16; /* tagged, no key yet */
@@ -565,6 +593,73 @@ static void fill_announce(whm_ann_t *p)
     }
 }
 
+/* ONE-WAY DELAY, measured (0.74.2): the TSF is the BSS's own clock, the
+   same on every panel, so a datagram stamped with its send TSF tells its
+   receiver the one-way delay exactly. Fleet lines (the signing nonce is
+   the send TSF) and walker keyframes (their tsf) are sampled - the FIRST
+   copy of each only, which is the unicast one - into a 32-deep ring.
+   'walk lat' and 'sync' print it; the verified announce copy carries its
+   p95 to the fleet, where it sets the adaptive fleet lead. */
+static struct { uint16_t q[32]; uint8_t i, n; } s_owd;    /* 0.1 ms */
+static portMUX_TYPE s_owd_mux = portMUX_INITIALIZER_UNLOCKED;
+static void owd_note(int64_t sent_tsf)                        /* rx task */
+{
+    int64_t now = whm_wifi_tsf_now();
+    if (sent_tsf <= 0 || now <= 0) return;
+    int64_t d = now - sent_tsf;
+    if (d < 0 || d > 2000000) return;      /* a clock step, not a delay */
+    portENTER_CRITICAL(&s_owd_mux);
+    s_owd.q[s_owd.i] = (uint16_t)(d / 100);
+    s_owd.i = (uint8_t)((s_owd.i + 1) & 31);
+    if (s_owd.n < 32) s_owd.n++;
+    portEXIT_CRITICAL(&s_owd_mux);
+}
+static void owd_stats(uint16_t *med, uint16_t *p95, uint16_t *mx,
+                      uint8_t *n)                  /* 0.1 ms units */
+{
+    uint16_t v[32];
+    portENTER_CRITICAL(&s_owd_mux);
+    uint8_t m = s_owd.n;
+    memcpy(v, s_owd.q, sizeof(v));
+    portEXIT_CRITICAL(&s_owd_mux);
+    for (int i = 1; i < m; i++)
+        for (int j = i; j > 0 && v[j] < v[j - 1]; j--) {
+            uint16_t t9 = v[j]; v[j] = v[j - 1]; v[j - 1] = t9;
+        }
+    *n = m;
+    *med = m ? v[m / 2] : 0;
+    *p95 = m ? v[(m * 95) / 100] : 0;
+    *mx = m ? v[m - 1] : 0;
+}
+void whm_sync_owd_stats(uint16_t *med_q, uint16_t *p95_q, uint16_t *max_q,
+                        uint8_t *n)
+{
+    owd_stats(med_q, p95_q, max_q, n);
+}
+
+static bool tx_dgram(const void *b, int n, uint32_t ip);
+/* THE FAST PATH (0.74.2, the owner: "use unicast to push the state change
+   to all of our peers when timing is critical"): a timing-critical
+   datagram goes to every known peer by unicast - at the link rate, ACKed
+   and retried by the MAC, at once (power save is off on every panel) -
+   and by broadcast `bcast` times, the net under a peer the table does not
+   hold yet (booting, off the subnet); with no peer known it is broadcast
+   anyway. 0.74.1 sent these as bursts of three broadcasts, which the AP
+   held, all together, for its next DTIM beacon (up to ~307 ms on the
+   owner's AP). Every type sent this way is deduped by (from, seq) or is
+   idempotent at its step, so a late broadcast copy of a unicast one is
+   free. */
+static int upeer_ips(uint32_t *out, int max);
+static void send_fast(const uint8_t *b, int n, int bcast)
+{
+    uint32_t ip[PEER_MAX];
+    int np = upeer_ips(ip, PEER_MAX);
+    for (int i = 0; i < np; i++) tx_dgram(b, n, ip[i]);
+    if (!np && bcast < 1) bcast = 1;
+    for (int i = 0; i < bcast; i++)
+        tx_dgram(b, n, htonl(INADDR_BROADCAST));
+}
+
 static void announce_task(void *arg)
 {
     (void)arg;
@@ -583,6 +678,20 @@ static void announce_task(void *arg)
             sendto(s_sock, &p, sizeof(p), 0,
                    (struct sockaddr *)&dst, sizeof(dst));
         sync_tap((const uint8_t *)&p, (int)sizeof(p));
+            uint32_t me_ip = 0, me_mk = 0;
+            if (s_kf_have && whm_wifi_ip4(&me_ip, &me_mk) == ESP_OK &&
+                me_ip) {                   /* the verified copy (0.74.2) */
+                uint8_t vb[ANNV_LEN + 16];
+                whm_annx_t vx = { 0 };
+                uint16_t md, p95, mx2; uint8_t nn;
+                owd_stats(&md, &p95, &mx2, &nn);
+                vx.owd_p95_q = nn < 8 ? 0 : p95;   /* too few to stand on */
+                memcpy(vb, &p, sizeof(p));
+                memcpy(vb + sizeof(p), &vx, sizeof(vx));
+                ann_tag(vb, ANNV_LEN, me_ip, vb + ANNV_LEN);
+                sendto(s_sock, vb, sizeof(vb), 0,
+                       (struct sockaddr *)&dst, sizeof(dst));
+            }
             if (tick % 3 == 0) {          /* IDENT rides along */
                 whm_idt_t id = { .magic = { 'W','H','M','L' },
                                  .ver = 2, .type = 13 };
@@ -698,10 +807,36 @@ static void maybe_take_wall_clock(const whm_ann_t *p)
    frame that way is fragile and eats airtime. Panels run with power save
    off, so a unicast frame reaches them at once, at the link rate, with
    MAC retries. */
-static struct { char name[16]; uint32_t ip; int64_t last_us; } s_up[PEER_MAX];
+static struct { char name[16]; uint32_t ip; int64_t last_us; bool ver;
+                uint16_t owd_q; int64_t owd_us; } s_up[PEER_MAX];
+                /* owd_q: the peer's own p95 one-way delay of fast-path
+                   datagrams, 0.1 ms units, from its verified copy at
+                   owd_us (0 = never reported) */
 static portMUX_TYPE s_up_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static void upeer_note(const char *name, uint32_t ip)   /* rx task */
+/* THE VERIFIED COPY (0.74.2, 0.74.1 review #3): an unsealed announce from
+   .99 naming itself "Two" moved Two's entry to .99 - one packet a second
+   took a real panel off the unicast fan-out. Every keyed 0.74.2 panel now
+   sends, beside its announce, a copy sealed with the fleet key over the
+   announce AND the IPv4 it sends from (never on the wire: the receiver
+   puts in the source address it saw). A replay from another address fails
+   the tag. A verified note moves a name; an unverified one (an unsealed
+   announce, a tag-only beacon, any 0.74.1 peer) only refreshes the entry
+   at its own address, adds a new name, or keeps a second address beside
+   an unverified name until one expires - it never moves or evicts a
+   verified entry. */
+#define WHM_ANN_VERIFIED 1
+static void ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16])
+{
+    crypto_blake2b_ctx c;
+    crypto_blake2b_keyed_init(&c, 16, s_kf, 32);
+    crypto_blake2b_update(&c, p, (size_t)n);
+    crypto_blake2b_update(&c, (const uint8_t *)&ip, 4);
+    crypto_blake2b_final(&c, tag);
+}
+
+static void upeer_note(const char *name, uint32_t ip, bool ver,
+                       uint16_t owd_q)                    /* rx task */
 {
     uint32_t me = 0, mask = 0;
     if (whm_wifi_ip4(&me, &mask) != ESP_OK || !me || !mask) return;
@@ -709,26 +844,76 @@ static void upeer_note(const char *name, uint32_t ip)   /* rx task */
     if (ip == me || (h & hk) != (hm & hk) || !(h & ~hk) ||
         (h & ~hk) == ~hk) return;          /* off-subnet, net or bcast */
     char nm[16];
-    strlcpy(nm, name, sizeof(nm));
+    size_t nl = strnlen(name, 15);         /* 16-char wire names: no NUL */
+    memcpy(nm, name, nl);
+    nm[nl] = 0;
     if (!nm[0]) return;
     int64_t now = esp_timer_get_time();
+    const int64_t ttl = WHM_SYNC_UPEER_TTL_MS * 1000LL;
     portENTER_CRITICAL(&s_up_mux);
-    int slot = -1, empty = -1, oldest = -1;
+    int exact = -1, vname = -1, nsame = 0, oldsame = -1, atip = -1;
     for (int i = 0; i < PEER_MAX; i++) {
-        if (!s_up[i].name[0]) { if (empty < 0) empty = i; continue; }
-        if (!strncmp(s_up[i].name, nm, 16) || s_up[i].ip == ip) {
-            if (slot < 0) slot = i;
-            else s_up[i].name[0] = 0;      /* one entry per name AND per ip */
-            continue;
+        if (s_up[i].name[0] && now - s_up[i].last_us >= ttl)
+            s_up[i].name[0] = 0;               /* expired */
+        if (!s_up[i].name[0]) continue;
+        bool same = !strncmp(s_up[i].name, nm, 16);
+        if (same && s_up[i].ip == ip) { exact = i; continue; }
+        if (same) {
+            nsame++;
+            if (s_up[i].ver) vname = i;
+            if (oldsame < 0 || s_up[i].last_us < s_up[oldsame].last_us)
+                oldsame = i;
+        } else if (s_up[i].ip == ip) {
+            atip = i;
         }
-        if (oldest < 0 || s_up[i].last_us < s_up[oldest].last_us) oldest = i;
     }
-    if (slot < 0) slot = empty >= 0 ? empty : oldest;
-    if (slot >= 0) {
-        strlcpy(s_up[slot].name, nm, sizeof(s_up[slot].name));
-        s_up[slot].ip = ip;
-        s_up[slot].last_us = now;
+    int slot = exact;
+    if (ver) {
+        /* the truth: this name lives here and nowhere else, and nothing
+           else lives at this address */
+        for (int i = 0; i < PEER_MAX; i++)
+            if (i != exact && s_up[i].name[0] &&
+                (!strncmp(s_up[i].name, nm, 16) || s_up[i].ip == ip))
+                s_up[i].name[0] = 0;
+    } else if (exact < 0) {
+        if (vname >= 0) goto out;          /* a verified name never moves */
+        if (atip >= 0) {
+            if (s_up[atip].ver) goto out;  /* ...nor loses its address */
+            slot = atip;                   /* an unverified rename */
+        } else if (nsame >= 2) {
+            slot = oldsame;                /* at most two addresses a name */
+        }
     }
+    if (slot < 0) {                        /* a free entry, else the oldest */
+        int oldest = -1;                   /* unverified one */
+        for (int i = 0; i < PEER_MAX && slot < 0; i++)
+            if (!s_up[i].name[0]) slot = i;
+        for (int i = 0; slot < 0 && i < PEER_MAX; i++)
+            if (!s_up[i].ver && (oldest < 0 ||
+                                 s_up[i].last_us < s_up[oldest].last_us))
+                oldest = i;
+        if (slot < 0) slot = oldest;
+        if (slot < 0 && ver) {             /* all verified: the oldest */
+            for (int i = 0; i < PEER_MAX; i++)
+                if (slot < 0 || s_up[i].last_us < s_up[slot].last_us)
+                    slot = i;
+        }
+        if (slot < 0) goto out;            /* full of verified panels */
+        s_up[slot].ver = false;
+    }
+    if (slot != exact || s_up[slot].ip != ip) {   /* a new entry */
+        s_up[slot].owd_q = 0;
+        s_up[slot].owd_us = 0;
+    }
+    strlcpy(s_up[slot].name, nm, sizeof(s_up[slot].name));
+    s_up[slot].ip = ip;
+    s_up[slot].last_us = now;
+    if (ver) {
+        s_up[slot].ver = true;
+        s_up[slot].owd_q = owd_q;
+        s_up[slot].owd_us = now;
+    }
+out:
     portEXIT_CRITICAL(&s_up_mux);
 }
 
@@ -748,6 +933,21 @@ int whm_sync_upeers(whm_sync_upeer_t *out, int max)
     portEXIT_CRITICAL(&s_up_mux);
     return n;
 }
+/* the fresh peers' addresses only (0.74.2): 4 B a peer on the caller's
+   stack, not 24 - the fleet line's send runs on 4 KB console stacks */
+static int upeer_ips(uint32_t *out, int max)
+{
+    int64_t now = esp_timer_get_time();
+    int n = 0;
+    portENTER_CRITICAL(&s_up_mux);
+    for (int i = 0; i < PEER_MAX && n < max; i++) {
+        if (!s_up[i].name[0] ||
+            now - s_up[i].last_us >= WHM_SYNC_UPEER_TTL_MS * 1000LL) continue;
+        out[n++] = s_up[i].ip;
+    }
+    portEXIT_CRITICAL(&s_up_mux);
+    return n;
+}
 
 /* one datagram; ENOMEM (8 static Wi-Fi TX buffers, lwIP pbufs) backs off
    and retries instead of losing it (#18) */
@@ -761,7 +961,7 @@ static bool tx_dgram(const void *b, int n, uint32_t ip)
         int r = sendto(s_sock, b, n, 0, (struct sockaddr *)&d, sizeof(d));
         if (r == n) return true;
         if (errno != ENOMEM) return false;
-        esp_rom_delay_us(LIVE_TX_BACKOFF_US);
+        whm_nap_us(LIVE_TX_BACKOFF_US);     /* blocks, never spins (#9) */
     }
     return false;
 }
@@ -769,10 +969,10 @@ static bool tx_dgram(const void *b, int n, uint32_t ip)
 int whm_sync_sendto_peers(const void *buf, int len)
 {
     if (s_sock < 0) return -1;
-    whm_sync_upeer_t pe[PEER_MAX];
-    int np = whm_sync_upeers(pe, PEER_MAX), ok = 0;
+    uint32_t ip[PEER_MAX];
+    int np = upeer_ips(ip, PEER_MAX), ok = 0;
     if (!np) return tx_dgram(buf, len, htonl(INADDR_BROADCAST)) ? 0 : -1;
-    for (int i = 0; i < np; i++) ok += tx_dgram(buf, len, pe[i].ip);
+    for (int i = 0; i < np; i++) ok += tx_dgram(buf, len, ip[i]);
     return ok ? np : -1;
 }
 
@@ -785,10 +985,8 @@ int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
                         int64_t due, const uint8_t *rle, uint32_t len)
 {
     if (s_sock < 0 || !rle || !len || len > WHM_MEDIA_FRAME_MAX) return -1;
-    whm_sync_upeer_t pe[PEER_MAX];
-    int np = whm_sync_upeers(pe, PEER_MAX), nd = np;
     uint32_t ip[PEER_MAX];
-    for (int i = 0; i < np; i++) ip[i] = pe[i].ip;
+    int np = upeer_ips(ip, PEER_MAX), nd = np;
     if (!nd) { ip[0] = htonl(INADDR_BROADCAST); nd = 1; }
     /* the httpd task is the only sender: static keeps 1.5 KB off its stack */
     static uint8_t ob[sizeof(whm_frame_t) + WHM_LIVE_FRAG_PAY + 16];
@@ -821,7 +1019,7 @@ int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
             else bad++;
             if (++burst >= LIVE_TX_BURST) {
                 burst = 0;
-                esp_rom_delay_us(LIVE_TX_GAP_US);
+                whm_nap_us(LIVE_TX_GAP_US);
             }
         }
     }
@@ -898,11 +1096,7 @@ esp_err_t whm_sync_world_send(int64_t anchor, uint8_t owner, uint16_t n_in,
     memcpy(sb, &h, sizeof(h));
     memcpy(sb + sizeof(h), w, len);
     int sl = seal_tx(sb, (int)(sizeof(h) + len));
-    struct sockaddr_in dst = { 0 };
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(7777);
-    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    sendto(s_sock, sb, (size_t)sl, 0, (struct sockaddr *)&dst, sizeof(dst));
+    send_fast(sb, sl, 1);                  /* the fast path (0.74.2) */
     return ESP_OK;
 }
 
@@ -1042,12 +1236,14 @@ static void recv_task(void *arg)
             continue;
         }
         if (rbuf[5] == 3 && (n == (int)sizeof(whm_cmd_t) || n == 284)) {
+            int64_t owd_nonce = 0;
             if (n == 284) {
                 uint8_t ppk[32]; int64_t nn2;
                 memcpy(&nn2, rbuf + 212, 8);
                 whm_cmd_t cchk; memcpy(&cchk, rbuf, sizeof(cchk));
                 cchk.from[15] = 0;
-                static struct { char nm[16]; int64_t last; } rt[4];
+                static struct { char nm[16]; int64_t seen[8], max;
+                                uint8_t w; } rt[4];
                 if (!whm_pin_get(cchk.from, ppk)) {
                     whm_lts(); printf("fleet: cmd from %s DROPPED - no pinned "
                            "identity yet (idents: anchor ~3s, members ~15s)\n",
@@ -1066,19 +1262,33 @@ static void recv_task(void *arg)
                 if (ri < 0) { for (int q = 0; q < 4; q++)
                     if (!rt[q].nm[0]) { ri = q;
                         strlcpy(rt[q].nm, cchk.from, 16); break; } }
-                if (ri >= 0 && nn2 == rt[ri].last)
-                    continue;        /* our own burst x3: shots 2-3
-                                        are duplicates of the
-                                        accepted nonce - silent, so
-                                        real replays stay visible */
-                if (ri >= 0 && (nn2 < rt[ri].last ||
-                    nn2 > nw2 + 10000000LL ||
-                    nn2 < nw2 - 10000000LL)) {
+                /* THE REORDER WINDOW (0.74.2): a unicast copy now beats
+                   the broadcast ones by up to a DTIM, so line B's
+                   unicast can land before line A's broadcast copies -
+                   'newer than the last' would call A's late copies
+                   replays. A copy of any of the last 8 accepted nonces
+                   is a silent duplicate; a new nonce must be inside the
+                   +-10 s clock window and no more than 2 s older than
+                   the newest accepted (the reorder a DTIM can cause is
+                   ~0.3 s). */
+                bool seen2 = false;
+                if (ri >= 0)
+                    for (int q = 0; q < 8; q++)
+                        if (rt[ri].seen[q] == nn2) seen2 = true;
+                if (seen2) continue;   /* burst / late copy: silent, so
+                                          real replays stay visible */
+                if (ri >= 0 && (nn2 > nw2 + 10000000LL ||
+                    nn2 < nw2 - 10000000LL ||
+                    (rt[ri].max && nn2 < rt[ri].max - 2000000LL))) {
                     whm_lts(); printf("fleet: REPLAY/EXPIRED cmd from %s - "
                            "DROPPED\n", cchk.from);
                     continue;
                 }
-                if (ri >= 0) rt[ri].last = nn2;
+                if (ri >= 0) {
+                    rt[ri].seen[rt[ri].w++ & 7] = nn2;
+                    if (nn2 > rt[ri].max) rt[ri].max = nn2;
+                }
+                owd_nonce = nn2;       /* the first copy: its one-way delay */
             } else {
                 whm_lts(); printf("fleet: UNSIGNED cmd honored (legacy grace "
                        "- signing enforced next release)\n");
@@ -1094,6 +1304,7 @@ static void recv_task(void *arg)
                 ESP_LOGD(TAG, "fleet: own echo, skip");
                 continue;
             }
+            if (owd_nonce) owd_note(owd_nonce);
             char tgt2[16];
             strlcpy(tgt2, c.target, sizeof(tgt2));
             char *dot2 = strstr(tgt2, ".local");
@@ -1142,6 +1353,13 @@ static void recv_task(void *arg)
             char me6[17] = "";
             my_name(me6, sizeof(me6));
             if (strcmp(w.from, me6) != 0) {
+                static char kf_from[16];
+                static uint32_t kf_step;
+                if (w.seq != kf_step || strncmp(kf_from, w.from, 16)) {
+                    kf_step = w.seq;             /* the first copy of a */
+                    memcpy(kf_from, w.from, 16); /* step: the unicast one */
+                    owd_note(w.tsf);
+                }
                 whm_ui_wkb_rx(w.owner, w.x, w.y, w.st, w.dir,
                               w.timer, w.seq, w.tsf, w.tgt, w.vx,
                               w.vy, w.spd, w.sdir,
@@ -1380,7 +1598,8 @@ static void recv_task(void *arg)
             my_name(me5, sizeof(me5));
             if (strcmp(mb.from, me5) != 0) {
                 if (n == (int)sizeof(whm_mab_t) + 16 && s_kf_have)
-                    upeer_note(mb.from, from.sin_addr.s_addr);  /* tag ok */
+                    upeer_note(mb.from, from.sin_addr.s_addr,  /* tag ok, */
+                               false, 0); /* but not bound to the address */
                 whm_mp3_a_on_beacon(mb.from, mb.epoch, mb.tsf,
                                     mb.phase_us);
             }
@@ -1410,6 +1629,39 @@ static void recv_task(void *arg)
             }
             continue;
         }
+        if (rbuf[5] == 1 && n == ANNV_LEN + 16) {
+            /* the verified copy (0.74.2): the announce and its extension,
+               sealed with the fleet key over both and the address they
+               came from */
+            if (!s_kf_have) continue;
+            uint8_t t[16];
+            ann_tag(rbuf, ANNV_LEN, from.sin_addr.s_addr, t);
+            if (crypto_verify16(rbuf + ANNV_LEN, t) != 0) {
+                static int64_t warned;
+                int64_t nw = esp_timer_get_time();
+                if (!warned || nw - warned > 60000000LL) {
+                    warned = nw;
+                    uint32_t a = ntohl(from.sin_addr.s_addr);
+                    whm_lts();
+                    printf("SEAL: an announce copy from %u.%u.%u.%u fails "
+                           "its tag (another key, or replayed from a new "
+                           "address) - not trusted\n", (unsigned)(a >> 24),
+                           (unsigned)((a >> 16) & 255),
+                           (unsigned)((a >> 8) & 255), (unsigned)(a & 255));
+                }
+                continue;
+            }
+            whm_ann_t vp;
+            whm_annx_t vx;
+            memcpy(&vp, rbuf, sizeof(vp));
+            memcpy(&vx, rbuf + sizeof(vp), sizeof(vx));
+            char me6[16];
+            my_name(me6, sizeof(me6));
+            if (strncmp(vp.name, me6, sizeof(vp.name)) != 0)
+                upeer_note(vp.name, from.sin_addr.s_addr, true,
+                           vx.owd_p95_q);
+            continue;
+        }
         if (rbuf[5] != 1 || n != (int)sizeof(whm_ann_t)) continue;
         s_ctr_rx_ann++;
         whm_ann_t p;
@@ -1420,7 +1672,7 @@ static void recv_task(void *arg)
             continue;                       /* our own broadcast */
         }
         note_peer(&p);
-        upeer_note(p.name, from.sin_addr.s_addr);   /* unicast table */
+        upeer_note(p.name, from.sin_addr.s_addr, false, 0); /* unicast table */
         maybe_take_wall_clock(&p);
     }
 }
@@ -1562,6 +1814,7 @@ int whm_sync_mode(void) { return (int)s_smode; }
 
 esp_err_t whm_sync_init(void)
 {
+    whm_nap_init();                        /* the fan-out's blocking waits */
     uint8_t r = 0, m = 0, pr = 100;
     whm_settings_get_u8("sync_role", &r);
     whm_settings_get_u8("sync_mode", &m);
@@ -2006,9 +2259,10 @@ static bool pop_due_ex(char *out, size_t olen, char *origin,
     return got;
 }
 
-static uint32_t s_lead_us;
+static uint32_t s_lead_us;          /* the configured lead: the ceiling */
+static int8_t s_lead_adapt = -1;    /* 'sync lead adapt on|off' */
 
-static uint32_t fleet_lead_us(void)
+static uint32_t lead_cfg_us(void)
 {
     if (!s_lead_us) {
         uint32_t ms = 333;   /* covers DTIM-3 worst (307ms) + path */
@@ -2020,7 +2274,74 @@ static uint32_t fleet_lead_us(void)
     return s_lead_us;
 }
 
-uint32_t whm_sync_lead_ms(void) { return fleet_lead_us() / 1000; }
+static bool lead_adapt_on(void)
+{
+    if (s_lead_adapt < 0) {
+        uint8_t v = 1;
+        whm_settings_get_u8("fl_adapt", &v);
+        s_lead_adapt = v ? 1 : 0;
+    }
+    return s_lead_adapt == 1;
+}
+
+/* THE ADAPTIVE LEAD (0.74.2): a fleet line's deadline must clear the
+   slowest panel's delivery. On the fast path that is the unicast delay,
+   which every keyed 0.74.2 peer measures on the shared clock and reports
+   in its verified announce copy (p95 of its last 32 first copies). When
+   every peer heard in the last 30 s has reported within 30 s, the lead is
+   3 x the worst p95 + 40 ms, never under 120 ms and never over the
+   configured lead; otherwise - a 0.74.1 peer, a key-less one, a peer the
+   unicast table does not hold, too few samples - it is the configured
+   lead, as before. `why` (may be NULL) says which. */
+#define LEAD_MIN_US 120000u
+static uint32_t lead_eff_us(char *why, size_t wn)
+{
+    uint32_t cap = lead_cfg_us();
+    if (why && wn) why[0] = 0;
+    if (!lead_adapt_on()) {
+        if (why) strlcpy(why, "adaptive off", wn);
+        return cap;
+    }
+    int64_t now = esp_timer_get_time();
+    uint32_t worst = 0;
+    int n = 0;
+    for (int i = 0; i < PEER_MAX; i++) {
+        if (!s_peers[i].name[0] || now - s_peers[i].last_us > 30000000LL)
+            continue;
+        n++;
+        bool rep = false;
+        portENTER_CRITICAL(&s_up_mux);
+        for (int k = 0; k < PEER_MAX; k++)
+            if (s_up[k].name[0] && !strncmp(s_up[k].name, s_peers[i].name, 16) &&
+                s_up[k].ver && s_up[k].owd_q &&
+                now - s_up[k].owd_us <= 30000000LL &&
+                now - s_up[k].last_us < WHM_SYNC_UPEER_TTL_MS * 1000LL) {
+                rep = true;
+                if (s_up[k].owd_q > worst) worst = s_up[k].owd_q;
+            }
+        portEXIT_CRITICAL(&s_up_mux);
+        if (!rep) {
+            if (why) snprintf(why, wn, "waiting on %.15s's delay report",
+                              s_peers[i].name);
+            return cap;
+        }
+    }
+    if (!n) {
+        if (why) strlcpy(why, "no peers", wn);
+        return cap;
+    }
+    uint32_t l = worst * 100u * 3u + 40000u;   /* owd_q: 0.1 ms = 100 us */
+    if (l < LEAD_MIN_US) l = LEAD_MIN_US;
+    if (l > cap) l = cap;
+    if (why) snprintf(why, wn, "adaptive: worst peer p95 %u.%u ms",
+                      (unsigned)(worst / 10), (unsigned)(worst % 10));
+    return l;
+}
+
+static uint32_t fleet_lead_us(void) { return lead_eff_us(NULL, 0); }
+
+/* the CONFIGURED lead (ui.c sizes the keyframe promise horizon by it) */
+uint32_t whm_sync_lead_ms(void) { return lead_cfg_us() / 1000; }
 
 void whm_sync_set_lead_ms(uint32_t ms)
 {
@@ -2028,6 +2349,12 @@ void whm_sync_set_lead_ms(uint32_t ms)
     if (ms > 1000) ms = 1000;
     whm_settings_set_u32("fl_lead", ms);
     s_lead_us = ms * 1000;
+}
+
+void whm_sync_set_lead_adapt(bool on)
+{
+    whm_settings_set_u8("fl_adapt", on ? 1 : 0);
+    s_lead_adapt = on ? 1 : 0;
 }
 
 /* WK_INPUT - whml type 11 (P1: the input spine). Applies at its
@@ -2079,16 +2406,12 @@ esp_err_t whm_sync_mx_send(uint8_t mode)
     whm_mx_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                    .type = 33, .mode = mode, .seq = ++mseq };
     my_name(k.from, sizeof(k.from));
-    struct sockaddr_in dst = { 0 };
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(7777);
-    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    for (int i = 0; i < 3; i++)
-        { uint8_t sb9[sizeof(k) + 16];
-          memcpy(sb9, &k, sizeof(k));
-          int sl9 = seal_tx(sb9, (int)sizeof(k));
-          sendto(s_sock, sb9, (size_t)sl9, 0,
-                 (struct sockaddr *)&dst, sizeof(dst)); }
+    /* every surface starts its own t0 ON RECEIPT: the fast path keeps
+       the receipts together (DTIM held them up to ~307 ms apart) */
+    uint8_t sb9[sizeof(k) + 16];
+    memcpy(sb9, &k, sizeof(k));
+    int sl9 = seal_tx(sb9, (int)sizeof(k));
+    send_fast(sb9, sl9, 2);
     return ESP_OK;
 }
 
@@ -2104,16 +2427,10 @@ esp_err_t whm_sync_walk_input_send(uint8_t act, int64_t anchor,
                              .seq = ++s_wki_seq, .arg = arg },
                       .anchor = anchor };
     my_name(k3.k.from, sizeof(k3.k.from));
-    struct sockaddr_in dst = { 0 };
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(7777);
-    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    for (int i = 0; i < 3; i++)
-        { uint8_t sb9[sizeof(k3) + 16];
-          memcpy(sb9, &k3, sizeof(k3));
-          int sl9 = seal_tx(sb9, (int)sizeof(k3));
-          sendto(s_sock, sb9, (size_t)sl9, 0,
-                 (struct sockaddr *)&dst, sizeof(dst)); }
+    uint8_t sb9[sizeof(k3) + 16];
+    memcpy(sb9, &k3, sizeof(k3));
+    int sl9 = seal_tx(sb9, (int)sizeof(k3));
+    send_fast(sb9, sl9, 1);                /* the fast path (0.74.2) */
     sync_tap((const uint8_t *)&k3, (int)sizeof(k3));
     return ESP_OK;
 }
@@ -2216,16 +2533,14 @@ esp_err_t whm_sync_wkb_send(uint8_t owner, float x, int8_t y,
     w.phase = phase; w.turn_cd = turn_cd; w.fresh = fresh;
     my_name(w.from, sizeof(w.from));
     w.tsf = whm_wifi_tsf_now();
-    struct sockaddr_in dst = {
-        .sin_family = AF_INET,
-        .sin_port = htons(WHM_SYNC_PORT),
-        .sin_addr.s_addr = htonl(INADDR_BROADCAST),
-    };
-    { uint8_t sb9[sizeof(w) + 16];
-             memcpy(sb9, &w, sizeof(w));
-             int sl9 = seal_tx(sb9, (int)sizeof(w));
-             sendto(s_sock, sb9, (size_t)sl9, 0,
-                    (struct sockaddr *)&dst, sizeof(dst)); }                  /* 10Hz stream: no burst */
+    /* the fast path (0.74.2): 30 Hz to every peer by unicast; the
+       broadcast net once in 30 (rc1 on the owner's AP: 866 of 1540
+       broadcast keyframes arrived after their step) */
+    static uint8_t kn;
+    uint8_t sb9[sizeof(w) + 16];
+    memcpy(sb9, &w, sizeof(w));
+    int sl9 = seal_tx(sb9, (int)sizeof(w));
+    send_fast(sb9, sl9, (kn++ % 30) == 0 ? 1 : 0);
     return ESP_OK;
 }
 
@@ -2358,14 +2673,19 @@ const char *whm_sync_node_name(void)
 esp_err_t whm_sync_fleet_send_to(const char *target, const char *line)
 {
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
-    whm_cmd_t c = { 0 };
-    memcpy(c.magic, "WHML", 4);
-    c.ver = 2;
-    c.type = 3;
+    /* the command and its signed envelope share one buffer (0.74.2): the
+       copy cost 212 B of a 4 KB console stack (the stack gate) */
+    union { whm_cmd_t c; uint8_t sc[284]; } u;
+    memset(&u, 0, sizeof(u));
+    whm_cmd_t *cp = &u.c;
+    uint8_t *sc = u.sc;
+    memcpy(cp->magic, "WHML", 4);
+    cp->ver = 2;
+    cp->type = 3;
     /* Lead budget is a per-rig DIAL ('sync lead <ms>', NVS): DTIM-3
        infra needs ~307ms worst-case; SoftAP flocks need almost none.
        Default 333ms: clears DTIM-3 worst-case; dial for other rigs. */
-    c.exec_at = whm_wifi_tsf_now() + (int64_t)fleet_lead_us();
+    cp->exec_at = whm_wifi_tsf_now() + (int64_t)fleet_lead_us();
     /* ONE TIMESTAMP, TWO CONSUMERS: the sender self-defers HERE with
        the exact exec_at stamped into the packet. (The console used to
        defer separately with a forgotten hardcoded +150ms - so the
@@ -2375,14 +2695,14 @@ esp_err_t whm_sync_fleet_send_to(const char *target, const char *line)
         char me[17] = "";
         my_name(me, sizeof(me));
         if (!target || !target[0] || strcasecmp(target, me) == 0) {
-            whm_sync_defer_line_ex(line, c.exec_at, me,
+            whm_sync_defer_line_ex(line, cp->exec_at, me,
                                    !target || !target[0]);
         }
     }
-    if (target && target[0]) strlcpy(c.target, target, sizeof(c.target));
-    c.seq = next_seq();
-    my_name(c.from, sizeof(c.from));
-    strlcpy(c.line, line, sizeof(c.line));
+    if (target && target[0]) strlcpy(cp->target, target, sizeof(cp->target));
+    cp->seq = next_seq();
+    my_name(cp->from, sizeof(cp->from));
+    strlcpy(cp->line, line, sizeof(cp->line));
     struct sockaddr_in dst = {
         .sin_family = AF_INET,
         .sin_port = htons(WHM_SYNC_PORT),
@@ -2396,34 +2716,40 @@ esp_err_t whm_sync_fleet_send_to(const char *target, const char *line)
        burst the same 284 B [payload212][nonce8=tsf][Ed25519 sig64];
        type unchanged, receivers distinguish by SIZE. TOFU + replay
        window enforce at rx. Burst/ENOMEM behavior preserved. */
-    uint8_t sc[284];
-    memcpy(sc, &c, sizeof(c));
     {
         int64_t nn = whm_wifi_tsf_now();
         memcpy(sc + 212, &nn, 8);
         whm_id_sign(sc, 220, sc + 220);
     }
+    /* THE FAST PATH FIRST (0.74.2): every known peer by unicast, at
+       once - then the three broadcasts as before, the net under anyone
+       the table does not hold. A unicast copy beats the DTIM; the dedupe
+       ring drops whichever copies come after the first. */
+    uint32_t ip3[PEER_MAX];
+    int np3 = upeer_ips(ip3, PEER_MAX), nu3 = 0;
+    for (int i = 0; i < np3; i++) nu3 += tx_dgram(sc, sizeof(u.sc), ip3[i]);
     int sent = 0;
     for (int shot = 0; shot < 3; shot++) {
         if (shot) vTaskDelay(pdMS_TO_TICKS(60));
         int n = -1;
         for (int a = 0; a < 3; a++) {
-            n = sendto(s_sock, sc, sizeof(sc), 0,
+            n = sendto(s_sock, sc, sizeof(u.sc), 0,
                        (struct sockaddr *)&dst, sizeof(dst));
-            if (n == (int)sizeof(sc) || errno != ENOMEM) break;
+            if (n == (int)sizeof(u.sc) || errno != ENOMEM) break;
             vTaskDelay(pdMS_TO_TICKS(20));
         }
-        if (n == (int)sizeof(sc)) {
+        if (n == (int)sizeof(u.sc)) {
             sent++;
         } else {
             whm_lts();
             printf("fleet: tx shot %d FAILED (%d/%d, errno %d)\n",
-                   shot + 1, n, (int)sizeof(sc), errno);
+                   shot + 1, n, (int)sizeof(u.sc), errno);
         }
     }
-    if (sent) {
-        whm_lts(); printf("fleet: tx %dB cmd v3 SIGNED x%d -> "
-               "broadcast:7777\n", (int)sizeof(sc), sent);
+    if (sent || nu3) {
+        whm_lts(); printf("fleet: tx %dB cmd v3 SIGNED -> %d of %d peer%s by "
+               "unicast + broadcast:7777 x%d\n", (int)sizeof(u.sc), nu3, np3,
+               np3 == 1 ? "" : "s", sent);
         return ESP_OK;
     }
     return ESP_FAIL;
@@ -2529,8 +2855,19 @@ void whm_sync_status_print(void)
             printf("        (mode off: you can SEE the fleet; it "
                    "cannot see you - 'sync auto' to join)\n");
     }
-    printf("lead:   %u ms ('sync lead <ms>' 100-1000)\n",
-           (unsigned)(fleet_lead_us() / 1000));
+    {
+        char why[64];
+        uint32_t le = lead_eff_us(why, sizeof(why));
+        printf("lead:   %u ms (%s; configured %u ms - 'sync lead <ms>' "
+               "100-1000, 'sync lead adapt on|off')\n", (unsigned)(le / 1000),
+               why, (unsigned)(lead_cfg_us() / 1000));
+        uint16_t md, p9, mx; uint8_t nn;
+        owd_stats(&md, &p9, &mx, &nn);
+        if (nn)
+            printf("delay:  one-way, fast path, last %u: median %u.%u ms, "
+                   "p95 %u.%u ms, max %u.%u ms\n", nn, md / 10, md % 10,
+                   p9 / 10, p9 % 10, mx / 10, mx % 10);
+    }
     printf("rx:     ann=%u life=%u cmd=%u play=%u\n",
            (unsigned)s_ctr_rx_ann, (unsigned)s_ctr_rx_life,
            (unsigned)s_ctr_rx_cmd_alias(), (unsigned)s_ctr_rx_play);

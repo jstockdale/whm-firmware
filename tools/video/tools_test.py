@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """The host tools against a stand-in panel (tools/video/fake_panel.py):
-whmcast.py surfaces refusals with a message and a non-zero exit, survives a
-slow reply, clamps fps, uploads only names the panel accepts and says what
-to do on 403; whmconv.py keeps GIF frame timing and writes files its
---check (the firmware's rules) accepts.
+whmcast.py takes the write token (--token, $WHM_TOKEN, or `ssh <host> http
+token`), surfaces refusals with a message and a non-zero exit, survives a
+slow reply, clamps fps, asks before it uploads (a refusal costs no
+transfer), uploads names with spaces and refuses the ones a panel would;
+whmconv.py keeps GIF frame timing, writes files its --check (the
+firmware's rules) accepts, and leaves no traceback or .part behind.
 usage (repo root): python3 tools/video/tools_test.py [tools_dir]
 Exit 0 = all pass; 1 = a check failed; 2 = a dependency is missing."""
 import os
@@ -37,9 +39,12 @@ def check(cond, msg):
         fails += 1
 
 
-def run(tool, *args, timeout=120):
+def run(tool, *args, timeout=120, env=None):
+    e = dict(os.environ)
+    e.pop("WHM_TOKEN", None)
+    e.update(env or {})
     p = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, tool)] + list(args),
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, timeout=timeout, env=e)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -64,52 +69,103 @@ try:
     check(rc3 == 1 and "frame 0" in out3, "whmconv --check refuses a crafted frame size: %s" % out3.strip())
     rc4, out4 = run("whmconv.py", gif, whm, "--size", "640x64")
     check(rc4 != 0 and "outside" in out4, "whmconv refuses 640 px (> 512, the 8-panel canvas)")
+    rc5, out5 = run("whmconv.py", "--check", os.path.join(tmp, "nope.whm"))
+    check(rc5 == 2 and "no such file" in out5 and "Traceback" not in out5,
+          "whmconv --check on a missing file: exit 2, no traceback")
+    junk = os.path.join(tmp, "junk.mp4")
+    open(junk, "wb").write(b"this is not a video" * 50)
+    rc6, out6 = run("whmconv.py", junk, os.path.join(tmp, "junk.whm"))
+    check(rc6 == 1 and not os.path.exists(os.path.join(tmp, "junk.whm.part")),
+          "whmconv on undecodable input: exit 1 and no .part left behind")
 
     clip = os.path.join(tmp, "clip.mp4")
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25",
                     "-t", "3", "-pix_fmt", "yuv420p", "-y", clip], check=True)
     fp = FakePanel()
     host = "127.0.0.1:%d" % fp.port
-    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10")
+    TOK = fp.token
+    # a stand-in ssh on PATH: `ssh <host> http token` prints the token
+    bindir = os.path.join(tmp, "bin")
+    os.mkdir(bindir)
+    fake_ssh = os.path.join(bindir, "ssh")
+    open(fake_ssh, "w").write("#!/bin/sh\n"
+                              "for a; do last=\"$a\"; done\n"
+                              "[ \"$last\" = \"http token\" ] && echo %s && exit 0\n"
+                              "echo \"ssh: no\" >&2; exit 255\n" % TOK)
+    os.chmod(fake_ssh, 0o755)
+    nossh = os.path.join(bindir, "nossh")
+    os.mkdir(nossh)
+    PATH_SSH = {"PATH": bindir + os.pathsep + os.environ.get("PATH", "")}
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK)
     st = fp.stats()
     check(rc == 0 and st["ok"] >= 25 and st["ok"] == st["frames"],
-          "whmcast --file: %d frames, all valid RLE at 128x64, exit %d" % (st["ok"], rc))
+          "whmcast --file --token: %d frames, all valid RLE at 128x64, exit %d" % (st["ok"], rc))
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10",
+                  env={"WHM_TOKEN": TOK})
+    check(rc == 0 and fp.stats()["ok"] >= 25, "...and with $WHM_TOKEN (exit %d)" % rc)
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", env=PATH_SSH)
+    check(rc == 0 and fp.stats()["ok"] >= 25 and "over ssh" in out,
+          "...and with neither: it asks the panel over ssh ('http token') (exit %d)" % rc)
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10",
+                  env={"PATH": nossh + os.pathsep + "/usr/bin:/bin"})
+    check(rc == 1 and "http token" in out and not fp.frames and "Traceback" not in out,
+          "no token and no way to get one: exit 1, says where the token comes from, sends nothing")
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10",
+                  "--token", "fedcba9876543210fedcba98")
+    check(rc == 1 and "401" in out and "http token" in out and "Traceback" not in out
+          and "could not decode" not in out,
+          "a wrong token: the 401 and where to get the right one, exit 1, no ffmpeg traceback")
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--token", "nothex")
+    check(rc != 0 and "24 hex" in out, "a malformed --token is refused before anything is sent")
     fp.frames.clear()
     fp.refuse = {4: (413, "frame 40000 B > w*h*4 = 32768 B")}
-    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10")
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK)
     check(rc == 1 and "REFUSED" in out and "413" in out and "32768" in out,
           "a refusal stops whmcast with the panel's reason and exit 1")
     fp.frames.clear()
     fp.refuse = {}
     fp.stall = {3: 2.0}
-    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10")
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK)
     st = fp.stats()
     check(rc == 0 and "skipped" in out and st["ok"] < 30,
           "a 2 s stall: whmcast skips the late frames and carries on (%d sent, exit %d)" % (st["ok"], rc))
     fp.stall = {}
     fp.frames.clear()
-    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "100")
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "100", "--token", TOK)
     pts = [f[2] for f in fp.frames]
     step = min(b - a for a, b in zip(pts, pts[1:])) if len(pts) > 1 else 0
     check("clamped to 30" in out and step >= 33, "--fps 100 is clamped to 30 (pts step %d ms)" % step)
 
     up = os.path.join(tmp, "clip1.whm")
     shutil.copy(whm, up)
-    rc, out = run("whmcast.py", "--host", host, "--upload", up)
-    check(rc == 1 and "media recv" in out, "upload with the window closed: exit 1, says to "
-          "run 'media recv'")
-    fp.window = True
-    rc, out = run("whmcast.py", "--host", "%s,%s" % (host, host), "--upload", up)
-    check(rc == 0 and fp.uploads.get("clip1.whm") == open(up, "rb").read(),
-          "upload to two hosts inside the window: 201 each, the bytes arrive whole")
+    rc, out = run("whmcast.py", "--host", host, "--upload", up, "--token", "fedcba9876543210fedcba98")
+    check(rc == 1 and "401" in out and "http token" in out and fp.puts == 0 and fp.preflights == 1,
+          "upload with a wrong token: refused at the preflight, no body sent, says how to get the token")
+    rc, out = run("whmcast.py", "--host", "%s,%s" % (host, host), "--upload", up, "--token", TOK)
+    check(rc == 0 and fp.uploads.get("clip1.whm") == open(up, "rb").read() and fp.puts == 2,
+          "upload to two hosts with the token: 201 each, the bytes arrive whole")
     odd = os.path.join(tmp, "My Clip.whm")
     shutil.copy(whm, odd)
-    n0 = len(fp.uploads)
-    rc, out = run("whmcast.py", "--host", host, "--upload", odd)
-    check(rc != 0 and len(fp.uploads) == n0 and "rename" in out,
-          "a name the panel would refuse is refused locally, before any upload")
-    rc, out = run("whmcast.py", "--host", host, "--upload", bad)
+    rc, out = run("whmcast.py", "--host", host, "--upload", odd, env=PATH_SSH)
+    check(rc == 0 and fp.uploads.get("My Clip.whm") == open(odd, "rb").read(),
+          "'My Clip.whm' (a space) uploads under its own name, token over ssh (exit %d)" % rc)
+    bad_name = os.path.join(tmp, "a:b.whm")
+    shutil.copy(whm, bad_name)
+    n0 = fp.puts
+    rc, out = run("whmcast.py", "--host", host, "--upload", bad_name, "--token", TOK)
+    check(rc != 0 and fp.puts == n0 and "rename" in out,
+          "a name the panel would refuse (':') is refused locally, before any upload")
+    rc, out = run("whmcast.py", "--host", host, "--upload", bad, "--token", TOK)
     check(rc != 0 and "not a valid .whm" in out, "an invalid .whm is refused locally")
+    fp.full = True
+    n0 = fp.puts
+    rc, out = run("whmcast.py", "--host", host, "--upload", up, "--token", TOK)
+    check(rc == 1 and "507" in out and fp.puts == n0, "a full card: the preflight's 507, and no transfer")
+    fp.full = False
     fp.close()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

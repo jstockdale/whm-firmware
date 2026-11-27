@@ -12,6 +12,7 @@
     X(void, whm_id_init, (void)) \
     X(bool, whm_ui_screen_set, (const char *)) \
     X(bool, whm_ui_pattern_set, (const char *)) \
+    X(void, whm_ui_show_text, (const char *)) \
     X(int, whm_http_start, (void)) \
     X(int, whm_sync_init, (void)) \
     X(int, whm_media_live_frag, (const char *, uint32_t, uint8_t, uint8_t, \
@@ -25,7 +26,8 @@
     X(void, whm_media_tick, (int64_t)) \
     X(void, whm_media_after_present, (void)) \
     X(int, whm_sync_upeers, (hv_upeer_t *, int)) \
-    X(bool, whm_http_upload_open, (uint32_t *)) \
+    X(bool, whm_sync_http_token, (char *, size_t)) \
+    X(bool, whm_sync_http_token_new, (void)) \
     X(int, whm_settings_set_str, (const char *, const char *)) \
     X(int, whm_settings_set_u8, (const char *, uint8_t)) \
     X(void, hv_unit_init, (void)) \
@@ -49,6 +51,8 @@
     X(void, hv_sync_strict, (int)) \
     X(void, hv_sync_t15, (uint32_t *, uint32_t *, uint32_t *, uint32_t *)) \
     X(int, hv_sync_seal, (uint8_t *, int)) \
+    X(void, hv_sync_ann_tag, (const uint8_t *, int, uint32_t, uint8_t *)) \
+    X(uint32_t, hv_sync_lead_eff, (char *, int)) \
     X(int, hv_ui_mode, (void)) \
     X(int, hv_ui_pattern, (void)) \
     X(int, hv_ui_screen, (void)) \
@@ -74,6 +78,8 @@ typedef struct {
     int dtim;                      /* broadcasts held for a 307.2 ms DTIM */
     double loss_b, loss_u;         /* per-receiver datagram loss */
     int64_t tsf_jump_at, tsf_jump_by;  /* router reboot: TSF steps back */
+    int64_t tsf_drop_at, tsf_drop_len; /* a link dropout: TSF reads 0 ... */
+    int tsf_drop_u;                    /* ...on this unit only */
     int64_t cmd_delay_us[HV_UNITS];    /* extra delay of type-3 to a unit */
     uint32_t seed;
 } net_cfg_t;
@@ -95,6 +101,7 @@ uint32_t sim_ip(int u);
 int  sim_console(int u, const char *line);      /* runs it, returns rc */
 int  sim_http(int u, int method, const char *uri, const uint8_t *body,
               size_t len, uint32_t client_ip, char *resp, size_t rn);
+void sim_http_auth(const char *a);   /* "auto" (default), "" none, or literal */
 void sim_fake_server(const char *host, const char *path, const uint8_t *b,
                      size_t n);
 void sim_set_hook(void (*fn)(int u, const char *op));

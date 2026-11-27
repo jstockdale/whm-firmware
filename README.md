@@ -15,13 +15,13 @@ or Stonehenge, depending on where his panel believes it lives.
 | Area | What ships |
 |---|---|
 | World | Deterministic walker sim (pure f(anchor, step)); flora, birds-in-formation, sun v3, World Wonders; platform hops + style hop-offs |
-| Sync | WiFi TSF shared clock (+-us); elections (prio, higher-name tiebreak); type-9 whole-pose keyframes 30Hz; One Camera - pure f(anchor, step), advanced only in the step loop, type-10 belt snaps residuals >1.5px |
+| Sync | WiFi TSF shared clock (+-us); elections (prio, higher-name tiebreak); the walker's whole world is one record, pure f(anchor, step, inputs); the owner's WORLD (type 18) every 16 steps is compared byte for byte and adopted on any difference; inputs name their window and step, and a late one re-runs the past into its step (64-step rollback); timing-critical packets go by unicast to every peer with a broadcast net, and the fleet lead follows the measured one-way delay (0.74.2) |
 | Ownership | The Baton (grace-until-successor-heard), the Edge Law (closest-panel off-world), the Cold Open (deterministic strip-0 crown at every respawn) |
-| Convergence | The promise court: clairvoyant keyframes judged at equal step (Near Horizon K<=ring-2); materiality (position/state only earns a tape); adopt-always caps forks at one step; snap storms end in SOFT resync - the epoch is fleet property |
+| Convergence | Exact: a follower holds the owner's world at the same step or adopts it and re-runs to now (`RESYNC`), whatever the cause - no thresholds, no deltas. Type-9 keyframes carry ownership and diagnostics (the promise court still judges them); every frame is drawn ahead of its 60 Hz grid line and flipped AT it (0.74.2) |
 | Oracle | Type-16 state-hash rungs every 32 steps: canonical-manifest FNV64 strict core + soft tag over seen/visits; divergences confess with step, both hashes and the full manifest |
 | Telemetry | 1Hz `[W]` ledger per unit; UTC-stamped SNAP tapes and ORACLE confessions; passive browser fleet viewer (tools/) - any number of silent observers ride the broadcast for free |
 | Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
-| Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; upload window (`media recv`) - docs/MEDIA.md |
+| Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; one lane fleet-wide; writes (casts, uploads) need the fleet's write token (`http token`) - docs/MEDIA.md |
 | Security | Ed25519 identity + TOFU pins (type-13); signed command envelope (284B, replay-windowed); X25519 fleet keywrap (type-14); keyed-BLAKE2b tags on the state plane (the Seal; types 1, 2, 6 and 7 still ride unsealed - docs/SEAL.md); `secure strict` |
 | Ops | OTA (self-judging), HTTP media replicate + sidecar hash cache, console over USB-JTAG, status/keys/secure/audio diagnostics |
 
@@ -40,7 +40,7 @@ Prereqs: ESP-IDF **v5.5.2** exported.
 
 Or flash a release tarball (bootloader + partition table + app included):
 
-    tar xzf whm-bringup-p0_<ver>-flash.tar.gz && cd whm-bringup-flash
+    tar xzf whm-bringup-p0_<ver>-flash.tar.gz && cd whm-flash
     # see FLASHING.md inside; then:
     python3 -m serial.tools.miniterm /dev/ttyACM0 115200
 
@@ -65,7 +65,9 @@ TSF, TOFU-pins its peers (~15s), and the anchor mints + wraps the fleet key.
     screen next|auto        # music/oracle/home; oracle shake
     media play <f.whm>      # this panel; 'fleet media play <f>' = every panel
     media stop|status       # back to the screen; lane + file counters
-    media recv [secs]       # open the upload window (PUT /media/<name>)
+    http token              # the write token for casts and uploads
+                            # (from a computer: ssh <panel> http token)
+    walk lat | walk stats   # input latency + one-way delay; states seen
 
   ssh                     server status; addkey [sd] / rmkey / keys / newkey
   mem [tasks]             heap pools + per-task stack high-water
@@ -82,7 +84,7 @@ time; passwords are refused in the auth callback. Details: docs/SSH.md.
 ## The [W] ledger (1Hz while the pattern runs; `walk diag off` to hush)
 
     [W] step= lag= st= own=N[/ME] sx= cam= kf ok= or= snap= stale=
-        wm= ms= pr= pn= tx= rx= [ REPLAY]
+        wm= ms= pr= pn= tx= rx= draw<= flip late= lost= [ REPLAY]
 
 | Field | Meaning |
 |---|---|
@@ -95,6 +97,7 @@ time; passwords are refused in the auth callback. Details: docs/SSH.md.
 | wm / ms | cross-epoch corridor strays; promises expired unverified |
 | pr / pn | valid future promises banked; nearest promise delta (+1..+6 healthy, -1 none) |
 | tx / rx | wire tallies (rx is ground truth for peer health) |
+| draw / flip | longest draw in the last second (the frame is drawn ahead of its grid line; under 8 ms flips on time); flips more than 0.5 ms past their line / the worst; flips made at once because the clock went or jumped (0.74.2) |
 
 Healthy non-owner: ok +25-30/s, pn small-positive, snap resting, wm/ms ~0.
 Any frozen gauge now arrives with its cause printed beside it.
@@ -119,20 +122,22 @@ golden-hash lock lands with RSK M2.
 
 | Type | Size | Purpose |
 |---|---|---|
-| 1 | ann | announce/election + telemetry |
-| 3 | 212 / **284 signed** | fleet command (deadline-exec; Ed25519 + nonce) |
+| 1 | ann (62) / 82 verified | announce/election + telemetry; a keyed panel also sends a verified copy: ann + 4 B (its one-way delay p95) + a tag over both and its own IPv4 address - only that copy moves a name in the unicast peer table (0.74.2) |
+| 3 | 212 / **284 signed** | fleet command (deadline-exec; Ed25519 + nonce); unicast to every peer, then 3 broadcasts |
 | 4 | 172 +16 sealed | Mode-A show session (conductor, epoch, start position, track + sha; STOP / PAUSE flags) |
 | 6 | 96 | Mode-B DJ announce (playing, rate, channels, sender, title) |
 | 7 | 44 | NYE fleet takeover (sender, tz, year, show start TSF) |
 | 8 | 52 +16 sealed | Mode-A conductor beacon (epoch, tsf, smoothed phase) |
-| 9 | +16 sealed | walker keyframe (30Hz, owner truth) |
-| 10 | +16 sealed | wkparams (anchor, cam position + `step` = the camera increments it holds, scroll Q8); a follower compares at that step and corrects only a gap >1.5 px (0.74.0) |
-| 11 | +16 sealed | walker input |
+| 9 | +16 sealed | walker keyframe (30Hz; ownership, diagnostics); unicast to every peer, a broadcast every 30th |
+| 10 | +16 sealed | wkparams (anchor, cam position, scroll Q8) - for viewers; panels no longer correct from it (the camera belt retired in 0.74.2: WORLD carries the camera exactly) |
+| 11 | 36 / 44 v3, +16 sealed | walker input; v3 names its window (anchor) and step; unicast + one broadcast |
 | 13 | 88 | IDENT (name + ed25519 + x25519 pks; TOFU) |
 | 14 | 112 | KEYWRAP (fleet key, per-peer X25519 AEAD) |
 | 15 | 52 + payload, +16 sealed | live video fragment, layout 3 (sender, frame seq, fragment i/n, w, h, total, due TSF, pts; <=1400 B payload); unicast to each peer, broadcast when none is known (0.74.1, docs/MEDIA.md) |
 | 16 | 24 / 40 sealed | oracle rung (anchor byte, step, core h64, soft h16); rx gates obey sizeof - the only law |
-| 33 | 28 +16 sealed | display-mode beacon (sender, mode, seq; deduped) |
+| 17 | 12 +16 sealed | dayclock: the anchor's daylight and minute of day (the fleet sky's zone) |
+| 18 | 20 + record, +16 sealed | WORLD: the owner's complete walker world at a step (anchor, owner strip, inputs held); unicast + one broadcast (0.74.2) |
+| 33 | 28 +16 sealed | display-mode beacon (sender, mode, seq; deduped); unicast + two broadcasts |
 
 Sealed = 16-byte keyed-BLAKE2b tag; unsigned rides a grace warning until
 `secure strict on`.
@@ -145,7 +150,7 @@ Sealed = 16-byte keyed-BLAKE2b tag; unsigned rides a grace warning until
     docs/            SECURITY.md, rsk-architecture.md (library plan),
                      audits, watch-agent letters
     tools/           whm_bridge.py, whm_viewer.html, whm_oracle_diff.py
-    dist-flash/      release-shaped flash set (VERSION, FLASHING.md)
+    dist-flash/      release-shaped flash set (flash.sh, FLASHING.md)
 
 ## Field record
 
@@ -161,12 +166,14 @@ accumulates; that inequality held for eight hours.
 - Oracle rungs need 0.62.0 on both units; `rung -` in the viewer means
   type-16 was never heard, not that anything is wrong.
 - `stale` ~50% of rx is latency-vs-K cosmetics (tunable, harmless).
-- `wk_visits`/seen ring is soft-unsynced (oracle soft tag watches it).
+- The seen ring is part of the world record since 0.74.2 (WORLD heals
+  it); the oracle soft tag still watches it.
 - Viewer cam uses type-10 snaps + slope EMA (Q8 ramp scale unverified
   client-side; sub-0.7px between snaps). NYE plaza + fireworks are not
   simulated in the twin. One +-1px stride nuance pends the M2 golden lock.
-- The old fork-origin class is caged at <=1 step / ~0.3px by
-  adopt-always; its next material SNAP tape names the birth step.
+- A fork now heals exactly at the next WORLD (<= 16 steps); a `RESYNC`
+  line names the step it adopted. Between a broadcast-only (0.74.1)
+  panel and a 0.74.2 one, inputs wait for the AP's DTIM as before.
 
 - wolfSSH first on-device handshake pending (the bundle's own
   [VERIFY-HW] marker) — the API paths meet real silicon at first login.

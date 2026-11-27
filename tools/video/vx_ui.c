@@ -6,6 +6,7 @@
  * gate pins ui.c's own loop to the same media lines in the same order. */
 #include "ui.c"
 #include "hv.h"
+void hv_draw_mark(int on);             /* stubs.c: per unit */
 
 void hv_ui_loop(void *arg)
 {
@@ -23,8 +24,10 @@ void hv_ui_loop(void *arg)
         }
         if (mode == M_PAT_HOLD && s_pattern == P_MEDIA) {   /* = ui.c */
             int64_t tf = ui_frame_wait_div(1);
+            hv_draw_mark(1);            /* frame wait returned: in the draw */
             whm_media_tick(tf);
             ui_present(tf);
+            hv_draw_mark(0);
 #if !HV_OLD
             whm_media_after_present();
 #endif

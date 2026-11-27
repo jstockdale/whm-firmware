@@ -3,13 +3,19 @@
 page tests (tools/video/tools_test.py, browser_test.py). It is NOT the
 firmware: the firmware's own handlers are exercised by the C harness. It
 serves a given /live page, decodes every POST /stream/frame with an
-independent decoder of the documented RLE (docs/MEDIA.md), and stores
-PUT /media/<name> while its upload window is open. Scripted refusals and
-stalls let the tests check that clients surface them."""
+independent decoder of the documented RLE (docs/MEDIA.md), answers the
+upload preflight (GET /upload) and stores PUT /media/<name> - all of it
+only with the write token (0.74.2), as a header or ?t=. Scripted refusals
+and stalls let the tests check that clients surface them."""
 import http.server
 import json
+import re
 import threading
 import urllib.parse
+
+TOKEN = "0123456789abcdef01234567"
+# the documented name rule (docs/MEDIA.md), written independently of the tools
+NAME = re.compile(r'^(?![. ])[^/\\:*?"<>|\x00-\x1f\x7f]{1,59}(?<![ .])\.(?i:whm|mp3)$')
 
 
 def rle_decode(b, w, h):
@@ -32,7 +38,10 @@ class FakePanel:
         self.page = page
         self.frames = []            # (w, h, pts, ok)
         self.uploads = {}
-        self.window = False
+        self.puts = 0               # PUT requests seen (bodies sent)
+        self.preflights = 0
+        self.full = False           # the card: 507 for any size
+        self.token = TOKEN
         self.refuse = {}            # frame index -> (code, text)
         self.stall = {}             # frame index -> seconds
         self.lock = threading.Lock()
@@ -52,11 +61,43 @@ class FakePanel:
                 self.end_headers()
                 self.wfile.write(b)
 
+            def tok_ok(self):
+                a = self.headers.get("Authorization", "")
+                if a.lower().startswith("bearer "):
+                    t = a[7:].strip()
+                else:
+                    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
+                    t = q.get("t", "")
+                return t.lower() == fp.token
+
+            def refusal(self, name, size):
+                if not self.tok_ok():
+                    return 401, "token required - run 'http token' on the panel"
+                if not NAME.match(name):
+                    return 400, "name: 5..63 bytes ending .whm or .mp3"
+                if size <= 0:
+                    return 411, "Content-Length (the size)"
+                if size > 64 * 1024 * 1024:
+                    return 413, "over 64 MiB"
+                if fp.full:
+                    return 507, "the card is full for that size"
+                return None
+
             def do_GET(self):
-                if self.path.startswith("/live"):
+                u = urllib.parse.urlparse(self.path)
+                if u.path == "/live":
                     return self.reply(200, fp.page, "text/html")
-                if self.path == "/stats":
+                if u.path == "/stats":
                     return self.reply(200, json.dumps(fp.stats()), "application/json")
+                if u.path == "/upload":
+                    q = dict(urllib.parse.parse_qsl(u.query))
+                    fp.preflights += 1
+                    try:
+                        size = int(q.get("s", "0"))
+                    except ValueError:
+                        size = 0
+                    r = self.refusal(q.get("n", ""), size)
+                    return self.reply(*(r or (200, "ok - send the PUT")))
                 self.reply(404, "no")
 
             def do_POST(self):
@@ -65,6 +106,8 @@ class FakePanel:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 if u.path != "/stream/frame":
                     return self.reply(404, "no")
+                if not self.tok_ok():
+                    return self.reply(401, "token required - run 'http token' on the panel")
                 with fp.lock:
                     k = len(fp.frames)
                     w, h = int(q.get("w", 0)), int(q.get("h", 0))
@@ -83,10 +126,12 @@ class FakePanel:
 
             def do_PUT(self):
                 n = int(self.headers.get("Content-Length", "0"))
+                fp.puts += 1
                 body = self.rfile.read(n)
-                name = urllib.parse.unquote(self.path[len("/media/"):])
-                if not fp.window:
-                    return self.reply(403, "upload window closed - run 'media recv' on this panel")
+                name = urllib.parse.unquote(urllib.parse.urlparse(self.path).path[len("/media/"):])
+                r = self.refusal(name, n)
+                if r:
+                    return self.reply(*r)
                 fp.uploads[name] = body
                 self.reply(201, "stored %s %d B" % (name, n))
 

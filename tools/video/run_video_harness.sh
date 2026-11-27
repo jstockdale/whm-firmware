@@ -21,6 +21,9 @@ for f in whm_media.c sync.c http_svc.c ui.c console.c crypto_id.c monocypher.c; 
     [ -f "$SRC/$f" ] || { echo "run from the repo root; no $SRC/$f"; exit 2; }
 done
 [ -f $H/sim.c ] || { echo "run from the repo root; no $H/sim.c"; exit 2; }
+# the console's argv splitter is ESP-IDF's own (quotes, escapes)
+SPLIT="${IDF_PATH:-}/components/console/split_argv.c"
+[ -f "$SPLIT" ] || { echo "need IDF_PATH (for components/console/split_argv.c; source export.sh)"; exit 2; }
 OUT=$(mktemp -d) || exit 2
 trap 'rm -rf "$OUT"' EXIT
 OLD=0
@@ -100,9 +103,10 @@ PY
         cc $CF -c "$OUT/gen${S}_$U.c" -o "$OUT/gen${S}_$U.o" || return 2
         OBJS="$OBJS $OUT/unit${S}_$U.o $OUT/stubs${S}_$U.o $OUT/json${S}_$U.o $OUT/gen${S}_$U.o"
     done
+    cc $CF -Desp_console_split_argv=hv_split_argv -c "$SPLIT" -o "$OUT/split$S.o" &&
     cc $CF -I $H -I $H/stubinc -I $SRC -c $H/sim.c -o "$OUT/sim$S.o" &&
     cc $CF -I $H -I $H/stubinc -I $SRC -c $H/scen.c -o "$OUT/scen$S.o" &&
-    cc $2 -o "$OUT/vh$S" "$OUT/sim$S.o" "$OUT/scen$S.o" $OBJS -lm ||
+    cc $2 -o "$OUT/vh$S" "$OUT/sim$S.o" "$OUT/scen$S.o" "$OUT/split$S.o" $OBJS -lm ||
         { echo "build: link failed"; return 2; }
 }
 

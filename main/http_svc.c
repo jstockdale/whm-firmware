@@ -7,10 +7,12 @@
  *   GET /            tiny status stub (future web-UI front door)
  *   GET /manifest    JSON [{"n":name,"s":size,"h":sha256hex}, ...]
  *   GET /media/<f>   the file; honors a single Range: bytes=a[-b]
- *   PUT /media/<f>   store a .whm/.mp3 - only while 'media recv' has the
- *                    upload window open (0.74.1)
- *   GET /live        the live-cast page; POST /stream/frame ingests one
- *                    RLE frame and fans it out as type-15 (docs/MEDIA.md)
+ *   PUT /media/<f>   store a .whm/.mp3 - with the write token (0.74.2)
+ *   GET /upload?n=&s= the same checks as a PUT, no body (whmcast asks first)
+ *   GET /live        the live-cast page; POST /stream/frame (token) ingests
+ *                    one RLE frame and fans it out as type-15 (docs/MEDIA.md)
+ *   The write token: 'http token' on the panel (USB or ssh), sent as
+ *   'Authorization: Bearer <token>' or ?t=<token>.
  *
  * Client:
  *   whm_media_sync(host) - diff remote manifest against local media and
@@ -94,7 +96,10 @@ static const char *host_clean(const char *host)
     return host;
 }
 
-#define MEDIA_MAX 24
+/* the manifest lists up to 64 files, .mp3 and .whm together (0.74.2: 24
+   in 0.74.1 - with 24 tracks and three clips, three tracks never
+   replicated, silently). More are logged, never silently cut. */
+#define MEDIA_MAX 64
 typedef struct {
     char name[64];
     long size;
@@ -183,7 +188,9 @@ static bool hc_get(const char *nm2, long sz2, char *sha_out)
         *p1 = 0; *p2 = 0;
         char *nl = strchr(p2 + 1, '\n'); if (nl) *nl = 0;
         if (atol(p1 + 1) == sz2 && strcmp(p2 + 1, nm2) == 0) {
-            strlcpy(sha_out, ln, 65); hit = true; break;
+            /* the LAST line wins (0.74.2): a new file's hash is appended,
+               so it beats any stale line hc_drop could not remove */
+            strlcpy(sha_out, ln, 65); hit = true;
         }
     }
     fclose(f);
@@ -196,6 +203,40 @@ static void hc_put(const char *nm2, long sz2, const char *sha_in)
     fprintf(f, "%s|%ld|%s\n", sha_in, sz2, nm2);
     fclose(f);
 }
+/* forget every cached hash of a name (0.74.2): a stored or pulled file
+   replaces the old one, and a same-size replacement must not keep its
+   hash - hc_get matches name and size only. Rewrites the sidecar without
+   the name's lines. */
+static void hc_drop(const char *nm2)
+{
+    static const char *const P = "/sdcard/.whmhash", *const T = "/sdcard/.whmhash.t";
+    FILE *f = fopen(P, "r");
+    if (!f) return;
+    FILE *o = fopen(T, "w");
+    if (!o) { fclose(f); return; }
+    char *ln = malloc(200);                  /* off the 4 KB stacks */
+    if (!ln) { fclose(f); fclose(o); unlink(T); return; }
+    bool drop = false, ok = true;
+    while (fgets(ln, sizeof(ln), f)) {
+        const char *p1 = strchr(ln, '|');
+        const char *p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+        size_t nl = p2 ? strcspn(p2 + 1, "\n") : 0;
+        if (p2 && nl == strlen(nm2) && !memcmp(p2 + 1, nm2, nl)) {
+            drop = true;
+            continue;
+        }
+        if (fputs(ln, o) < 0) ok = false;
+    }
+    free(ln);
+    fclose(f);
+    if (fclose(o) != 0) ok = false;
+    if (drop && ok) {
+        unlink(P);
+        if (rename(T, P) != 0) unlink(T);
+    } else {
+        unlink(T);
+    }
+}
 static void manifest_build(void)
 {
     if (!s_dirty) return;
@@ -204,7 +245,8 @@ static void manifest_build(void)
     DIR *d = opendir(dir);
     if (!d) { s_dirty = false; return; }
     struct dirent *e;
-    while ((e = readdir(d)) && s_ent_n < MEDIA_MAX) {
+    int over = 0;
+    while ((e = readdir(d))) {
         const char *dot = strrchr(e->d_name, '.');
         if (!dot || (strcasecmp(dot, ".mp3") != 0 &&
                      strcasecmp(dot, ".whm") != 0)) continue;   /* 0.74.1 */
@@ -215,6 +257,7 @@ static void manifest_build(void)
         snprintf(path, sizeof(path), "%s/%s", dir, pre.name);
         struct stat st;
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (s_ent_n >= MEDIA_MAX) { over++; continue; }
         media_ent_t *m = &s_ents[s_ent_n];
         *m = pre;
         m->size = (long)st.st_size;
@@ -231,6 +274,9 @@ static void manifest_build(void)
     closedir(d);
     s_dirty = false;
     ESP_LOGI(TAG, "manifest: %d file(s)", s_ent_n);
+    if (over)
+        printf("manifest: %d more media file(s) not listed (the manifest "
+               "holds %d) - they do not replicate\n", over, MEDIA_MAX);
 }
 
 /* ---------------------------------------------------------- handlers */
@@ -249,11 +295,21 @@ static const char k_live_page[] =
 "<button id=bs>Share screen</button> <button id=bc>Camera</button> "
 "<input type=file id=bf accept='video/*,image/gif'> "
 "W<input id=iw value=128 size=3> H<input id=ih value=64 size=3> "
-"fps<input id=ifps value=10 size=2> <button id=bx>Stop</button>"
+"fps<input id=ifps value=10 size=2> <button id=bx>Stop</button><br>"
+"token <input id=it size=26 placeholder=\"'http token' on the panel\"> "
+"<span style='color:#888'>(USB, or ssh &lt;panel&gt; http token; "
+"whmcast --serve adds it for you)</span>"
 "<div id=st>idle</div><div id=er style='color:#f66'></div><video id=v autoplay muted playsinline style='width:256px;image-rendering:pixelated'></video>"
 "<canvas id=c style='display:none'></canvas><script>"
 "const MAXW=" S(WHM_MEDIA_MAX_W) ",MAXH=" S(WHM_MEDIA_MAX_H) ",MAXFPS=" S(WHM_LIVE_MAX_FPS) ";"
 "let run=0,t0=0,k=0,nok=0,nbad=0,lastbad='';const $=i=>document.getElementById(i);"
+"let tok='';function rt(){const m=location.hash.match(/t=([0-9a-fA-F]{24})/);"
+"if(m){tok=m[1];history.replaceState(null,'',location.pathname)}"
+"else{try{tok=tok||localStorage.getItem('whm_tok')||''}catch(e){}}"
+"try{if(m)localStorage.setItem('whm_tok',tok)}catch(e){}$('it').value=tok}"
+"rt();window.addEventListener('hashchange',rt);"
+"$('it').onchange=()=>{tok=$('it').value.trim();"
+"try{localStorage.setItem('whm_tok',tok)}catch(e){}};"
 "const cl=(v,a,b,d)=>{v=Math.round(+v);return isNaN(v)?d:v<a?a:v>b?b:v};"
 "function st(t,c){$('st').textContent=t;$('st').style.color=c}"
 "function bad(t){lastbad=t;st(t,'#f66');$('er').textContent=nbad+' refused; last: '+t}"
@@ -272,9 +328,10 @@ static const char k_live_page[] =
 "const c=$('c');c.width=w;c.height=h;const x=c.getContext('2d');"
 "x.drawImage($('v'),0,0,w,h);const d=x.getImageData(0,0,w,h).data;"
 "const pts=Math.round(performance.now()-t0);"
-"try{const r=await fetch(`/stream/frame?w=${w}&h=${h}&pts=${pts}`,{method:'POST',body:rle(d,w,h)});"
+"try{const r=await fetch(`/stream/frame?w=${w}&h=${h}&pts=${pts}`,{method:'POST',body:rle(d,w,h),"
+"headers:tok?{'Authorization':'Bearer '+tok}:{}});"
 "const t=(await r.text()).trim();if(r.ok){nok++;st('live: '+nok+' frames, '+t,'#8f8')}"
-"else{nbad++;bad('REFUSED HTTP '+r.status+': '+t)}}"
+"else{nbad++;bad('REFUSED HTTP '+r.status+': '+t+(r.status==401?' - paste the token above':''))}}"
 "catch(e){nbad++;bad('error: '+e)}"
 "k++;const now=performance.now();let due=t0+k*1000/f;"
 "if(due<now){k=Math.ceil((now-t0)*f/1000);due=t0+k*1000/f}"
@@ -303,20 +360,32 @@ static esp_err_t send_code(httpd_req_t *r, const char *status,
     return httpd_resp_sendstr(r, msg);
 }
 
-/* read and drop an unread body, so a refusal reaches the client instead
-   of a reset; past 1 MiB it is not worth it - the socket closes */
-#define DRAIN_MAX (1024 * 1024)
+/* one 8 KB PSRAM buffer for the httpd task (it serves one request at a
+   time): draining refused bodies, receiving uploads, parsing queries */
+#define DRAIN_BUF 8192
+static char *drain_buf(void)
+{
+    static char *b;
+    if (!b) b = heap_caps_malloc(DRAIN_BUF, MALLOC_CAP_SPIRAM);
+    return b;
+}
+
+/* read and drop the whole unread body, THEN answer: a socket closed with
+   unread bytes is reset by lwIP, and the reset destroys the reply - the
+   client saw "connection reset" and never the reason (0.74.1 review #1:
+   0.74.1 drained 1 MiB at most). Bounded by the upload cap and 60 s. */
 static esp_err_t refuse(httpd_req_t *r, const char *status, const char *msg)
 {
     size_t left = r->content_len;
-    if (left <= DRAIN_MAX) {
-        char tmp[256];
+    char *b = drain_buf();
+    if (left <= WHM_UPLOAD_MAX + 65536u && b) {
         int tmo = 0;
-        while (left > 0) {
-            int n = httpd_req_recv(r, tmp, left > sizeof(tmp) ? sizeof(tmp)
-                                                              : left);
+        int64_t until = esp_timer_get_time() + 60000000LL;
+        while (left > 0 && esp_timer_get_time() < until) {
+            int n = httpd_req_recv(r, b, left > DRAIN_BUF ? DRAIN_BUF : left);
             if (n == HTTPD_SOCK_ERR_TIMEOUT && ++tmo < 3) continue;
             if (n <= 0) break;
+            tmo = 0;
             left -= (size_t)n;
         }
     }
@@ -445,11 +514,12 @@ static esp_err_t h_frame(httpd_req_t *req)
         if (rc == WHM_LV_E_MUTED)
             return send_code(req, "409 Conflict", "stopped on this panel "
                              "('media live' there, or pause 3 s)");
-        if (rc == WHM_LV_E_SENDER) {
+        if (rc == WHM_LV_E_SENDER || rc == WHM_LV_E_OTHER) {
             whm_media_stats_t ms;
             whm_media_stats(&ms);
-            snprintf(msg, sizeof(msg), "the live lane belongs to %s until "
-                     "it idles 3 s", ms.sender);
+            snprintf(msg, sizeof(msg), "%.15s is casting to the fleet - cast "
+                     "there, or wait until it idles 3 s (one lane)",
+                     rc == WHM_LV_E_OTHER ? ms.other : ms.sender);
             return send_code(req, "409 Conflict", msg);
         }
         snprintf(msg, sizeof(msg), "frame not queued (%s)",
@@ -470,24 +540,11 @@ static esp_err_t h_frame(httpd_req_t *req)
     return httpd_resp_sendstr(req, msg);
 }
 
-/* ---- upload (0.74.1): PUT /media/<name>, only inside a window opened by
-   'media recv [secs]' on this panel's console (or 'fleet media recv', a
-   signed fleet line). HTTP has no authentication here; the window is the
-   control - an operator at a console, for a bounded time. */
-static int64_t s_up_until;            /* esp_timer deadline, 0 = closed */
-
-void whm_http_upload_window(uint32_t secs)
-{
-    s_up_until = secs ? esp_timer_get_time() + (int64_t)secs * 1000000LL : 0;
-}
-
-bool whm_http_upload_open(uint32_t *left_s)
-{
-    int64_t l = s_up_until - esp_timer_get_time();
-    if (left_s) *left_s = l > 0 ? (uint32_t)(l / 1000000) : 0;
-    return s_up_until && l > 0;
-}
-
+/* ---- upload: PUT /media/<name> with the write token (0.74.2; 0.74.1 used
+   a window opened by 'media recv', which let anyone on the LAN write the
+   card for its length). GET /upload?n=<name>&s=<bytes> asks first: the
+   same checks, no body - whmcast calls it, so a refusal costs nothing to
+   send. */
 static bool upload_busy(const char *name)
 {
     if (whm_media_busy_name(name)) return true;
@@ -512,6 +569,54 @@ static bool whm_header_ok(const char *path)
            w <= WHM_MEDIA_MAX_W && hh >= 1 && hh <= WHM_MEDIA_MAX_H;
 }
 
+#define NAME_REFUSAL "name: 5..63 bytes ending .whm or .mp3, no / \\ : * ? " \
+    "\" < > | (spaces are fine), no leading dot or space"
+/* every refusal a PUT of `len` bytes named `name` would meet before its
+   first byte is written; NULL = go */
+static const char *upload_refusal(httpd_req_t *r, const char *name,
+                                  size_t len, const char **why)
+{
+    *why = NULL;
+    if (!tok_ok(r)) { *why = TOK_REFUSAL; return "401 Unauthorized"; }
+    if (!whm_media_name_ok(name)) { *why = NAME_REFUSAL;
+                                    return "400 Bad Request"; }
+    if (!len) { *why = "Content-Length (the size)"; return "411 Length Required"; }
+    if (len > WHM_UPLOAD_MAX) { *why = "over 64 MiB"; return "413 Payload Too Large"; }
+    if (upload_busy(name)) { *why = "that file is playing here - 'media stop' "
+                             "/ 'mp3 stop' first"; return "409 Conflict"; }
+    uint32_t tot = 0, fr = 0;
+    if (whm_storage_stats(&tot, &fr) != ESP_OK) {
+        *why = "no card here ('sd mount')";
+        return "503 Service Unavailable";
+    }
+    /* the replaced file's room comes back, but only after the rename: ask
+       for the whole size plus 1 MiB of slack */
+    if ((uint64_t)fr * 1048576ULL < (uint64_t)len + 1048576ULL) {
+        *why = "the card is full for that size";
+        return "507 Insufficient Storage";
+    }
+    return NULL;
+}
+
+static esp_err_t h_upload_check(httpd_req_t *r)
+{
+    char *q = drain_buf();                 /* the httpd task's alone */
+    char name[96] = "", sz[24] = "";
+    if (!q || httpd_req_get_url_query_str(r, q, DRAIN_BUF) != ESP_OK ||
+        httpd_query_key_value(q, "n", name, sizeof(name)) != ESP_OK) {
+        return send_code(r, "400 Bad Request", "GET /upload?n=<name>&s=<bytes>");
+    }
+    if (httpd_query_key_value(q, "s", sz, sizeof(sz)) != ESP_OK) sz[0] = 0;
+    url_dec(name);
+    char *e = NULL;
+    unsigned long long n = strtoull(sz, &e, 10);
+    if (!sz[0] || (e && *e)) n = 0;
+    const char *why, *st = upload_refusal(r, name, (size_t)(n > WHM_UPLOAD_MAX
+                                          ? WHM_UPLOAD_MAX + 1ULL : n), &why);
+    if (st) return send_code(r, st, why);
+    return send_code(r, "200 OK", "ok - send the PUT\n");
+}
+
 static esp_err_t h_upload(httpd_req_t *r)
 {
     char name[96];
@@ -520,48 +625,48 @@ static esp_err_t h_upload(httpd_req_t *r)
     if (qm) *qm = 0;
     url_dec(name);
     size_t len = r->content_len;
-    /* the token, not a window (0.74.2): an open window let anyone on the
-       LAN write the card for its length; the token is the write right */
-    if (!tok_ok(r))
-        return refuse(r, "401 Unauthorized", TOK_REFUSAL);
-    if (!whm_media_name_ok(name))
-        return refuse(r, "400 Bad Request", "name: 5..63 bytes ending .whm "
-                      "or .mp3, no / \\ : * ? \" < > | (spaces are fine), "
-                      "no leading dot or space");
-    if (!len) return refuse(r, "411 Length Required", "Content-Length");
-    if (len > WHM_UPLOAD_MAX)
-        return refuse(r, "413 Payload Too Large", "over 64 MiB");
-    if (upload_busy(name))
-        return refuse(r, "409 Conflict", "that file is playing here - "
-                      "'media stop' / 'mp3 stop' first");
+    const char *why, *st = upload_refusal(r, name, len, &why);
+    if (st) return refuse(r, st, why);
     static char fin[176], tmp[180];   /* the httpd task's alone: off its
-                                         4 KB stack */
+                                         stack */
     const char *dir = media_dir();
     snprintf(fin, sizeof(fin), "%.100s/%.63s", dir, name);
     snprintf(tmp, sizeof(tmp), "%.170s.up", fin);
     FILE *f = fopen(tmp, "wb");
     if (!f) return refuse(r, "500 Internal Server Error",
                           "cannot create the file on the card");
-    uint8_t *buf = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+    uint8_t *buf = (uint8_t *)drain_buf();
     size_t left = len;
     int tmo = 0;
-    bool ok = buf != NULL;
-    while (ok && left > 0) {
-        int n = httpd_req_recv(r, (char *)buf, left > 8192 ? 8192 : left);
+    bool wr = buf != NULL;                 /* false once a write failed */
+    mbedtls_sha256_context hc;
+    mbedtls_sha256_init(&hc);
+    mbedtls_sha256_starts(&hc, 0);
+    while (buf && left > 0) {
+        int n = httpd_req_recv(r, (char *)buf, left > DRAIN_BUF ? DRAIN_BUF
+                                                                : left);
         if (n == HTTPD_SOCK_ERR_TIMEOUT && ++tmo < 5) continue;
-        if (n <= 0) { ok = false; break; }
-        if (fwrite(buf, 1, (size_t)n, f) != (size_t)n) ok = false;
+        if (n <= 0) break;
+        tmo = 0;
         left -= (size_t)n;
+        /* a failed write (card full) does not stop the READ: the rest of
+           the body is taken and dropped, so the client hears the 507 and
+           not a reset (0.74.1 review #1) */
+        if (wr && fwrite(buf, 1, (size_t)n, f) != (size_t)n) wr = false;
+        if (wr) mbedtls_sha256_update(&hc, buf, (size_t)n);
     }
-    free(buf);
-    if (fclose(f) != 0) ok = false;
-    if (!ok) {
+    uint8_t dg[32];
+    mbedtls_sha256_finish(&hc, dg);
+    mbedtls_sha256_free(&hc);
+    if (fclose(f) != 0) wr = false;
+    if (left || !wr || !buf) {
         unlink(tmp);
-        printf("upload: %s FAILED after %u of %u B\n", name,
-               (unsigned)(len - left), (unsigned)len);
-        if (left) return ESP_FAIL;          /* the client went away */
-        return send_code(r, "500 Internal Server Error",
-                         "write failed (card full?)");
+        printf("upload: %s FAILED after %u of %u B%s\n", name,
+               (unsigned)(len - left), (unsigned)len,
+               left ? " (the client went away)" : " (write failed)");
+        if (left) return ESP_FAIL;          /* nothing left to answer */
+        return send_code(r, "507 Insufficient Storage",
+                         "write failed on the card (full?) - nothing stored");
     }
     size_t nl = strlen(name);
     if (strcasecmp(name + nl - 4, ".whm") == 0 && !whm_header_ok(tmp)) {
@@ -574,25 +679,30 @@ static esp_err_t h_upload(httpd_req_t *r)
         unlink(tmp);
         return send_code(r, "500 Internal Server Error", "rename failed");
     }
+    /* the hash of what was stored, so a same-size replacement is never
+       mistaken for the old file (0.74.1 review #6) */
+    char sha[65];
+    for (int i = 0; i < 32; i++) snprintf(sha + 2 * i, 3, "%02x", dg[i]);
+    hc_drop(name);
+    hc_put(name, (long)len, sha);
     whm_http_media_dirty();
     if (strcasecmp(name + nl - 4, ".mp3") == 0) whm_mp3_invalidate();
     printf("upload: stored %s (%u B)\n", name, (unsigned)len);
-    char msg[96];
+    char msg[112];
     snprintf(msg, sizeof(msg), "stored %.63s %u B\n", name, (unsigned)len);
-    httpd_resp_set_status(r, "201 Created");
-    httpd_resp_set_type(r, "text/plain");
-    return httpd_resp_sendstr(r, msg);
+    return send_code(r, "201 Created", msg);
 }
 
 static esp_err_t h_root(httpd_req_t *r)
 {
     char node[17] = "whm";
     whm_settings_get_str("node", node, sizeof(node));
-    char out[192];
+    char out[256];
     manifest_build();
     snprintf(out, sizeof(out),
              "WHM node '%s'\nfw %s\nmedia files: %d\n"
-             "GET /manifest, GET /media/<file>, GET /live\n",
+             "GET /manifest, GET /media/<file>, GET /live\n"
+             "writes need the token ('http token' on the panel)\n",
              node, WHM_VERSION_STR, s_ent_n);
     httpd_resp_set_type(r, "text/plain");
     return httpd_resp_send(r, out, HTTPD_RESP_USE_STRLEN);
@@ -692,7 +802,7 @@ static esp_err_t h_media(httpd_req_t *r)
     strlcpy(fnbuf, r->uri + strlen("/media/"), sizeof(fnbuf));
     url_dec(fnbuf);
     const char *fn = fnbuf;
-    if (!fn[0] || strchr(fn, '/') || strstr(fn, "..")) {
+    if (!fn[0] || fn[0] == '.' || strchr(fn, '/') || strchr(fn, '\\')) {
         httpd_resp_send_err(r, HTTPD_404_NOT_FOUND, "bad name");
         return ESP_OK;
     }
@@ -799,7 +909,10 @@ esp_err_t whm_http_start(void)
     cfg.server_port = 80;
     cfg.max_uri_handlers = 12;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.stack_size = 4096;
+    /* 6 KB (0.74.2; 4 KB before): h_upload's worst path mounts the card
+       under upload_busy -> whm_mp3_scan, and h_media and h_root measured
+       over the margin (0.74.1 review #8) */
+    cfg.stack_size = 6144;
     ESP_RETURN_ON_ERROR(httpd_start(&s_srv, &cfg), TAG, "httpd");
     httpd_uri_t u1 = { .uri = "/", .method = HTTP_GET, .handler = h_root };
     httpd_uri_t u2 = { .uri = "/manifest", .method = HTTP_GET,
@@ -827,6 +940,9 @@ esp_err_t whm_http_start(void)
     httpd_uri_t u9 = { .uri = "/media/*", .method = HTTP_PUT,
                        .handler = h_upload };
     httpd_register_uri_handler(s_srv, &u9);
+    httpd_uri_t u10 = { .uri = "/upload", .method = HTTP_GET,
+                        .handler = h_upload_check };
+    httpd_register_uri_handler(s_srv, &u10);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }
@@ -890,7 +1006,8 @@ static long local_size(const char *name, char sha_out[65], bool want_sha)
     return -1;
 }
 
-static bool pull_one(const char *host, const char *name, long rsize)
+static bool pull_one(const char *host, const char *name, long rsize,
+                     const char *want_sha)
 {
     char part[176], fin[168], url[248];
     snprintf(fin, sizeof(fin), "%s/%s", media_dir(), name);
@@ -932,8 +1049,17 @@ static bool pull_one(const char *host, const char *name, long rsize)
         long got = off, mark = off;
         int64_t t0 = esp_timer_get_time();
         int n;
+        /* a whole-file pull is hashed on the way in: checked against the
+           source's manifest, and cached, so a same-size replacement is
+           never taken for the old file (0.74.1 review #6). A resumed
+           pull drops the cache line; the manifest re-hashes it. */
+        bool hashing = off == 0;
+        mbedtls_sha256_context hc;
+        mbedtls_sha256_init(&hc);
+        mbedtls_sha256_starts(&hc, 0);
         while (buf && (n = esp_http_client_read(h, buf, 16384)) > 0) {
             if (fwrite(buf, 1, n, f) != (size_t)n) { n = -1; break; }
+            if (hashing) mbedtls_sha256_update(&hc, (uint8_t *)buf, n);
             got += n;
             if (got - mark >= 524288) {
                 printf("  %s: %ld/%ld KB\n", name, got / 1024,
@@ -948,10 +1074,27 @@ static bool pull_one(const char *host, const char *name, long rsize)
                    (long)(((got - off) * 1000000LL) / dt / 1024));
         }
         free(buf);
-        fclose(f);
-        if (got == rsize) {
+        uint8_t dg[32];
+        mbedtls_sha256_finish(&hc, dg);
+        mbedtls_sha256_free(&hc);
+        bool wrote = fclose(f) == 0;
+        char sha[65] = "";
+        if (hashing)
+            for (int i = 0; i < 32; i++)
+                snprintf(sha + 2 * i, 3, "%02x", dg[i]);
+        if (got == rsize && wrote && hashing && want_sha &&
+            strlen(want_sha) == 64 && strcasecmp(sha, want_sha) != 0)
+            /* kept: the bytes ARE the source's file - its manifest hash is
+               the stale one (a same-size edit on its card) */
+            printf("  %s: the source's manifest hash differs from its "
+                   "bytes (stale there?) - kept what it served\n", name);
+        if (got == rsize && wrote) {
             unlink(fin);
             ok = (rename(part, fin) == 0);
+            if (ok) {
+                hc_drop(name);
+                if (hashing) hc_put(name, rsize, sha);
+            }
         } else {
             printf("  %s: partial %ld/%ld (kept .part for resume)\n",
                    name, got, rsize);
@@ -970,14 +1113,20 @@ esp_err_t whm_media_sync(const char *host)
     if (!h) return ESP_FAIL;
     char *js = NULL;
     int len = 0;
+    enum { MAN_CAP = 32768 };                /* 64 entries fit with room */
     do {
         if (esp_http_client_open(h, 0) != ESP_OK) break;
         int cl = esp_http_client_fetch_headers(h);
-        if (cl <= 0 || cl > 8192) cl = 8192;
-        js = malloc(cl + 1);
+        if (cl <= 0 || cl > MAN_CAP) cl = MAN_CAP;
+        js = heap_caps_malloc(cl + 1, MALLOC_CAP_SPIRAM);
+        if (!js) js = malloc(cl + 1);
         if (!js) break;
-        len = esp_http_client_read(h, js, cl);
-        if (len > 0) js[len] = 0;
+        while (len < cl) {                   /* a read may return part */
+            int n = esp_http_client_read(h, js + len, cl - len);
+            if (n <= 0) break;
+            len += n;
+        }
+        js[len > 0 ? len : 0] = 0;
     } while (0);
     esp_http_client_cleanup(h);
     if (!js || len <= 0) {
@@ -1026,14 +1175,17 @@ esp_err_t whm_media_sync(const char *host)
             continue;
         }
         printf("pulling %s (%ld KB)...\n", n, rs / 1024);
-        bool ok = pull_one(host, n, rs);
+        bool ok = pull_one(host, n, rs, hh);
         if (!ok) {
             printf("  retrying %s once...\n", n);
-            ok = pull_one(host, n, rs);      /* .part resume kicks in */
+            ok = pull_one(host, n, rs, hh);  /* .part resume kicks in */
         }
         if (ok) pulled++;
         else failed++;
     }
+    if (cJSON_GetArraySize(arr) >= MEDIA_MAX)
+        printf("  note: %s listed %d files, its manifest's limit - any "
+               "more on its card are not offered\n", host, MEDIA_MAX);
     cJSON_Delete(arr);
     if (pulled) {
         whm_http_media_dirty();

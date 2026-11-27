@@ -69,7 +69,7 @@ Key already on card from your session (ed25519).
    no phase drift audible). Full Mode A suite: T12.
 2. Bulk-fetch: drop new mp3 on One's card → `media rescan` (or
    reboot) → Two pulls; `status` audio shows it fleet-wide.
-3. Live lane: the full procedure is T15 (0.74.1). Screen share needs
+3. Live lane: the full procedure is T15 (0.74.2). Screen share needs
    the page from `whmcast.py --serve` (a secure context); the panel's
    own http page plays video files only, and says so.
 4. Mode B DJ: the full check is T13.
@@ -231,8 +231,8 @@ Both panels flashed 0.74.0; `walk diag` on both; `fleet pattern walker`.
    the drop; the walker re-anchors ("RE-ANCHOR ... windows") and both
    panels agree again within seconds. (0.73.3: displays freeze.)
 
-## T15 – video end to end (0.74.1, two panels, ~25 min)
-Both panels on 0.74.1, same AP, `sync auto`, strips set (`wander 0 2`
+## T15 – video end to end (0.74.2, two panels, ~30 min)
+Both panels on 0.74.2, same AP, `sync auto`, strips set (`wander 0 2`
 on One, `wander 1 2` on Two). A camera that films both panels at 120 or
 240 fps. On the laptop, from the repo root (edit the first lines):
 
@@ -240,9 +240,14 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
     TWO=two.local
     CLIP="$HOME/Movies/clip.mp4"
     PORT=8090
-    for t in python3 ffmpeg; do command -v "$t" > /dev/null || echo "MISSING: $t"; done
+    for t in python3 ffmpeg ssh; do command -v "$t" > /dev/null || echo "MISSING: $t"; done
     [ -f "$CLIP" ] || echo "MISSING: $CLIP"
+    export WHM_TOKEN=$(ssh "$ONE" http token)    # or 'http token' at One's USB console
+    echo "token: ${#WHM_TOKEN} chars (24 expected)"
 
+0. The token. `ssh "$TWO" http token` prints the same 24 characters (one
+   token per fleet key). `fleet http token` on One prints "http: not
+   over the fleet link ..." and changes nothing anywhere.
 1. Peers. `status` on One prints `unicast: 1 peer (live video fan-out):
    Two@<ip>`, and on Two `... One@<ip>`. `media status` on both: `off`,
    ring 0/16.
@@ -265,7 +270,11 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
 4. The panel's page, plain http. Open `http://$ONE/live` in a desktop
    browser. PASS: the orange line says screen share and camera need a
    secure context and names `whmcast.py --serve`; both buttons are
-   greyed; the video-file button casts to both panels.
+   greyed. Cast a video file with the token field empty: the red line
+   shows `HTTP 401` and says where the token comes from. Open
+   `http://$ONE/live#t=<token>`: the field fills, the address bar drops
+   the `#t=`, and the video-file button casts to both panels; a reload
+   keeps the token.
 5. Screen share and camera. On the laptop:
 
        python3 tools/whmcast.py --host "$ONE" --serve "$PORT"
@@ -277,29 +286,72 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
    second computer (another IP address - one client is one address)
    cast to `$ONE` while the first is casting: its page shows `REFUSED
    HTTP 409: another client is casting ...` and keeps it on the red
-   line until the first stops for 3 s.
-7. Upload. On One's console: `fleet media recv 300`. On the laptop:
+   line until the first stops for 3 s. One lane: while the laptop casts
+   to One, start a second cast to `$TWO` - whmcast stops with `409 One
+   is casting to the fleet - cast there, or wait until it idles 3 s`,
+   and both panels keep showing One's frames. (Cast to both within a
+   second of each other: both panels settle on the same one - the lower
+   name - and the other caster gets the 409.)
+7. Upload (no window any more - the token is the key):
 
        python3 tools/whmconv.py "$CLIP" /tmp/clip.whm --size 128x64 --fps 12
-       python3 tools/whmcast.py --host "$ONE,$TWO" --upload /tmp/clip.whm
+       cp /tmp/clip.whm "/tmp/My Clip.whm"
+       python3 tools/whmcast.py --host "$ONE,$TWO" --upload /tmp/clip.whm "/tmp/My Clip.whm"
 
-   PASS: `201` from both; `media list` shows `clip.whm` on both. Then
-   `media recv 0` on both (or wait 300 s) and the same upload prints 403
-   with "open the window first".
+   PASS: `201` four times; `media list` shows both names on both panels.
+   `WHM_TOKEN=000000000000000000000000 python3 tools/whmcast.py --host
+   "$ONE" --upload /tmp/clip.whm` prints `refuses clip.whm ... 401` and
+   the token's how-to, and exits 1. A file larger than the card's free
+   space is refused with `507` before any of it is sent (the preflight).
 8. Fleet play. On the anchor: `fleet media play clip.whm`. PASS: both
    print the same `downbeat in` slot (`media: ... downbeat in N ms`),
    stay on their screens until then, start on the same camera frame
-   and end together, back on their screens. `media play clip.whm loop`
-   on One, then `media stop`: back on its screen.
-9. Router reboot during a cast (optional): both print `show clock
-   jumped back - media stopped`, return to their screens, and the next
-   frames of the still-running cast show again in step.
+   and end together, back on their screens. Then `fleet media play "My
+   Clip.whm"`: both play it (the quotes cross the fleet link).
+   `media play clip.whm loop` on One, then `media stop`: back on its
+   screen.
+9. Router reboot during a `.whm` (optional): both print `media: the show
+   clock jumped (a new TSF timeline) - media stopped` and return to their
+   screens; a live cast shows again in step once the TSF is back. A
+   Wi-Fi blip that keeps the TSF (unplug the AP's uplink, not its power)
+   only holds the picture.
 10. With a phone joined to the AP in power save (DTIM buffering on),
     repeat 2. PASS: as before - video goes unicast; fleet commands still
     land on their deadline.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips.
+
+## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
+Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the
+1 Hz `[W]` line, on by default).
+1. Flip at the line. Watch `[W] ... draw<=X.Xms flip late=N/M.Mms
+   lost=K` for 5 minutes on both. PASS: `draw` stays under 8 ms (the
+   lead); `late` stays 0 or near it (a late flip is a draw that overran
+   the 8 ms lead); `lost` stays 0 unless the link dropped. Film the
+   bezel at 240 fps while he crosses it: his two halves change on the
+   same camera frame (0.74.1: up to two frames apart).
+2. Inputs. `walk jump`, `walk l`, `walk r` from either panel. PASS: the
+   other panel joins within about 50 ms (unicast; 0.74.1 waited for the
+   DTIM, up to ~0.3 s); `[W]` shows no `REPLAY` storm.
+3. Delay and lead. After a few inputs, `walk lat` prints a `net:` line
+   (one-way delay p50/p95 over the shared TSF). `sync` prints the fleet
+   lead with its reason: `adaptive: worst peer p95 X ms` and a lead of
+   at least 120 ms. `sync lead adapt off` puts it back on the set lead
+   (`sync` says "adaptive off"); `sync lead adapt on` restores it.
+4. Fleet lines with the fast path: `fleet screen clock`, then `fleet
+   pattern walker` - `fleet: tx ... -> 1 of 1 peer by unicast +
+   broadcast:7777 x3`, and both switch together.
+5. `walk stats` on both: every state he has entered since boot, when
+   last, and the walker time it covers.
+6. A console that isn't reading: close the USB terminal on One for 2
+   minutes (leave the cable in), reopen it. PASS: the walker never
+   stutters meanwhile; on reopening, One may print `[console: N line(s)
+   of the display task's output dropped - the console wasn't keeping
+   up]` once.
+
+Record: a `[W]` line from each panel at the end of 1, `walk lat`,
+`sync`, `walk stats` from both.
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

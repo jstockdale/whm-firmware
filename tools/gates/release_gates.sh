@@ -26,6 +26,48 @@ g() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; R=1; fi; }
 g "version $V in binary (version.txt sole source)" \
   '[ "$(strings build/whm_bringup.bin | grep -c "^$V\$")" -ge 1 ]'
 
+# ---- 0.74.2: the walker to the pixel, the write token, the 0.74.1 review --
+# behavioural - the WALKER, VIDEO, VIDEO PAGE and VIDEO TOOLS gates (above
+# and below) carry the new cases; each was run against 0.74.1 (fae5567)
+# and failed there: walker FLIPLINE (FS-5), the FAST/EGG/SYNTH-RIDE runs;
+# video upload (401, preflight, 507, card full mid-write, quoted fleet
+# name), peers (a bare announce can't move a name; a replayed verified
+# copy fails its tag), lead, takeover A/B (one lane), routing (text comes
+# back), in-draw SD reads, blip (a TSF dropout holds the frame); tools:
+# the token over ssh, the preflight, a 401 that refetches; the page: #t=.
+# structural - the cure is present where the behaviour lives:
+g "FS-5: the walker draws ahead of its line and flips AT it; the display task's console never holds a frame" \
+  'grep -q "int64_t tf = ui_frame_wait_ex(1, UI_AHEAD_US);" main/ui.c && grep -q "ui_present_ex(tf, true);" main/ui.c && grep -q "if (at_line) ui_line_wait(t);" main/ui.c && grep -q "if (!whm_defer_stdout())" main/ui.c && grep -q "stdout = f;                         /\* this task.s, and only this task.s \*/" main/whm_defer.c'
+g "W10 FAST PATH: inputs, WORLD, keyframes and matrix go to every peer by unicast (+ a broadcast net); oracle, wkparams, dayclock and NYE stay broadcast; nothing in sync.c spins" 'python3 -I - <<PY
+import sys
+s = open("main/sync.c").read()
+def body(sig):
+    i = s.index(sig); j = s.index("\n}\n", i); return s[i:j]
+fast = ["esp_err_t whm_sync_world_send(", "esp_err_t whm_sync_mx_send(",
+        "esp_err_t whm_sync_walk_input_send(", "esp_err_t whm_sync_wkb_send("]
+slow = ["esp_err_t whm_sync_oracle_send(", "esp_err_t whm_sync_wkparams_send(",
+        "esp_err_t whm_sync_dayclock_send(", "esp_err_t whm_sync_nye_send("]
+f = body("static void send_fast(")
+ok = (all("send_fast(" in body(x) for x in fast)
+      and not any("send_fast(" in body(x) for x in slow)
+      and "int np = upeer_ips(ip, PEER_MAX);" in f
+      and "int np3 = upeer_ips(ip3, PEER_MAX), nu3 = 0;" in body("esp_err_t whm_sync_fleet_send_to(")
+      and "esp_rom_delay_us" not in s)
+sys.exit(0 if ok else 1)
+PY'
+g "W10 LEAD: the fleet lead follows the measured one-way delay - 3 x the worst p95 + 40 ms, 120 ms floor, never above the set lead" \
+  'grep -q "uint32_t l = worst \* 100u \* 3u + 40000u;" main/sync.c && grep -q "if (l < LEAD_MIN_US) l = LEAD_MIN_US;" main/sync.c && grep -q "if (l > cap) l = cap;" main/sync.c && grep -q "static uint32_t fleet_lead_us(void) { return lead_eff_us(NULL, 0); }" main/sync.c'
+g "#3 VERIFIED COPY: the announce is sealed over itself and its source address; only a verified copy moves a name" \
+  'grep -q "ann_tag(vb, ANNV_LEN, me_ip, vb + ANNV_LEN);" main/sync.c && grep -q "if (rbuf\[5\] == 1 && n == ANNV_LEN + 16) {" main/sync.c'
+g "TOKEN: http token at the panel (USB or ssh), never over the fleet link; ssh runs one line and returns its status" \
+  'grep -q "{ \"http\",       \"http \[token \[new\]\]\"" main/console.c && grep -A2 "^static int cmd_http(int argc, char \*\*argv)" main/console.c | grep -q "if (whm_sync_exec_ctx(NULL, 0, NULL)) {" && grep -q "if (wolfSSH_GetSessionType(ssh) == WOLFSSH_SESSION_EXEC) {" components/whssh/wh_ssh.c && grep -q ": esp_console_run(line, &rc);" components/whssh/wh_ssh.c && grep -q "wolfSSH_stream_exit(ssh, rc);" components/whssh/wh_ssh.c'
+g "NAMES: a fleet line quotes what IDF splits (spaces, quotes, backslashes, empty) and refuses what will not fit" \
+  'grep -q "static bool line_add_arg(char \*line, size_t n, const char \*a)" main/console.c && grep -q "if (!line_add_arg(line, sizeof(line), argv\[i\])) {" main/console.c && grep -q "bool q = !a\[0\] || strpbrk(a, \" \\\\\"\\\\\\\\\") != NULL;" main/console.c'
+g "#11/#6: seal failures said once per 10 s; the manifest holds 64 and a re-upload replaces its hash" \
+  'grep -q "static void seal_say(int kind, const char \*fmt, const char \*what)" main/sync.c && grep -q "#define MEDIA_MAX 64" main/http_svc.c && grep -q "static void hc_drop(const char \*nm2)" main/http_svc.c'
+g "W11: the night ride and walk stats; the hidden asks reach the sim as inputs" \
+  'grep -q "(!s_wk.turn_cd && !s_wk_pure && r % 2400 == 41 &&" main/ui.c && grep -q "if (a == 9) {                                /\* walk ride \*/" main/ui.c && grep -q "void whm_ui_walk_seen(void)" main/ui.c && grep -q "whm_ui_walk_seen();" main/console.c'
+
 # ---- 0.74.1: the video path, end to end (the video review's 19 findings) --
 # behavioural - each run against 0.74.0 (d78c73d) and failed there:
 g "VIDEO: real panels draw every live frame on its due grid line (2-3 panels, LAN/DTIM/loss), .whm, routing, upload, peers, hostile, races, ASan" \
@@ -52,12 +94,12 @@ sys.exit(0 if ok else 1)
 PY'
 g "B-5/SEAL: whole-MTU static rx buffer; type 15 sealed and size-exact at the door" \
   'grep -q "static uint8_t rbuf\[1536\];" main/sync.c && grep -q "seal_rx(rbuf, n, base, \"live\")" main/sync.c && grep -q "(n != base && n != base + 16)) {" main/sync.c && grep -q "int n = seal_tx(ob, (int)sizeof(\*f) + pl);" main/sync.c'
-g "UNICAST: peers learned from announces; type 15 fans out to them" \
-  'grep -q "upeer_note(p.name, from.sin_addr.s_addr);" main/sync.c && grep -q "int np = whm_sync_upeers(pe, PEER_MAX), nd = np;" main/sync.c'
+g "UNICAST: peers learned from announces (a verified copy moves a name, a bare one only refreshes); type 15 fans out to them" \
+  'grep -q "upeer_note(p.name, from.sin_addr.s_addr, false, 0);" main/sync.c && grep -q "upeer_note(vp.name, from.sin_addr.s_addr, true," main/sync.c && grep -q "int np = upeer_ips(ip, PEER_MAX), nd = np;" main/sync.c'
 g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
   'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
-g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; uploads only in the window" \
-  'grep -q "int64_t base = whm_sync_exec_at();" main/whm_media.c && grep -q "return whm_media_cmd(argc, argv);" main/console.c && grep -q "strcasecmp(dot, \".whm\") != 0)) continue;" main/http_svc.c && grep -q "if (!whm_http_upload_open(NULL))" main/http_svc.c'
+g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; frames and uploads need the write token (0.74.2: the window is gone)" \
+  'grep -q "int64_t base = whm_sync_exec_at();" main/whm_media.c && grep -q "return whm_media_cmd(argc, argv);" main/console.c && grep -q "strcasecmp(dot, \".whm\") != 0)) continue;" main/http_svc.c && grep -A2 "^static esp_err_t h_frame(httpd_req_t \*req)" main/http_svc.c | grep -q "if (!tok_ok(req))" && grep -q "if (!tok_ok(r)) { \*why = TOK_REFUSAL; return \"401 Unauthorized\"; }" main/http_svc.c && ! grep -q "whm_http_upload_open" main/http_svc.c'
 # ---- end 0.74.1 -----------------------------------------------------------
 
 # ---- 0.74.0: the walker in lockstep (Round F1) -------------------------
@@ -69,16 +111,17 @@ g "FS-7: the shadow sim restores everything it can write" \
 # structural - the cure is present where the behaviour lives:
 g "FS-1/FS-2: one step definition; the whole future pose on the wire" \
   'grep -q "wk_advance_one(fts, n);   /\* the live loop" main/ui.c && grep -q "uint32_t fstep = s_wk_steps - 1;" main/ui.c && grep -q "fut.vx, fut.vy, fut.spd, fut.sdir," main/ui.c'
-g "CAM BELT: posted by rx, compared at its step by the render task" \
-  'grep -q "whm_ui_cam_set(a10, s10, c10);" main/sync.c && grep -q "if (s_w_n > 1) wk_cam_belt();" main/ui.c && ! grep -q "s_cam_acc = (double)c;" main/ui.c && grep -q "s_cam_done,         /\* increments in cam \*/" main/ui.c'
-g "FS-3: one clock per frame wait; no stranded fleet deadline" 'python3 -I - <<PY
+g "WORLD (0.74.2; the camera belt retired): the owner's whole world, judged byte for byte at its step by the render task" \
+  'grep -q "wk_world_judge(n);             /\* the owner.s world, exactly \*/" main/ui.c && grep -q "if (memcmp(mine, &s_wld_in.w, sizeof(wk_world_t)) == 0) {" main/ui.c && grep -q "(void)anchor; (void)step; (void)c;" main/ui.c && ! grep -q "s_cam_acc = (double)c;" main/ui.c'
+g "FS-3: one clock per frame wait; no stranded fleet deadline (0.74.2 R10: judged only on a valid TSF)" 'python3 -I - <<PY
 import sys
 s = open("main/ui.c").read()
-f = s[s.index("static int64_t ui_frame_wait_div(int div)"):]; f = f[:f.index("\n}\n")]
+f = s[s.index("static int64_t ui_frame_wait_ex(int div, int64_t ahead)"):]; f = f[:f.index("\n}\n")]
 q = open("main/sync.c").read()
 ok = ("if (tsf2 != tsf || t2 < t - per) break;" in f and "give_up" in f
       and "return (t2 / per) * per;" in f
-      and "if (s_fq[i].at > now + 30000000LL) {" in q)
+      and "static int64_t ui_frame_wait_div(int div) { return ui_frame_wait_ex(div, 0); }" in s
+      and "if (tsf_ok && s_fq[i].at > now + 30000000LL) {" in q)
 sys.exit(0 if ok else 1)
 PY'
 g "SEIZE: no step of the world is ever skipped" \
@@ -91,10 +134,10 @@ ok = all(x in f for x in ("memset(&s_wk, 0, sizeof(s_wk));", "s_fire_done = fals
                           "s_ham_ax = s_ham_bx = 0.0f;", "memset(&s_wkc, 0, sizeof(s_wkc));"))
 sys.exit(0 if ok else 1)
 PY'
-g "B-11: inputs keep their window; the render task re-stamps the late" \
-  'grep -q "s_wki\[ii\].anchor != s_wk_anchor" main/ui.c && grep -q "s_wkc.until = s_wki\[ii\].stamp + 300;" main/ui.c && grep -q "s_wki\[ii\].step < s_wk_steps)" main/ui.c'
-g "FS-10/FS-13: re-entry listens first; RE-ANCHOR can fire" \
-  'grep -q "re-entry - listening for the owner" main/ui.c && grep -q "bool rollover = s_wk_anchor >= 0 && anchor == s_wk_anchor + 1;" main/ui.c'
+g "B-11: inputs keep their window; a late one re-runs the past into its own step (0.74.2), only one older than the kept past applies late" \
+  'grep -q "s_wki\[ii\].anchor != s_wk_anchor)" main/ui.c && grep -q "s_wkc.until = s_wki\[ii\].stamp + 300;" main/ui.c && grep -q "if (s_wk_steps <= want && wk_rollback(n))   /\* a late input: re-run \*/" main/ui.c && grep -q "!wk_ring_get(s_wki\[ii\].step))" main/ui.c'
+g "FS-10/FS-13: re-entry listens first; RE-ANCHOR can fire (a held window rolls over at its own end)" \
+  'grep -q "re-entry - listening for the owner" main/ui.c && grep -A1 "bool rollover = s_wk_anchor >= 0 &&" main/ui.c | grep -q "anchor == wk_window_of(wk_window_end(s_wk_anchor));"'
 g "MP3 FLEET VOL: one signed line, the broadcast copy sets locally" \
   'grep -q "if (!strcmp(fv, \"vol\")) return mp3_fleet_vol(" main/console.c && grep -q "if (bcast) {" main/console.c && grep -aq "mp3 fleet vol <0-100>" build/whm_bringup.bin'
 
@@ -184,7 +227,7 @@ bad = [t for t in ("rbuf[5] == 10", "rbuf[5] == 33", "rbuf[5] == 11") if t in bl
 sys.exit(1 if bad or "whm_ui_wkb_rx" not in blk else 0)
 PY'
 g "B-1: each handler still present once" \
-  '[ $(grep -c "if (rbuf\[5\] == 10 &&" main/sync.c) = 1 ] && [ $(grep -c "if (rbuf\[5\] == 33 &&" main/sync.c) = 1 ] && [ $(grep -c "if (rbuf\[5\] == 11 && (n ==" main/sync.c) = 1 ]'
+  '[ $(grep -c "if (rbuf\[5\] == 10 &&" main/sync.c) = 1 ] && [ $(grep -c "if (rbuf\[5\] == 33 &&" main/sync.c) = 1 ] && [ $(grep -c "if (rbuf\[5\] == 11 &&" main/sync.c) = 1 ] && [ $(grep -c "if (rbuf\[5\] == 18 &&" main/sync.c) = 1 ]'
 g "FS-9: no uptime stamps for matrix" \
   '! grep -q "s_mx_t0 = esp_timer_get_time()" main/ui.c && ! grep -q "esp_timer_get_time() - s_mx_t0" main/ui.c && ! grep -q "int64_t mt = t - s_mx_t0" main/ui.c'
 g "B-6: bound precedes the write" 'python3 -I - <<PY
@@ -212,7 +255,7 @@ g "help strings in binary" \
 
 # ---- standing laws -----------------------------------------------------
 g "secrecy: README + help table clean" \
-  '[ "$(grep -ci "neo\|knock\|rabbit\|red pill" README.md)" = 0 ] && [ "$(grep -i "neo\|knock\|rabbit\|red pill" main/console.c | grep -c "{ \"")" = 0 ]'
+  '[ "$(grep -ci "neo\|knock\|rabbit\|red pill\|night ride\|motorcycle\|walk ride\|walk base\|light trail" README.md)" = 0 ] && [ "$(grep -i "neo\|knock\|rabbit\|red pill\|\bride\b\|\bbase\b" main/console.c | grep -c "{ \"")" = 0 ]'
 g "wh-link r11 SHA + verify.sh" \
   '[ "$(sha256sum docs/wh-link-spec/wh_link.h | cut -d" " -f1)" = 6413f0d0918279cabdb500632540a9bb0f69be2335364d81a640dcbb6f6b55e3 ] && bash docs/wh-link-spec/verify.sh > /dev/null 2>&1'
 g "whlink component verify" 'bash components/whlink/verify.sh > /dev/null 2>&1'

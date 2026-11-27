@@ -10,6 +10,8 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <signal.h>
 #include <arpa/inet.h>
 #include "sim.h"
 #if !HV_OLD          /* a tree that has the contract: it must be OURS */
@@ -520,6 +522,41 @@ static void s_takeover(void)
     live_print("Two takes the lane after One idled", &r);
     CHECK(b->ok == 30 && live_clean(&r) && r.shown[0] == 30 && r.shown[2] == 30,
           "after One idled, Two's stream reaches every panel in step");
+    sim_run_for((HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 300) * 1000LL);
+    /* 0.74.1 review #5 (A): One streams; Two is 'media stop'ped; a client
+       casts to Two - one lane: refused, with the sender's name */
+    cast_t *c = cast_start(0, &m, 10, 0, 40, htonl(0xC0A80132u));
+    sim_run_for(1200000);
+    sim_console(1, "media stop");
+    sim_run_for(300000);
+    movie_t m2;
+    movie_make(&m2, 192, 60, 9000, cx_light);
+    cast_t *d = cast_start(1, &m2, 10, 0, 15, htonl(0xC0A80134u));
+    cast_wait(d);
+    cast_wait(c);
+    CHECK(d->ok == 0 && d->codes[409] == 15 && strstr(d->last, "One"),
+          "a cast to a panel that stopped One's stream: 409 every frame, naming One (%d ok, last '%s')",
+          d->ok, d->last);
+    sim_run_for((HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 300) * 1000LL);
+    /* (B): two clients start casting to One and Two at the same instant -
+       the lower name (One) takes the lane on all three; Two's client hears
+       409 once One's frames reach Two */
+    int64_t t2 = g_now;
+    cast_t *e = cast_start(0, &m, 10, 100, 40, htonl(0xC0A80132u));
+    cast_t *f = cast_start(1, &m2, 10, 20, 40, htonl(0xC0A80134u));
+    cast_wait(e);
+    cast_wait(f);
+    sim_run_for(800000);
+    live_rep_t re, rf;
+    live_check(e, t2, g_now, &re);
+    live_check(f, t2, g_now, &rf);
+    int late409 = 0;
+    for (int k = 10; k < 40; k++) late409 += f->code[k] == 409;
+    CHECK(re.shown[0] >= 35 && re.shown[1] >= 35 && re.shown[2] >= 35 && rf.shown[1] <= 5 &&
+          rf.shown[2] == 0 && late409 == 30,
+          "simultaneous casts to One and Two: all three show One's (%d %d %d frames), Two's shows on "
+          "Two at most at the start (%d) and nowhere else; Two's client hears 409 from frame 10 on (%d/30)",
+          re.shown[0], re.shown[1], re.shown[2], rf.shown[1], late409);
 }
 
 /* ==================== pattern routing: engage, return, stop, the viewer leaves */
@@ -564,6 +601,21 @@ static void s_routing(void)
     sim_run_for(1200000);
     CHECK(U[1].hv_ui_pat_media(), "the next stream (after the idle) engages Two again");
     cast_wait(d);
+    sim_run_for((HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 400) * 1000LL);
+    /* 0.74.1 review #10: a text banner survives a stream */
+    if (!ufn_have(1, "whm_ui_show_text", (void *)U[1].whm_ui_show_text)) { g_fail = 1; return; }
+    U[1].whm_ui_show_text("HELLO");
+    U[2].whm_ui_show_text("WORLD");
+    sim_run_for(200000);
+    int txt1 = U[1].hv_ui_mode(), txt2 = U[2].hv_ui_mode();
+    cast_t *e = cast_start(0, &m, 10, 150, 20, 0);
+    sim_run_for(1200000);
+    bool eng = U[1].hv_ui_pat_media() && U[2].hv_ui_pat_media();
+    cast_wait(e);
+    sim_run_for((HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 400) * 1000LL);
+    CHECK(eng && U[1].hv_ui_mode() == txt1 && U[2].hv_ui_mode() == txt2 && txt1 == 4,
+          "a stream over text messages: engaged, then back to the text on both (mode %d %d, was %d %d)",
+          U[1].hv_ui_mode(), U[2].hv_ui_mode(), txt1, txt2);
 }
 
 /* =========================== .whm from the card: fleet play, flicker, end */
@@ -596,6 +648,13 @@ static int file_frames_check(int u, movie_t *m, double fps, int64_t start, int64
         else (*wrong)++;
     }
     return good;
+}
+static int g_rd_in, g_rd_all;
+static void count_reads(int u, const char *op)
+{
+    if (u != 0 || strcmp(op, "fread") || strcmp(sim_cur_name(), "One/ui")) return;
+    g_rd_all++;
+    if (hv_in_draw[0]) g_rd_in++;
 }
 static void s_file(void)
 {
@@ -644,6 +703,68 @@ static void s_file(void)
     sim_console(0, "pattern off");
     sim_run_for(200000);
     CHECK(!U[0].hv_media_file_open(), "'pattern off' closes the file (no stuck open handle)");
+    /* 0.74.1 review #4: no card read between the frame wait and the flip,
+       at 30 and at 60 fps (the read belongs after the flip) */
+    static const double fpsv[] = { 30, 60 };
+    for (int k = 0; k < 2; k++) {
+        movie_t c;
+        movie_make(&c, 128, 90, 8000 + k * 100, cx_mixed);
+        char nm[16];
+        snprintf(nm, sizeof(nm), "r%d.whm", (int)fpsv[k]);
+        whm_everywhere(nm, &c, fpsv[k], 0);
+        g_rd_in = g_rd_all = 0;
+        sim_set_hook(count_reads);
+        char ln[48];
+        snprintf(ln, sizeof(ln), "media play %s", nm);
+        sim_console(0, ln);
+        sim_run_for(1000000 + (int64_t)(90 / fpsv[k] * 1e6) + 500000);
+        sim_set_hook(NULL);
+        CHECK(g_rd_all > 60 && g_rd_in == 0, "%.0f fps .whm: %d card reads, %d of them inside the draw",
+              fpsv[k], g_rd_all, g_rd_in);
+    }
+}
+
+/* 0.74.1 review #7: a 300 ms TSF dropout on one panel holds the show
+   there - it does not end it */
+static void s_blip(void)
+{
+    boot(2);
+    movie_t a;
+    movie_make(&a, 128, 120, 6500, cx_mixed);              /* 10 s @ 12 fps */
+    whm_everywhere("blip.whm", &a, 12, 0);
+    int cnd = conductor();
+    sim_console(cnd, "fleet media play blip.whm");
+    sim_run_until(all_started, 3000000);
+    int64_t st0 = U[0].hv_media_start();
+    g_net.tsf_drop_u = 1;
+    g_net.tsf_drop_at = st0 + 3000000;
+    g_net.tsf_drop_len = 300000;
+    sim_log_clear(1);
+    sim_run(st0 + 9500000);
+    int bb = 0, wr0 = 0, os0 = 0, wr1 = 0, os1 = 0;
+    int64_t from = g_net.tsf_drop_at + g_net.tsf_drop_len + 200000, to = st0 + 9000000;
+    int g0 = file_frames_check(0, &a, 12, st0, to, &bb, &wr0, &os0);
+    int g1 = file_frames_check(1, &a, 12, st0, to, &bb, &wr1, &os1);
+    (void)from;
+    if (getenv("HV_DEBUG")) {
+        shown_log_t *L = &g_shown[1];
+        for (int i = 0; i < L->n; i++) {
+            shown_t *q = &L->v[i];
+            int64_t rel = q->tsf - g_net.tsf_drop_at;
+            if (rel < -100000 || rel > 900000) continue;
+            int64_t g = q->tsf / GRID * GRID;
+            int64_t fi = (g - st0) * (int64_t)(12 * 256) / (256LL * 1000000LL);
+            printf("    Two flip %+7lld us  cls %d  want %lld %s\n", (long long)rel, q->cls,
+                   (long long)(a.id_base + fi), q->cls == a.id_base + fi ? "" : "WRONG");
+        }
+    }
+    CHECK(!strstr(sim_log(1), "stopped") && U[1].hv_media_file_open(),
+          "Two's 300 ms dropout did not end the show there (still open, nothing stopped)");
+    CHECK(g1 >= g0 - 20 && wr1 - wr0 <= 19 && g0 > 500, "after it, Two draws the frame f(TSF) again: One "
+          "%d good lines (%d wrong), Two %d (%d wrong - the held frame for the 18 lines of the dropout)",
+          g0, wr0, g1, wr1);
+    /* a router reboot (a new timeline) still ends it, on every panel */
+    g_net.tsf_drop_len = 0;
 }
 
 /* the fleet line runs late on one panel: the slot comes from exec_at */
@@ -682,79 +803,215 @@ static void s_fleet_late(void)
     CHECK(!bad, "'fleet media play': one start slot however late a panel runs the line (FS-12)");
 }
 
-/* ================================================== upload + the window */
+/* ===================================== upload + the write token (0.74.2) */
+static uint8_t *slurp(const char *path, long *n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { *n = 0; return NULL; }
+    fseek(f, 0, SEEK_END);
+    *n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *b = malloc((size_t)*n + 1);
+    if (fread(b, 1, (size_t)*n, f) != (size_t)*n) {}
+    fclose(f);
+    return b;
+}
+static int manifest_hash(int u, const char *name, char *out, size_t on)
+{
+    char *resp = malloc(65536);
+    int st = sim_http(u, METHOD_GET, "/manifest", NULL, 0, htonl(0xC0A80132u), resp, 65536);
+    out[0] = 0;
+    char key[96];
+    snprintf(key, sizeof(key), "\"n\":\"%s\"", name);
+    const char *q = st == 200 ? strstr(resp, key) : NULL;
+    const char *h = q ? strstr(q, "\"h\":\"") : NULL;
+    if (h) {
+        h += 5;
+        size_t l = strcspn(h, "\"");
+        if (l >= on) l = on - 1;
+        memcpy(out, h, l);
+        out[l] = 0;
+    }
+    free(resp);
+    return st;
+}
 static void s_upload(void)
 {
     boot(2);
-    if (!ufn_have(0, "whm_http_upload_open (the upload window)", (void *)U[0].whm_http_upload_open)) {
+    if (!ufn_have(0, "whm_sync_http_token (the write token)", (void *)U[0].whm_sync_http_token)) {
         g_fail = 1;
         return;
     }
+    sim_run_for(8000000);                     /* the fleet key reaches Two */
+    char t0[40] = "", t1[40] = "";
+    U[0].whm_sync_http_token(t0, sizeof(t0));
+    U[1].whm_sync_http_token(t1, sizeof(t1));
+    CHECK(U[0].hv_sync_keyed() && U[1].hv_sync_keyed() && strlen(t0) == 24 && !strcmp(t0, t1),
+          "a keyed fleet shares one 24-hex token (One %s, Two %s)", t0, t1);
     movie_t a;
     movie_make(&a, 128, 10, 8000, cx_light);
     char tmp[700];
     snprintf(tmp, sizeof(tmp), "%s/../up.whm", hv_sd_root(0));
     write_whm(tmp, &a, 10, 0);
-    FILE *f = fopen(tmp, "rb");
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *body = malloc((size_t)n);
-    if (fread(body, 1, (size_t)n, f) != (size_t)n) {}
-    fclose(f);
-    char resp[200];
-    int st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
-    CHECK(st == 403, "PUT before 'media recv': %d '%s'", st, resp);
-    sim_console(0, "media recv 60");
-    st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
-    char p[700];
+    long n;
+    uint8_t *body = slurp(tmp, &n);
+    const uint32_t ip = htonl(0xC0A80132u);
+    char resp[300], uri[300], p[700];
     struct stat sb;
+    /* no token, a wrong one: refused with the way to get it */
+    sim_http_auth("");
+    int st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, ip, resp, sizeof(resp));
+    CHECK(st == 401 && strstr(resp, "http token"), "PUT without the token: %d '%.60s'", st, resp);
+    sim_http_auth("Bearer 0123456789abcdef01234567");
+    st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, ip, resp, sizeof(resp));
+    CHECK(st == 401, "PUT with a wrong token: %d", st);
+    sim_http_auth("Bearer 0123");
+    st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, ip, resp, sizeof(resp));
+    CHECK(st == 401, "PUT with a short token: %d", st);
     snprintf(p, sizeof(p), "%s/media/up.whm", hv_sd_root(0));
-    CHECK(st == 201 && !stat(p, &sb) && sb.st_size == n, "PUT inside the window: %d '%s', %ld B on the card",
+    CHECK(stat(p, &sb) != 0, "...and nothing of them on the card");
+    /* a refused BIG body: the reason still arrives (0.74.1 drained 1 MiB,
+       then closed - lwIP's reset ate the reply) */
+    size_t bn = 2600000;
+    uint8_t *big = calloc(1, bn);
+    sim_http_auth("");
+    st = sim_http(0, METHOD_PUT, "/media/big.mp3", big, bn, ip, resp, sizeof(resp));
+    CHECK(st == 401 && strstr(resp, "token"), "a refused 2.6 MB PUT gets its 401 and reason, not a reset: %d", st);
+    /* the token: as a header, and in the query */
+    sim_http_auth("auto");
+    st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, ip, resp, sizeof(resp));
+    CHECK(st == 201 && !stat(p, &sb) && sb.st_size == n, "PUT with 'Authorization: Bearer': %d '%s', %ld B",
           st, resp, (long)n);
-    const char *bad[] = { "/media/..%2Fx.whm", "/media/a%20b.whm", "/media/.h.whm", "/media/x.txt",
-                          "/media/%2E%2E%2Fevil.mp3", "/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.whm" };
+    sim_http_auth("");
+    snprintf(uri, sizeof(uri), "/media/q.whm?t=%s", t0);
+    st = sim_http(0, METHOD_PUT, uri, body, (size_t)n, ip, resp, sizeof(resp));
+    snprintf(p, sizeof(p), "%s/media/q.whm", hv_sd_root(0));
+    CHECK(st == 201 && !stat(p, &sb), "PUT with ?t=<token>: %d (stored as q.whm, the query is not the name)", st);
+    sim_http_auth("auto");
+    /* names: spaces are fine, paths and FAT's reserved characters are not */
+    st = sim_http(0, METHOD_PUT, "/media/My%20Clip.whm", body, (size_t)n, ip, resp, sizeof(resp));
+    snprintf(p, sizeof(p), "%s/media/My Clip.whm", hv_sd_root(0));
+    CHECK(st == 201 && !stat(p, &sb), "'My Clip.whm' (a space): %d", st);
+    const char *bad[] = { "/media/..%2Fx.whm", "/media/.h.whm", "/media/x.txt", "/media/%2E%2E%2Fevil.mp3",
+                          "/media/a%3Ab.whm", "/media/a%22b.mp3", "/media/a%20.whm", "/media/%20ab.whm",
+                          "/media/a%5Cb.whm",
+                          "/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.whm" };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        st = sim_http(0, METHOD_PUT, bad[i], body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
+        st = sim_http(0, METHOD_PUT, bad[i], body, (size_t)n, ip, resp, sizeof(resp));
         CHECK(st == 400, "bad name %-26.26s -> %d", bad[i] + 7, st);
     }
     st = sim_http(0, METHOD_PUT, "/media/notwhm.whm", (const uint8_t *)"hello world, not a movie!......"
-                  "..........", 40, htonl(0xC0A80132u), resp, sizeof(resp));
+                  "..........", 40, ip, resp, sizeof(resp));
     CHECK(st == 400, "a .whm without a WHMV header: %d '%s'", st, resp);
     snprintf(p, sizeof(p), "%s/media/notwhm.whm", hv_sd_root(0));
     CHECK(stat(p, &sb) != 0, "...and nothing of it left on the card (temp removed)");
-    /* fleet-wide window by the signed line; the uploaded file plays */
+    /* the preflight: every refusal, no body */
+    struct { const char *q; int want; const char *auth; } pf[] = {
+        { "/upload?n=up.whm&s=1000", 200, "auto" },
+        { "/upload?n=My%20Song.mp3&s=5000000", 200, "auto" },
+        { "/upload?n=up.whm&s=1000", 401, "" },
+        { "/upload?n=a%2Fb.whm&s=1000", 400, "auto" },
+        { "/upload?n=up.whm&s=0", 411, "auto" },
+        { "/upload?n=up.whm", 411, "auto" },
+        { "/upload?n=up.whm&s=70000000", 413, "auto" },
+        { "/upload?s=10", 400, "auto" },
+    };
+    for (unsigned i = 0; i < sizeof(pf) / sizeof(pf[0]); i++) {
+        sim_http_auth(pf[i].auth);
+        st = sim_http(0, METHOD_GET, pf[i].q, NULL, 0, ip, resp, sizeof(resp));
+        CHECK(st == pf[i].want, "preflight %-38s -> %d (want %d)", pf[i].q, st, pf[i].want);
+    }
+    sim_http_auth("auto");
+    hv_card_free_mb[0] = 3;
+    st = sim_http(0, METHOD_GET, "/upload?n=film.whm&s=4000000", NULL, 0, ip, resp, sizeof(resp));
+    CHECK(st == 507, "preflight: 4 MB with 3 MB free -> %d '%s'", st, resp);
+    st = sim_http(0, METHOD_PUT, "/media/film.mp3", big, bn, ip, resp, sizeof(resp));
+    CHECK(st == 507, "...and the PUT itself (2.6 MB, 3 MB free, 1 MiB slack): %d, reason heard", st);
+    hv_card_free_mb[0] = 900;
+    /* the card fills mid-write: the body is still read, the 507 arrives,
+       nothing is left behind */
+    pid_t pp = fork();
+    if (!pp) {
+        signal(SIGXFSZ, SIG_IGN);
+        struct rlimit rl = { 256 * 1024, 256 * 1024 };
+        setrlimit(RLIMIT_FSIZE, &rl);
+        char r2[300];
+        int s2 = sim_http(0, METHOD_PUT, "/media/full.mp3", big, 900000, ip, r2, sizeof(r2));
+        char p2[700];
+        struct stat s2b;
+        snprintf(p2, sizeof(p2), "%s/media/full.mp3", hv_sd_root(0));
+        bool gone = stat(p2, &s2b) != 0;
+        snprintf(p2, sizeof(p2), "%s/media/full.mp3.up", hv_sd_root(0));
+        gone = gone && stat(p2, &s2b) != 0;
+        printf("  card full mid-write: %d '%s', temp %s\n", s2, r2, gone ? "removed" : "LEFT");
+        _exit(s2 == 507 && gone ? 0 : 1);
+    }
+    int cst;
+    waitpid(pp, &cst, 0);
+    CHECK(WIFEXITED(cst) && !WEXITSTATUS(cst), "the card fills mid-upload: 507 with the reason, no reset, no temp");
+    /* a same-size replacement gets its own hash (0.74.1 review #6) */
+    char h1[80], h2[80];
+    manifest_hash(0, "up.whm", h1, sizeof(h1));
+    movie_t b2;
+    movie_make(&b2, 128, 10, 9000, cx_light);
+    snprintf(tmp, sizeof(tmp), "%s/../up2.whm", hv_sd_root(0));
+    write_whm(tmp, &b2, 10, 0);
+    long n2;
+    uint8_t *body2 = slurp(tmp, &n2);
+    if (n2 == n) {
+        st = sim_http(0, METHOD_PUT, "/media/up.whm", body2, (size_t)n2, ip, resp, sizeof(resp));
+        manifest_hash(0, "up.whm", h2, sizeof(h2));
+        CHECK(st == 201 && h1[0] && h2[0] && strcmp(h1, h2), "a same-size replacement: manifest hash %.12s -> %.12s",
+              h1, h2);
+        st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, ip, resp, sizeof(resp));
+        manifest_hash(0, "up.whm", h2, sizeof(h2));
+        CHECK(st == 201 && !strcmp(h1, h2), "...and back again: %.12s", h2);
+    } else {
+        CHECK(0, "test setup: the two movies differ in size (%ld vs %ld)", n, n2);
+    }
+    /* Two takes the same token; a fleet line keeps a quoted name whole */
+    st = sim_http(1, METHOD_PUT, "/media/My%20Clip.whm", body, (size_t)n, ip, resp, sizeof(resp));
+    CHECK(st == 201, "upload to Two with the fleet's token: %d", st);
     int cnd = conductor();
-    sim_console(cnd, "fleet media recv 30");
-    sim_run_for(900000);
-    uint32_t left = 0;
-    CHECK(U[0].whm_http_upload_open(&left) && U[1].whm_http_upload_open(&left),
-          "'fleet media recv' (signed) opened the window on both");
-    st = sim_http(1, METHOD_PUT, "/media/up.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
-    CHECK(st == 201, "upload to Two: %d", st);
-    sim_console(1, "media play up.whm");
+    sim_log_clear(0);
+    sim_log_clear(1);
+    sim_console(cnd, "fleet media play \"My Clip.whm\"");
+    sim_run_for(2500000);
+    CHECK(strstr(sim_log(0), "'My Clip.whm' 128x64 @10.00 fps, 10 frames") &&
+          strstr(sim_log(1), "'My Clip.whm' 128x64 @10.00 fps, 10 frames"),
+          "'fleet media play \"My Clip.whm\"' plays it on both (the fleet line keeps the quotes)");
+    sim_console(cnd, "fleet media stop");
     sim_run_for(1500000);
-    CHECK(U[1].hv_media_file_open() && U[1].hv_media_nframes() == 10, "the uploaded file plays on Two");
-    /* an UNSIGNED fleet line (212 B, legacy grace) cannot open it */
-    sim_console(0, "media recv 0");
-    sim_console(1, "media recv 0");
-    uint8_t cmd[212];
-    memset(cmd, 0, sizeof(cmd));
-    memcpy(cmd, "WHML", 4); cmd[4] = 2; cmd[5] = 3;
-    uint32_t sq = 0x5eed;
-    memcpy(cmd + 8, &sq, 4);
-    strcpy((char *)cmd + 12, "Mallory");
-    int64_t at = sim_tsf(0) + 200000;
-    memcpy(cmd + 44, &at, 8);
-    strcpy((char *)cmd + 52, "media recv 600");
-    sim_inject(0, htonl(0xC0A80163u), cmd, sizeof(cmd));
-    sim_run_for(600000);
-    CHECK(!U[0].whm_http_upload_open(&left) && strstr(sim_log(0), "REFUSED"),
-          "an unsigned 212 B fleet line 'media recv' is refused (window stays closed)");
-    sim_console(0, "media recv 1");
+    /* the token never travels the fleet link; 'media recv' is a pointer */
+    sim_log_clear(0);
+    sim_log_clear(1);
+    sim_console(cnd, "fleet http token");
     sim_run_for(1500000);
-    st = sim_http(0, METHOD_PUT, "/media/late.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
-    CHECK(st == 403, "after the window expires: %d", st);
+    CHECK(strstr(sim_log(0), "not over the fleet link") && strstr(sim_log(1), "not over the fleet link") &&
+          !strstr(sim_log(0), t0) && !strstr(sim_log(1), t0),
+          "'fleet http token' is refused on every panel (and prints no token)");
+    sim_log_clear(0);
+    int rc = sim_console(0, "http token");
+    CHECK(rc == 0 && strstr(sim_log(0), t0), "'http token' at the console prints it");
+    rc = sim_console(0, "http token new");
+    char t2[40] = "";
+    U[0].whm_sync_http_token(t2, sizeof(t2));
+    CHECK(rc == 1 && !strcmp(t2, t0), "'http token new' on a keyed panel: refused (the key decides), token kept");
+    sim_log_clear(0);
+    rc = sim_console(0, "media recv 60");
+    CHECK(rc == 0 && strstr(sim_log(0), "http token"), "'media recv' points at the token");
+    /* the cast endpoint: the same token */
+    sim_http_auth("");
+    snprintf(uri, sizeof(uri), "/stream/frame?w=128&h=64&pts=10");
+    st = sim_http(0, METHOD_POST, uri, a.rle[0], a.len[0], ip, resp, sizeof(resp));
+    CHECK(st == 401 && strstr(resp, "http token"), "POST /stream/frame without the token: %d", st);
+    snprintf(uri, sizeof(uri), "/stream/frame?w=128&h=64&pts=20&t=%s", t0);
+    st = sim_http(0, METHOD_POST, uri, a.rle[0], a.len[0], ip, resp, sizeof(resp));
+    CHECK(st == 200, "...with &t=<token> in the query: %d '%s'", st, resp);
+    sim_http_auth("auto");
+    free(big);
+    free(body);
+    free(body2);
 }
 
 /* ============================== 'sync media' from a hostile manifest */
@@ -779,6 +1036,8 @@ static void s_sanitize(void)
     bool ok1 = !stat(p, &sb);
     snprintf(p, sizeof(p), "%s/media/good.mp3", hv_sd_root(1));
     bool ok2 = !stat(p, &sb);
+    snprintf(p, sizeof(p), "%s/media/My Song.mp3", hv_sd_root(1));
+    bool ok3 = !stat(p, &sb);
     snprintf(p, sizeof(p), "%s/../escape.whm", hv_sd_root(1));
     bool e1 = !stat(p, &sb);
     snprintf(p, sizeof(p), "%s/escape.whm", hv_sd_root(1));
@@ -788,6 +1047,7 @@ static void s_sanitize(void)
     snprintf(p, sizeof(p), "%s/media/notes.txt", hv_sd_root(1));
     bool e4 = !stat(p, &sb);
     CHECK(ok1 && ok2, ".whm and .mp3 with safe names were pulled (ok.whm %d, good.mp3 %d)", ok1, ok2);
+    CHECK(ok3, "a name with a space is pulled too ('My Song.mp3' %d, 0.74.2)", ok3);
     CHECK(!e1 && !e2 && !e3 && !e4, "nothing written outside /sdcard/media, nothing but .whm/.mp3");
     CHECK(strstr(sim_log(1), "refused") != NULL, "the refusals are printed, with the name");
 }
@@ -983,6 +1243,53 @@ static void s_peers(void)
     }
     CHECK(!ghost && at3 == 1 && n == 2, "an off-subnet announce is ignored; two names never get two "
           "copies at one address (%d entries)", n);
+    /* 0.74.1 review #3: a LAN host announcing as "Two" from .99, every
+       second - Two is verified, so it never moves and gains no second
+       address */
+    const uint32_t evil = htonl(0xC0A80163u);
+    strcpy((char *)a + 10, "Two");
+    for (int k = 0; k < 10; k++) {
+        sim_inject(0, evil, a, sizeof(a));
+        sim_run_for(1000000);
+    }
+    n = U[0].whm_sync_upeers(pe, 8);
+    int two_real = 0, two_evil = 0;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(pe[i].name, "Two") && pe[i].ip == sim_ip(1)) two_real++;
+        if (pe[i].ip == evil) two_evil++;
+    }
+    CHECK(two_real == 1 && !two_evil, "10 s of unsealed announces as 'Two' from .99: Two stays at its own "
+          "address, .99 gets nothing (%d real, %d at .99)", two_real, two_evil);
+    /* a REPLAY of Two's verified copy (a valid tag for Two's address),
+       sent from .99: the address binding fails it; from Two's own
+       address it is the real thing */
+    uint8_t vc[62 + 4 + 16];            /* announce + extension + tag */
+    memcpy(vc, a, 62);
+    memset(vc + 62, 0, 4);
+    U[1].hv_sync_ann_tag(vc, 66, sim_ip(1), vc + 66);
+    sim_inject(0, evil, vc, sizeof(vc));
+    sim_run_for(50000);
+    n = U[0].whm_sync_upeers(pe, 8);
+    two_evil = 0;
+    for (int i = 0; i < n; i++) if (pe[i].ip == evil) two_evil++;
+    CHECK(!two_evil && strstr(sim_log(0), "fails its tag"),
+          "Two's verified copy replayed from .99 fails the address binding (and says so)");
+    /* names the fleet has not verified (a 0.74.1 panel, say) keep working:
+       a second address is kept beside the first, never more than two */
+    strcpy((char *)a + 10, "Legacy");
+    uint32_t lg[3] = { htonl(0xC0A80132u), htonl(0xC0A80133u), htonl(0xC0A80134u) };
+    for (int k = 0; k < 3; k++) {
+        sim_inject(0, lg[k], a, sizeof(a));
+        sim_run_for(300000);
+    }
+    n = U[0].whm_sync_upeers(pe, 8);
+    int nleg = 0, leg_last2 = 0;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(pe[i].name, "Legacy")) {
+            nleg++;
+            if (pe[i].ip == lg[1] || pe[i].ip == lg[2]) leg_last2++;
+        }
+    CHECK(nleg == 2 && leg_last2 == 2, "an unverified name keeps its two newest addresses (%d entries)", nleg);
     /* expiry: Three goes silent - its entry ages out, the fan-out shrinks */
     sim_run_for(6000000);           /* Three's own announce re-claims its address */
     extern int hv_unit_down[];
@@ -992,6 +1299,54 @@ static void s_peers(void)
     bool gone = true;
     for (int i = 0; i < n; i++) if (pe[i].ip == sim_ip(2)) gone = false;
     CHECK(gone && n == 1, "a silent peer expires after %d s (%d left)", HV_UPEER_TTL_MS / 1000, n);
+}
+
+/* ======================= the adaptive fleet lead (0.74.2, W10) */
+static void s_lead(void)
+{
+    g_net.dtim = 1;                       /* the owner's AP */
+    boot(2);
+    char why[80];
+    uint32_t l0 = U[0].hv_sync_lead_eff(why, sizeof(why));
+    CHECK(l0 == 333000, "no delay reports yet: the configured lead (%u ms, '%s')", l0 / 1000, why);
+    int cnd = conductor();
+    for (int k = 0; k < 12; k++) {        /* fleet lines: each a delay sample */
+        sim_console(cnd, "fleet media stop");
+        sim_run_for(400000);
+    }
+    sim_run_for(12000000);                /* two announce rounds carry them */
+    uint32_t l1 = U[cnd].hv_sync_lead_eff(why, sizeof(why));
+    CHECK(l1 >= 120000 && l1 < 200000 && strstr(why, "adaptive"),
+          "with every peer's report the lead adapts: %u ms ('%s')", l1 / 1000, why);
+    /* a 0.74.1 peer (announces, never a verified copy): back to the
+       configured lead */
+    uint8_t a[62];
+    memset(a, 0, sizeof(a));
+    memcpy(a, "WHML", 4); a[4] = 1; a[5] = 1; a[6] = 2;
+    strcpy((char *)a + 10, "Legacy");
+    strcpy((char *)a + 26, "0.74.1");
+    sim_inject(cnd, htonl(0xC0A80150u), a, sizeof(a));
+    sim_run_for(100000);
+    uint32_t l2 = U[cnd].hv_sync_lead_eff(why, sizeof(why));
+    CHECK(l2 == 333000 && strstr(why, "Legacy"), "a peer without a report: the configured lead again "
+          "(%u ms, '%s')", l2 / 1000, why);
+    /* and a fleet line still lands on time everywhere at the adapted lead:
+       the media start slot is the same on both */
+    sim_run_for(35000000);                /* Legacy ages out */
+    uint32_t l3 = U[cnd].hv_sync_lead_eff(why, sizeof(why));
+    movie_t m;
+    movie_make(&m, 128, 30, 4000, cx_light);
+    whm_everywhere("l.whm", &m, 12, 0);
+    sim_log_clear(0);
+    sim_log_clear(1);
+    sim_console(cnd, "fleet media play l.whm");
+    sim_run_until(all_started, 3000000);
+    int64_t s0 = U[0].hv_media_start(), s1 = U[1].hv_media_start();
+    int oth = cnd ^ 1;
+    const char *ex = strstr(sim_log(oth), "fleet: exec 'media play l.whm' (");
+    int lag = ex ? atoi(ex + strlen("fleet: exec 'media play l.whm' (")) : 9999;
+    CHECK(l3 < 200000 && s0 == s1 && s0 && lag < 30, "at the adapted lead (%u ms) a fleet line runs on "
+          "time on %s (%+d ms vs deadline), one start slot", l3 / 1000, k_names[oth], lag);
 }
 
 /* ===================================== the races (#4, #9): forced interleaving
@@ -1193,7 +1548,7 @@ static void s_tsf_reset(void)
     g_net.tsf_jump_at = g_now;
     g_net.tsf_jump_by = 10LL * 86400 * 1000000;            /* 10 days back */
     sim_run_for(300000);
-    bool stopped = strstr(sim_log(1), "jumped back") != NULL;
+    bool stopped = strstr(sim_log(1), "jumped") != NULL;   /* 0.74.1: "jumped back" */
     cast_wait(c);
     sim_run_for(800000);
     /* frames after the jump: shown again, in step */
@@ -1222,9 +1577,11 @@ static const scen_t k_scen[] = {
     { "routing",     "e2e", s_routing,    "engage from screens/patterns, return, stop, viewer leaves (#2, #5)" },
     { "file",        "e2e", s_file,       ".whm: fleet play, every grid line, end, loop, stop, replay (#3-#5, #18)" },
     { "fleet-late",  "e2e", s_fleet_late, "fleet media play run late on one panel (#15)" },
-    { "upload",      "e2e", s_upload,     "PUT /media + the upload window, signed fleet line (#16)" },
+    { "blip",        "e2e", s_blip,       "a 300 ms TSF dropout on one panel holds, never ends, the show" },
+    { "upload",      "e2e", s_upload,     "PUT /media + /stream/frame take the write token; preflight, names, card full (#16)" },
     { "sanitize",    "e2e", s_sanitize,   "'sync media' from a hostile manifest (#16)" },
     { "peers",       "e2e", s_peers,      "unicast peer table: learn, spoof, expire" },
+    { "lead",        "e2e", s_lead,       "adaptive fleet lead from measured one-way delay (W10)" },
     { "tsf-reset",   "e2e", s_tsf_reset,  "router reboot mid-stream (#18)" },
     { "hostile",     "asan", s_hostile,   "crafted type-15 at the door (#1, #10, #14, H1-H5)" },
     { "races",       "asan", s_races,     "forced interleavings of #4 and #9" },

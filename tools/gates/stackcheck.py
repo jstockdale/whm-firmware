@@ -31,7 +31,20 @@ TASKS = [
     ("whm_repl_task",   "main/console.c",    r'xTaskCreatePinnedToCore\(whm_repl_task,\s*"whm_repl",\s*(\w+)'),
     ("wl_exec_task",    "main/whlink_glue.c", r'xTaskCreate\(wl_exec_task,\s*"wl_exec",\s*(\w+)'),
     ("ssh_task",        "components/whssh/wh_ssh.c", r'wh_task_start_\("ssh",\s*ssh_task,\s*(\w+)'),
+    # 0.74.2 (the 0.74.1 review's #8): the tasks the media and walker code
+    # run on - the display task, the sync receiver, the display task's
+    # console drain - and, below, every HTTP handler on the httpd task
+    ("whm_ui_task",     "main/bringup_main.c", r'xTaskCreatePinnedToCore\(whm_ui_task,\s*"whm_ui",\s*(\w+)'),
+    ("recv_task",       "main/sync.c",       r'xTaskCreatePinnedToCore\(recv_task,\s*"whm_sync_rx",\s*(\w+)'),
+    ("dq_task",         "main/whm_defer.c",  r'xTaskCreatePinnedToCore\(dq_task,\s*"whm_cout",\s*(\w+)'),
 ]
+# the httpd task: IDF's server loop up to the handler call (httpd_uri calls
+# uri->handler), then each handler http_svc.c registers
+HTTPD_SIZE = ("main/http_svc.c", r'cfg\.stack_size = (\d+);')
+HTTPD_PRE = ["httpd_thread", "httpd_server", "httpd_sess_enum",
+             "httpd_process_session", "httpd_sess_process", "httpd_req_new",
+             "httpd_parse_req", "httpd_uri"]
+HTTPD_REG = re.compile(r'\.handler = (h_\w+)')
 CONSOLE_TASKS = {"fleet_exec_task", "whm_repl_task", "wl_exec_task", "ssh_task"}
 
 EXTRA = {   # function-pointer edges, from the sources
@@ -42,13 +55,35 @@ EXTRA = {   # function-pointer edges, from the sources
     "esp_codec_dev_set_out_vol": ["es8311_set_vol"],
     "es8311_write_reg": ["_i2c_ctrl_write_reg"],
     "es8311_read_reg": ["_i2c_ctrl_read_reg"],
-    "esp_vfs_write": ["uart_write", "console_write", "usb_serial_jtag_write"],
     "_write_r": ["esp_vfs_write"],
     "__sfvwrite_r": ["__swrite"],
     "__swrite": ["_write_r"],
     "__sprint_r": ["__sfvwrite_r"],
     # the console's command table: this gate covers the mp3 and media verbs
     "esp_console_run": ["cmd_mp3", "cmd_media"],
+    # 0.74.2 (review #8): newlib stdio -> VFS -> FAT -> SDMMC, as the media
+    # code and the uploads use them (from the review's own extension)
+    "__srefill_r": ["__sread"], "__sread": ["_read_r"], "_read_r": ["esp_vfs_read"],
+    "esp_vfs_read": ["vfs_fat_read"],
+    "_fseeko_r": ["__sseek"], "_fseek_r": ["_fseeko_r"], "__sseek": ["_lseek_r"],
+    "_lseek_r": ["esp_vfs_lseek"], "esp_vfs_lseek": ["vfs_fat_lseek"],
+    "_fopen_r": ["_open_r"], "_open_r": ["esp_vfs_open"], "esp_vfs_open": ["vfs_fat_open"],
+    "_fclose_r": ["__sclose"], "__sclose": ["_close_r"], "_close_r": ["esp_vfs_close"],
+    "esp_vfs_close": ["vfs_fat_close"],
+    "_fstat_r": ["esp_vfs_fstat"], "esp_vfs_fstat": ["vfs_fat_fstat"],
+    "_stat_r": ["esp_vfs_stat"], "esp_vfs_stat": ["vfs_fat_stat"],
+    "_unlink_r": ["esp_vfs_unlink"], "esp_vfs_unlink": ["vfs_fat_unlink"],
+    "_rename_r": ["esp_vfs_rename"], "esp_vfs_rename": ["vfs_fat_rename"],
+    "opendir": ["vfs_fat_opendir"], "readdir": ["vfs_fat_readdir"],
+    "ff_disk_read": ["ff_sdmmc_read"], "ff_disk_write": ["ff_sdmmc_write"],
+    "ff_disk_ioctl": ["ff_sdmmc_ioctl"], "ff_disk_status": ["ff_sdmmc_status"],
+    "sdmmc_send_cmd": ["sdmmc_host_do_transaction"],
+    # a write may be a file's (an upload), not only the console's
+    "esp_vfs_write": ["uart_write", "console_write", "usb_serial_jtag_write",
+                      "vfs_fat_write"],
+    # the display task's deferred stdout (whm_defer.c): fopencookie's
+    # writer calls the ring's
+    "fcwriter": ["dq_write"],
 }
 DEAD = {"__assert_func", "abort", "esp_system_abort", "panic_abort",
         "esp_panic_handler", "__stack_chk_fail", "_esp_error_check_failed",
@@ -207,6 +242,24 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {fn:<16} worst {tot:>6} B + {MARGIN} margin "
               f"vs stack {size:>6} B  ({size - tot:+d})  via "
               + " > ".join(n for n, _ in p[:6]) + (" > ..." if len(p) > 6 else ""))
+    hsize = stack_size(*HTTPD_SIZE)
+    for f in HTTPD_PRE:
+        if f not in fr:
+            die(f"httpd prefix {f} not found in the compiled objects")
+    pre = sum(fr.get(f) or 0 for f in HTTPD_PRE)
+    hs = sorted(set(HTTPD_REG.findall(open(HTTPD_SIZE[0]).read())))
+    if not hs:
+        die("no registered handlers found in " + HTTPD_SIZE[0])
+    for h in hs:
+        if h not in fr:
+            die(f"handler {h} not found in the compiled objects")
+        sub, sp = chain(h, False)
+        tot = pre + sub
+        ok = tot + MARGIN <= hsize
+        bad += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  httpd>{h:<10} worst {tot:>6} B + {MARGIN} margin "
+              f"vs stack {hsize:>6} B  ({hsize - tot:+d})  via httpd ({pre} B) > "
+              + " > ".join(n for n, _ in sp[:5]) + (" > ..." if len(sp) > 5 else ""))
     print("STACKCHECK: " + ("ALL PASS" if not bad else f"{bad} TASK(S) OVER BUDGET"))
     sys.exit(1 if bad else 0)
 

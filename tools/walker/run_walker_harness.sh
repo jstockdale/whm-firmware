@@ -20,10 +20,12 @@ grep -q "void whm_ui_cam_set(int64_t anchor, uint32_t step, float c)" \
     "$SRC/ui.c" && CAM_V2=1
 WK_V3=0                 # 0.74.2: windowed inputs, WORLD, rollback
 grep -q "^void whm_ui_walk_input_rx2" "$SRC/ui.c" && WK_V3=1
+FS5=0                   # 0.74.2: the flip at the line (FS-5)
+grep -q "^static void ui_line_wait(int64_t tf)" "$SRC/ui.c" && FS5=1
 CF="-std=gnu11 -O1 -w -fno-builtin -fno-stack-protector -fno-common \
     -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
 INC="-I tools/walker -I tools/walker/stubinc -I $SRC"
-cc $CF $INC -DWK_V3=$WK_V3 -c tools/walker/unit.c -o "$OUT/unit.o" ||
+cc $CF $INC -DWK_V3=$WK_V3 -DHX_FS5=$FS5 -c tools/walker/unit.c -o "$OUT/unit.o" ||
     { echo "panel build failed"; exit 2; }
 LIBC=$(cc -print-file-name=libc.so.6)
 LIBM=$(cc -print-file-name=libm.so.6)
@@ -80,7 +82,7 @@ with open("%s/gen%d.c" % (out, u), "w") as f:
 PY
     cc $CF -c "$OUT/gen$U.c" -o "$OUT/gen$U.o" || { echo "gen failed"; exit 2; }
 done
-cc $CF -I tools/walker -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -c tools/walker/driver.c \
+cc $CF -I tools/walker -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -DHX_FS5=$FS5 -c tools/walker/driver.c \
     -o "$OUT/driver.o" &&
 cc -o "$OUT/walker" "$OUT/driver.o" "$OUT/unit0.o" "$OUT/unit1.o" \
     "$OUT/stubs0.o" "$OUT/stubs1.o" "$OUT/gen0.o" "$OUT/gen1.o" -lm ||

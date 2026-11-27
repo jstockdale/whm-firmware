@@ -11,8 +11,6 @@ void      whm_http_media_dirty(void);
 esp_err_t whm_http_media_sha_cached(const char *name, char sha_out[65]);
 esp_err_t whm_http_media_lookup(const char *name, char sha_out[65],
                                 long *size);
-/* the upload window (PUT /media/<name>): 'media recv [secs]' opens it,
-   0 closes it; uploads are refused outside it */
+/* PUT /media/<name> takes the write token ('http token'; 0.74.2 - 0.74.1
+   opened a window with 'media recv'), up to this size */
 #define WHM_UPLOAD_MAX (64u * 1024u * 1024u)
-void      whm_http_upload_window(uint32_t secs);
-bool      whm_http_upload_open(uint32_t *secs_left);

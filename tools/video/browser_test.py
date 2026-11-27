@@ -8,7 +8,10 @@ panel serves it) it must say why screen share and camera are missing and
 point at 'whmcast.py --serve'; served by 'whmcast.py --serve' on
 http://localhost (a secure context) the camera and screen-share paths must
 reach the encoder and the frames the panel, through the forwarder.
-Refusals must show on the page.
+Refusals must show on the page. The write token (0.74.2): without it the
+page shows the 401 and where to get one; '#t=<token>' in the URL fills the
+field, leaves the address bar and survives a reload (localStorage); the
+--serve forwarder adds its own.
 usage (repo root): python3 tools/video/browser_test.py [srcdir] [tools_dir]
 Exit 0 = pass; 1 = a check failed; 2 = a dependency is missing."""
 import os
@@ -113,11 +116,26 @@ try:
               "'whmcast.py --serve', and disables both buttons")
         n0 = fp.stats()["frames"]
         pg.set_input_files("#bf", clip)
+        time.sleep(1.5)
+        er = txt(pg, "#er")
+        check(fp.stats()["frames"] == n0 and "REFUSED HTTP 401" in er and "token" in er,
+              "no token: every frame is refused, and the page says so and where to get it: %r" % er[:90])
+        pg.click("#bx")
+        pg.goto("http://one.local:%d/live#t=%s" % (fp.port, fp.token))
+        tv = pg.evaluate("document.getElementById('it').value")
+        url = pg.evaluate("location.href")
+        check(tv == fp.token and "#" not in url, "'#t=<token>' fills the token field and leaves the "
+              "address bar (%r)" % url)
+        pg.goto("http://one.local:%d/live" % fp.port)
+        tv = pg.evaluate("document.getElementById('it').value")
+        check(tv == fp.token, "the token survives a reload (localStorage)")
+        n0 = fp.stats()["frames"]
+        pg.set_input_files("#bf", clip)
         time.sleep(2.5)
         st = txt(pg, "#st")
         n1 = fp.stats()
         check(n1["frames"] - n0 >= 10 and n1["ok"] == n1["frames"] and st.startswith("live:"),
-              "the video-file path still works there: %d frames, all valid RLE (%r)" %
+              "with the token the video-file path works there: %d frames, all valid RLE (%r)" %
               (n1["frames"] - n0, st[:60]))
         pg.evaluate("document.getElementById('ifps').value=100")
         time.sleep(0.5)
@@ -136,7 +154,7 @@ try:
         # ---- 2: 'whmcast.py --serve' on localhost - a secure context
         port = free_port()
         srv = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
-                                "127.0.0.1:%d" % fp.port, "--serve", str(port)],
+                                "127.0.0.1:%d" % fp.port, "--serve", str(port), "--token", fp.token],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         up = False
         for _ in range(50):

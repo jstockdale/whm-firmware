@@ -551,6 +551,79 @@ static ssize_t ssh_cookie_write(void *vssh, const char *b, size_t n)
     return (ssize_t)n;
 }
 
+/* ---- an exec request: 'ssh <panel> <console line>' (0.74.2) ----
+ * One line through the same console as the shell, its output RAW on the
+ * channel (no \r - a script reads it: TOKEN=$(ssh one.local http token)),
+ * the command's return code as the exit status, no MOTD, no log mirror.
+ * The same rights as the shell: the same key opened it. */
+static ssize_t ssh_cookie_write_raw(void *vssh, const char *b, size_t n)
+{
+    WOLFSSH *ssh = (WOLFSSH *)vssh;
+    size_t off = 0;
+    int stall = 0;
+    while (off < n) {
+        int k = wolfSSH_stream_send(ssh, (byte *)b + off, (word32)(n - off));
+        if (k > 0) { off += (size_t)k; stall = 0; continue; }
+        if (++stall > 50) break;                 /* ~1 s: the peer is gone */
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return (ssize_t)n;
+}
+
+static int ssh_exec(WOLFSSH *ssh, const char *cmd)
+{
+    FILE *chan = fopencookie(ssh, "w", (cookie_io_functions_t){
+        .write = ssh_cookie_write_raw });
+    if (!chan) return 1;
+    setvbuf(chan, NULL, _IONBF, 0);
+    char line[WH_LE_LINE_MAX];
+    strlcpy(line, cmd ? cmd : "", sizeof line);
+    size_t l = strlen(line);
+    while (l && (line[l - 1] == '\n' || line[l - 1] == '\r' ||
+                 line[l - 1] == ' '))
+        line[--l] = 0;
+    int rc = 0;
+    FILE *old_out = stdout, *old_err = stderr;
+    stdout = chan; stderr = chan;
+    if (!line[0]) {
+        fputs("usage: ssh <panel> <console line>, e.g. ssh one.local "
+              "http token\n", chan);
+        rc = 2;
+    } else {
+        extern bool whm_ui_egg_line(const char *);
+        esp_err_t e = whm_ui_egg_line(line) ? ESP_OK
+                                             : esp_console_run(line, &rc);
+        if (e == ESP_ERR_NOT_FOUND) {
+            fprintf(chan, "unknown command '%s' (try help)\n", line);
+            rc = 127;
+        } else if (e != ESP_OK) {
+            rc = 2;
+        }
+    }
+    fflush(chan);
+    stdout = old_out; stderr = old_err;
+    fclose(chan);
+    ESP_LOGI(TAG, "exec '%.40s' -> %d", line, rc);
+    return rc;
+}
+
+/* a closed socket with unread bytes in it is RESET by lwIP, and the reset
+   can overtake the last of our output: send FIN, then read until the peer
+   closes (or ~1.5 s), and only then let the caller close */
+static void sock_linger_close(int fd)
+{
+    shutdown(fd, SHUT_WR);
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char junk[64];
+    int64_t until = esp_timer_get_time() + 1500000;
+    while (esp_timer_get_time() < until) {
+        int n = recv(fd, junk, sizeof junk, 0);
+        if (n == 0) break;                          /* the peer closed */
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+    }
+}
+
 /* ---- panel MOTD: identity + link + memory, printf -> the channel ---- */
 static void panel_motd(const char *peer_ip)
 {
@@ -631,6 +704,24 @@ static void ssh_session(int fd)
      * handshake timeout the caller set). */
     struct timeval tv = { .tv_sec = 0, .tv_usec = 40000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    if (wolfSSH_GetSessionType(ssh) == WOLFSSH_SESSION_EXEC) {
+        int rc = ssh_exec(ssh, wolfSSH_GetSessionCommand(ssh));
+        wolfSSH_stream_exit(ssh, rc);
+        sock_linger_close(fd);
+        wolfSSH_free(ssh);
+        return;
+    }
+    if (wolfSSH_GetSessionType(ssh) != WOLFSSH_SESSION_SHELL &&
+        wolfSSH_GetSessionType(ssh) != WOLFSSH_SESSION_TERMINAL) {
+        static const char no[] = "this panel offers a shell and one-line "
+                                 "exec only\r\n";
+        wolfSSH_stream_send(ssh, (byte *)no, sizeof no - 1);
+        wolfSSH_stream_exit(ssh, 1);
+        sock_linger_close(fd);
+        wolfSSH_free(ssh);
+        return;
+    }
 
     ssh_io_t io = { .ssh = ssh, .buf = {0}, .len = 0, .pos = 0, .last_us = esp_timer_get_time() };
 
@@ -721,6 +812,7 @@ static void ssh_session(int fd)
     if (le) free(le);
 
     wolfSSH_stream_exit(ssh, 0);
+    sock_linger_close(fd);
     wolfSSH_free(ssh);
     ESP_LOGI(TAG, "session closed");
 }
