@@ -7,6 +7,10 @@
  *   GET /            tiny status stub (future web-UI front door)
  *   GET /manifest    JSON [{"n":name,"s":size,"h":sha256hex}, ...]
  *   GET /media/<f>   the file; honors a single Range: bytes=a[-b]
+ *   PUT /media/<f>   store a .whm/.mp3 - only while 'media recv' has the
+ *                    upload window open (0.74.1)
+ *   GET /live        the live-cast page; POST /stream/frame ingests one
+ *                    RLE frame and fans it out as type-15 (docs/MEDIA.md)
  *
  * Client:
  *   whm_media_sync(host) - diff remote manifest against local media and
@@ -40,6 +44,11 @@
 #include "whm_media.h"
 #include "sync.h"
 #include "ui.h"
+#include "wifi_tsf.h"
+#include "esp_random.h"
+#include "lwip/sockets.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "whm_http";
 
@@ -197,7 +206,8 @@ static void manifest_build(void)
     struct dirent *e;
     while ((e = readdir(d)) && s_ent_n < MEDIA_MAX) {
         const char *dot = strrchr(e->d_name, '.');
-        if (!dot || strcasecmp(dot, ".mp3") != 0) continue;
+        if (!dot || (strcasecmp(dot, ".mp3") != 0 &&
+                     strcasecmp(dot, ".whm") != 0)) continue;   /* 0.74.1 */
         if (strlen(e->d_name) >= 64) continue;
         media_ent_t pre;
         strlcpy(pre.name, e->d_name, sizeof(pre.name));
@@ -225,35 +235,57 @@ static void manifest_build(void)
 
 /* ---------------------------------------------------------- handlers */
 
+#define S_(x) #x
+#define S(x) S_(x)
+/* The live-cast page. Screen share and camera exist only in a SECURE
+   context (https, or http://localhost); a panel serves plain http, so the
+   page says so and points at 'whmcast.py --serve', which serves this same
+   page on localhost and forwards the frames here. Every refusal from the
+   panel is shown, with its status and reason (0.74.1). */
 static const char k_live_page[] =
 "<!doctype html><meta name=viewport content='width=device-width'>"
 "<title>WHM live</title><body style='font-family:monospace;background:#111;color:#eee'>"
-"<h3>WHM live-cast</h3>"
+"<h3>WHM live-cast</h3><div id=sc style='color:#fb4;max-width:40em'></div>"
 "<button id=bs>Share screen</button> <button id=bc>Camera</button> "
-"<input type=file id=bf accept='video/*'> "
+"<input type=file id=bf accept='video/*,image/gif'> "
 "W<input id=iw value=128 size=3> H<input id=ih value=64 size=3> "
 "fps<input id=ifps value=10 size=2> <button id=bx>Stop</button>"
-"<div id=st>idle</div><video id=v autoplay muted playsinline style='width:256px;image-rendering:pixelated'></video>"
+"<div id=st>idle</div><div id=er style='color:#f66'></div><video id=v autoplay muted playsinline style='width:256px;image-rendering:pixelated'></video>"
 "<canvas id=c style='display:none'></canvas><script>"
-"let run=0,t0=0;const $=i=>document.getElementById(i);"
+"const MAXW=" S(WHM_MEDIA_MAX_W) ",MAXH=" S(WHM_MEDIA_MAX_H) ",MAXFPS=" S(WHM_LIVE_MAX_FPS) ";"
+"let run=0,t0=0,k=0,nok=0,nbad=0,lastbad='';const $=i=>document.getElementById(i);"
+"const cl=(v,a,b,d)=>{v=Math.round(+v);return isNaN(v)?d:v<a?a:v>b?b:v};"
+"function st(t,c){$('st').textContent=t;$('st').style.color=c}"
+"function bad(t){lastbad=t;st(t,'#f66');$('er').textContent=nbad+' refused; last: '+t}"
 "function rle(d,w,h){let o=[];for(let y=0;y<h;y++){let x=0;while(x<w){"
 "let i=(y*w+x)*4,r=d[i],g=d[i+1],b=d[i+2],n=1;"
 "while(x+n<w&&n<255){let j=(y*w+x+n)*4;if(d[j]!=r||d[j+1]!=g||d[j+2]!=b)break;n++}"
 "o.push(n,r,g,b);x+=n}}return new Uint8Array(o)}"
-"async function loop(){if(!run)return;const w=+$('iw').value,hh=+$('ih').value;"
-"const c=$('c');c.width=w;c.height=hh;const x=c.getContext('2d');"
-"x.drawImage($('v'),0,0,w,hh);const d=x.getImageData(0,0,w,hh).data;"
+"const md=navigator.mediaDevices;"
+"if(!window.isSecureContext||!md||!md.getUserMedia){$('bs').disabled=$('bc').disabled=true;"
+"$('sc').textContent='Share screen and Camera need a secure context (https:// or http://localhost); '"
+"+'this page is '+location.origin+'. On your computer run: python3 tools/whmcast.py --host '"
+"+location.hostname+' --serve 8090 - then open http://localhost:8090/live. The video-file button works here.'}"
+"async function loop(){if(!run)return;"
+"const w=cl($('iw').value,1,MAXW,128),h=cl($('ih').value,1,MAXH,64),f=cl($('ifps').value,1,MAXFPS,10);"
+"$('iw').value=w;$('ih').value=h;$('ifps').value=f;"
+"const c=$('c');c.width=w;c.height=h;const x=c.getContext('2d');"
+"x.drawImage($('v'),0,0,w,h);const d=x.getImageData(0,0,w,h).data;"
 "const pts=Math.round(performance.now()-t0);"
-"try{await fetch(`/stream/frame?w=${w}&h=${hh}&pts=${pts}`,"
-"{method:'POST',body:rle(d,w,hh)});$('st').textContent='live '+pts+'ms'}"
-"catch(e){$('st').textContent='err '+e}"
-"setTimeout(loop,1000/(+$('ifps').value||10))}"
-"function go(s){$('v').srcObject=s||null;run=1;t0=performance.now();loop()}"
-"$('bs').onclick=async()=>go(await navigator.mediaDevices.getDisplayMedia({video:true}));"
-"$('bc').onclick=async()=>go(await navigator.mediaDevices.getUserMedia({video:true}));"
+"try{const r=await fetch(`/stream/frame?w=${w}&h=${h}&pts=${pts}`,{method:'POST',body:rle(d,w,h)});"
+"const t=(await r.text()).trim();if(r.ok){nok++;st('live: '+nok+' frames, '+t,'#8f8')}"
+"else{nbad++;bad('REFUSED HTTP '+r.status+': '+t)}}"
+"catch(e){nbad++;bad('error: '+e)}"
+"k++;const now=performance.now();let due=t0+k*1000/f;"
+"if(due<now){k=Math.ceil((now-t0)*f/1000);due=t0+k*1000/f}"
+"setTimeout(loop,Math.max(0,due-now))}"
+"function go(s){$('v').srcObject=s||null;run=1;k=0;t0=performance.now();loop()}"
+"async function cap(fn){try{go(await fn())}catch(e){st('capture failed: '+e,'#f66')}}"
+"$('bs').onclick=()=>cap(()=>md.getDisplayMedia({video:true}));"
+"$('bc').onclick=()=>cap(()=>md.getUserMedia({video:true}));"
 "$('bf').onchange=e=>{const v=$('v');v.srcObject=null;"
-"v.src=URL.createObjectURL(e.target.files[0]);v.loop=true;run=1;t0=performance.now();loop()};"
-"$('bx').onclick=()=>{run=0;$('st').textContent='stopped'};"
+"v.src=URL.createObjectURL(e.target.files[0]);v.loop=true;v.play();run=1;k=0;t0=performance.now();loop()};"
+"$('bx').onclick=()=>{run=0;st('stopped','#eee')};"
 "</script>";
 
 static esp_err_t h_live(httpd_req_t *req)
@@ -262,48 +294,272 @@ static esp_err_t h_live(httpd_req_t *req)
     return httpd_resp_send(req, k_live_page, HTTPD_RESP_USE_STRLEN);
 }
 
+/* a reply with any status line: the client always learns why */
+static esp_err_t send_code(httpd_req_t *r, const char *status,
+                           const char *msg)
+{
+    httpd_resp_set_status(r, status);
+    httpd_resp_set_type(r, "text/plain");
+    return httpd_resp_sendstr(r, msg);
+}
+
+/* read and drop an unread body, so a refusal reaches the client instead
+   of a reset; past 1 MiB it is not worth it - the socket closes */
+#define DRAIN_MAX (1024 * 1024)
+static esp_err_t refuse(httpd_req_t *r, const char *status, const char *msg)
+{
+    size_t left = r->content_len;
+    if (left <= DRAIN_MAX) {
+        char tmp[256];
+        int tmo = 0;
+        while (left > 0) {
+            int n = httpd_req_recv(r, tmp, left > sizeof(tmp) ? sizeof(tmp)
+                                                              : left);
+            if (n == HTTPD_SOCK_ERR_TIMEOUT && ++tmo < 3) continue;
+            if (n <= 0) break;
+            left -= (size_t)n;
+        }
+    }
+    send_code(r, status, msg);
+    return left ? ESP_FAIL : ESP_OK;
+}
+
+static bool recv_all(httpd_req_t *r, uint8_t *buf, size_t len)
+{
+    size_t got = 0;
+    int tmo = 0;
+    while (got < len) {
+        int n = httpd_req_recv(r, (char *)buf + got, len - got);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++tmo < 3) continue;
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+/* the casting client: one at a time, until it idles (like the lane) */
+static struct { uint8_t a[16]; int64_t last_us; bool have; } s_cast;
+static void peer_key(httpd_req_t *r, uint8_t key[16])
+{
+    memset(key, 0, 16);
+    int fd = httpd_req_to_sockfd(r);
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    if (fd < 0 || getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) return;
+    if (ss.ss_family == AF_INET)
+        memcpy(key, &((struct sockaddr_in *)&ss)->sin_addr, 4);
+    else if (ss.ss_family == AF_INET6)
+        memcpy(key, &((struct sockaddr_in6 *)&ss)->sin6_addr, 16);
+}
+
+/* POST /stream/frame?w=&h=&pts= body = one RLE frame. This panel stamps
+   the due TSF, posts its own copy for that instant and fans the frame
+   out; the reply says what happened, and every refusal says why. */
 static esp_err_t h_frame(httpd_req_t *req)
 {
     char q[96], v[16];
-    uint16_t w = 128, hh = 64; uint32_t pts = 0;
+    long w = 128, hh = 64;
+    long long pts = -1;
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         if (httpd_query_key_value(q, "w", v, sizeof(v)) == ESP_OK)
-            w = (uint16_t)atoi(v);
+            w = strtol(v, NULL, 10);
         if (httpd_query_key_value(q, "h", v, sizeof(v)) == ESP_OK)
-            hh = (uint16_t)atoi(v);
+            hh = strtol(v, NULL, 10);
         if (httpd_query_key_value(q, "pts", v, sizeof(v)) == ESP_OK)
-            pts = (uint32_t)atol(v);
+            pts = strtoll(v, NULL, 10);
     }
-    int len = req->content_len;
-    if (len <= 0 || len > 16384) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "size");
-        return ESP_FAIL;
+    size_t len = req->content_len;
+    char msg[112];
+    if (w < 1 || w > WHM_MEDIA_MAX_W || hh < 1 || hh > WHM_MEDIA_MAX_H)
+        return refuse(req, "400 Bad Request", "w must be 1.."
+                      S(WHM_MEDIA_MAX_W) " and h 1.." S(WHM_MEDIA_MAX_H));
+    if (pts < 0 || pts > 0xFFFFFFFFLL)
+        return refuse(req, "400 Bad Request",
+                      "pts (ms) missing or out of range");
+    if (!len) return refuse(req, "400 Bad Request", "empty body");
+    if (len > (size_t)w * (size_t)hh * 4u) {
+        snprintf(msg, sizeof(msg), "frame %u B > w*h*4 = %u B",
+                 (unsigned)len, (unsigned)(w * hh * 4));
+        return refuse(req, "413 Payload Too Large", msg);
     }
+    uint8_t key[16];
+    peer_key(req, key);
+    int64_t up = esp_timer_get_time();
+    if (s_cast.have && memcmp(key, s_cast.a, 16) &&
+        up - s_cast.last_us < WHM_LIVE_IDLE_MS * 1000LL)
+        return refuse(req, "409 Conflict", "another client is casting to "
+                      "this panel (it frees after 3 s idle)");
+    if (whm_wifi_tsf_now() <= 0)
+        return refuse(req, "503 Service Unavailable",
+                      "no show clock (TSF) on this panel - is it on Wi-Fi?");
     static uint8_t *buf;
-    if (!buf) buf = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM);
-    int got = 0;
-    while (got < len) {
-        int r = httpd_req_recv(req, (char *)buf + got, len - got);
-        if (r <= 0) return ESP_FAIL;
-        got += r;
+    static uint32_t seq;
+    if (!buf) buf = heap_caps_malloc(WHM_MEDIA_FRAME_MAX, MALLOC_CAP_SPIRAM);
+    if (!seq) seq = esp_random() | 1;
+    if (!buf) return refuse(req, "503 Service Unavailable", "no PSRAM");
+    if (!recv_all(req, buf, len)) return ESP_FAIL;
+    if (!whm_media_rle_check(buf, (uint32_t)len, (uint16_t)w, (uint16_t)hh))
+        return send_code(req, "400 Bad Request", "the body is not RLE of "
+                         "exactly w x h pixels (docs/MEDIA.md)");
+    for (int k = 0; k < 50 && !whm_media_live_ready(); k++)
+        vTaskDelay(pdMS_TO_TICKS(10));       /* the UI task allocates it */
+    if (!whm_media_live_ready())
+        return send_code(req, "503 Service Unavailable",
+                         "live ring not ready (PSRAM) - retry");
+    int64_t due = whm_media_live_stamp((uint32_t)pts);
+    uint32_t sq = ++seq;
+    int rc = whm_media_live_local(sq, (uint16_t)w, (uint16_t)hh, due, buf,
+                                  (uint32_t)len);
+    if (rc < 0) {
+        if (rc == WHM_LV_E_MUTED)
+            return send_code(req, "409 Conflict", "stopped on this panel "
+                             "('media live' there, or pause 3 s)");
+        if (rc == WHM_LV_E_SENDER) {
+            whm_media_stats_t ms;
+            whm_media_stats(&ms);
+            snprintf(msg, sizeof(msg), "the live lane belongs to %s until "
+                     "it idles 3 s", ms.sender);
+            return send_code(req, "409 Conflict", msg);
+        }
+        snprintf(msg, sizeof(msg), "frame not queued (%s)",
+                 rc == WHM_LV_E_FULL ? "ring full - lower the fps" :
+                 rc == WHM_LV_E_NORING ? "no ring" : "clock");
+        return send_code(req, "503 Service Unavailable", msg);
     }
-    static uint16_t seq;
-    whm_media_live_local(w, hh, pts, buf, (uint32_t)len);
-    whm_ui_pattern_media();
-    whm_sync_frame_send(++seq, w, hh, pts, buf, (uint32_t)len);
-    httpd_resp_sendstr(req, "ok");
-    return ESP_OK;
+    memcpy(s_cast.a, key, 16);
+    s_cast.last_us = up;
+    s_cast.have = true;
+    int np = whm_sync_frame_send(sq, (uint16_t)w, (uint16_t)hh,
+                                 (uint32_t)pts, due, buf, (uint32_t)len);
+    snprintf(msg, sizeof(msg), "ok seq %lu, due +%d ms, %s x%d\n",
+             (unsigned long)sq, (int)((due - whm_wifi_tsf_now()) / 1000),
+             np > 0 ? "unicast" : np == 0 ? "broadcast" : "FAN-OUT FAILED",
+             np > 0 ? np : 1);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, msg);
+}
+
+/* ---- upload (0.74.1): PUT /media/<name>, only inside a window opened by
+   'media recv [secs]' on this panel's console (or 'fleet media recv', a
+   signed fleet line). HTTP has no authentication here; the window is the
+   control - an operator at a console, for a bounded time. */
+static int64_t s_up_until;            /* esp_timer deadline, 0 = closed */
+
+void whm_http_upload_window(uint32_t secs)
+{
+    s_up_until = secs ? esp_timer_get_time() + (int64_t)secs * 1000000LL : 0;
+}
+
+bool whm_http_upload_open(uint32_t *left_s)
+{
+    int64_t l = s_up_until - esp_timer_get_time();
+    if (left_s) *left_s = l > 0 ? (uint32_t)(l / 1000000) : 0;
+    return s_up_until && l > 0;
+}
+
+static bool upload_busy(const char *name)
+{
+    if (whm_media_busy_name(name)) return true;
+    int idx = -1;
+    char fn[64];
+    return whm_mp3_state(&idx) != WHM_MP3_STOPPED && idx >= 0 &&
+           whm_mp3_track_fname(idx, fn, sizeof(fn)) == ESP_OK &&
+           strcasecmp(fn, name) == 0;
+}
+
+static bool whm_header_ok(const char *path)
+{
+    uint8_t h[32];
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fread(h, 1, 32, f) == 32;
+    fclose(f);
+    if (!ok) return false;
+    uint16_t w = (uint16_t)(h[6] | h[7] << 8);
+    uint16_t hh = (uint16_t)(h[8] | h[9] << 8);
+    return !memcmp(h, "WHMV", 4) && h[4] == 1 && w >= 1 &&
+           w <= WHM_MEDIA_MAX_W && hh >= 1 && hh <= WHM_MEDIA_MAX_H;
+}
+
+static esp_err_t h_upload(httpd_req_t *r)
+{
+    char name[96];
+    strlcpy(name, r->uri + strlen("/media/"), sizeof(name));
+    char *qm = strchr(name, '?');
+    if (qm) *qm = 0;
+    url_dec(name);
+    size_t len = r->content_len;
+    if (!whm_http_upload_open(NULL))
+        return refuse(r, "403 Forbidden", "upload window closed - run "
+                      "'media recv' on this panel (or 'fleet media recv')");
+    if (!whm_media_name_ok(name))
+        return refuse(r, "400 Bad Request", "name: [A-Za-z0-9._-], 5..63 "
+                      "chars, no leading '.', ending .whm or .mp3");
+    if (!len) return refuse(r, "411 Length Required", "Content-Length");
+    if (len > WHM_UPLOAD_MAX)
+        return refuse(r, "413 Payload Too Large", "over 64 MiB");
+    if (upload_busy(name))
+        return refuse(r, "409 Conflict", "that file is playing here - "
+                      "'media stop' / 'mp3 stop' first");
+    static char fin[176], tmp[180];   /* the httpd task's alone: off its
+                                         4 KB stack */
+    const char *dir = media_dir();
+    snprintf(fin, sizeof(fin), "%.100s/%.63s", dir, name);
+    snprintf(tmp, sizeof(tmp), "%.170s.up", fin);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return refuse(r, "500 Internal Server Error",
+                          "cannot create the file on the card");
+    uint8_t *buf = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+    size_t left = len;
+    int tmo = 0;
+    bool ok = buf != NULL;
+    while (ok && left > 0) {
+        int n = httpd_req_recv(r, (char *)buf, left > 8192 ? 8192 : left);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++tmo < 5) continue;
+        if (n <= 0) { ok = false; break; }
+        if (fwrite(buf, 1, (size_t)n, f) != (size_t)n) ok = false;
+        left -= (size_t)n;
+    }
+    free(buf);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        unlink(tmp);
+        printf("upload: %s FAILED after %u of %u B\n", name,
+               (unsigned)(len - left), (unsigned)len);
+        if (left) return ESP_FAIL;          /* the client went away */
+        return send_code(r, "500 Internal Server Error",
+                         "write failed (card full?)");
+    }
+    size_t nl = strlen(name);
+    if (strcasecmp(name + nl - 4, ".whm") == 0 && !whm_header_ok(tmp)) {
+        unlink(tmp);
+        return send_code(r, "400 Bad Request", "not a .whm (header: magic "
+                         "WHMV, version 1, size 1..512 x 1..64)");
+    }
+    unlink(fin);                             /* FatFs rename won't replace */
+    if (rename(tmp, fin) != 0) {
+        unlink(tmp);
+        return send_code(r, "500 Internal Server Error", "rename failed");
+    }
+    whm_http_media_dirty();
+    if (strcasecmp(name + nl - 4, ".mp3") == 0) whm_mp3_invalidate();
+    printf("upload: stored %s (%u B)\n", name, (unsigned)len);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "stored %.63s %u B\n", name, (unsigned)len);
+    httpd_resp_set_status(r, "201 Created");
+    httpd_resp_set_type(r, "text/plain");
+    return httpd_resp_sendstr(r, msg);
 }
 
 static esp_err_t h_root(httpd_req_t *r)
 {
     char node[17] = "whm";
     whm_settings_get_str("node", node, sizeof(node));
-    char out[160];
+    char out[192];
     manifest_build();
     snprintf(out, sizeof(out),
              "WHM node '%s'\nfw %s\nmedia files: %d\n"
-             "GET /manifest, GET /media/<file>\n",
+             "GET /manifest, GET /media/<file>, GET /live\n",
              node, WHM_VERSION_STR, s_ent_n);
     httpd_resp_set_type(r, "text/plain");
     return httpd_resp_send(r, out, HTTPD_RESP_USE_STRLEN);
@@ -435,7 +691,9 @@ static esp_err_t h_media(httpd_req_t *r)
     if (!f) { httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
                                   "open"); return ESP_OK; }
     fseek(f, from, SEEK_SET);
-    httpd_resp_set_type(r, "audio/mpeg");
+    size_t fl = strlen(fn);
+    httpd_resp_set_type(r, fl > 4 && !strcasecmp(fn + fl - 4, ".mp3")
+                               ? "audio/mpeg" : "application/octet-stream");
     char hdr[64];
     snprintf(hdr, sizeof(hdr), "%ld", to - from + 1);
     if (partial) {
@@ -533,6 +791,9 @@ esp_err_t whm_http_start(void)
                        .handler = h_walk_api };
     httpd_register_uri_handler(s_srv, &u7);
     httpd_register_uri_handler(s_srv, &u8);
+    httpd_uri_t u9 = { .uri = "/media/*", .method = HTTP_PUT,
+                       .handler = h_upload };
+    httpd_register_uri_handler(s_srv, &u9);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }
@@ -699,13 +960,31 @@ esp_err_t whm_media_sync(const char *host)
         return ESP_FAIL;
     }
     manifest_build();                      /* fresh local view */
-    int pulled = 0, skipped = 0, failed = 0;
+    int pulled = 0, skipped = 0, failed = 0, refused = 0;
     cJSON *it;
     cJSON_ArrayForEach(it, arr) {
         const char *n = cJSON_GetStringValue(cJSON_GetObjectItem(it, "n"));
         cJSON *sj = cJSON_GetObjectItem(it, "s");
         const char *hh = cJSON_GetStringValue(cJSON_GetObjectItem(it, "h"));
         if (!n || !cJSON_IsNumber(sj)) continue;
+        /* the remote names our files: basename only, a safe charset, our
+           two types (0.74.1) - nothing else is ever pulled */
+        if (!whm_media_name_ok(n)) {
+            printf("  refused '%.48s' - not a .whm/.mp3 name of "
+                   "[A-Za-z0-9._-] (rename it on the source)\n", n);
+            refused++;
+            continue;
+        }
+        if (sj->valuedouble < 0 || sj->valuedouble > WHM_UPLOAD_MAX) {
+            printf("  refused %s - size out of range\n", n);
+            refused++;
+            continue;
+        }
+        if (whm_media_busy_name(n)) {
+            printf("  skipped %s - playing here\n", n);
+            skipped++;
+            continue;
+        }
         long rs = (long)sj->valuedouble;
         char lsha[65] = "";
         long ls = local_size(n, lsha, true);
@@ -727,7 +1006,7 @@ esp_err_t whm_media_sync(const char *host)
         whm_http_media_dirty();
         whm_mp3_invalidate();
     }
-    printf("sync media: %d pulled, %d up-to-date, %d failed\n",
-           pulled, skipped, failed);
+    printf("sync media: %d pulled, %d up-to-date, %d failed, %d refused\n",
+           pulled, skipped, failed, refused);
     return failed ? ESP_FAIL : ESP_OK;
 }

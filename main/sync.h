@@ -72,9 +72,36 @@ const char *whm_sync_node_name(void);
 const char *whm_sync_peer_fw(const char *name);
 void whm_sync_status_brief(char *mode16, char *role16,
                            uint8_t *prio, char *anchor16);
-esp_err_t whm_sync_frame_send(uint16_t seq, uint16_t w, uint16_t h,
-                              uint32_t pts, const uint8_t *rle,
+/* type-15 LIVE frame (layout 3, docs/MEDIA.md): one frame, cut into
+   sealed fragments that all carry the same absolute due TSF, fanned out
+   by unicast to every fresh peer (broadcast when none is known), with
+   ENOMEM retry and burst pacing. Returns the number of unicast peers it
+   went to (0 = broadcast), or -1 when nothing could be sent. */
+int       whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h,
+                              uint32_t pts, int64_t due, const uint8_t *rle,
                               uint32_t len);
+void      whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
+                             uint32_t *txfail);
+
+/* ---- the unicast peer table (0.74.1) ---------------------------------
+   Each peer's IPv4 is learned from the source address of its type-1
+   announce (and of a sealed type-8 beacon), keyed by node name, kept only
+   when it is on this unit's own subnet, one entry per address, and
+   expired after WHM_SYNC_UPEER_TTL_MS without a refresh. Announces are
+   unsealed today (audit B-4): a LAN host can add a destination, never a
+   second copy to one address, never one off the subnet. Use it to send
+   what would otherwise be a broadcast (held for DTIM, no ACK, basic rate)
+   to each panel directly. */
+#define WHM_SYNC_UPEER_TTL_MS 20000
+typedef struct {
+    char     name[16];
+    uint32_t ip;                 /* network byte order */
+    uint32_t age_ms;
+} whm_sync_upeer_t;
+int       whm_sync_upeers(whm_sync_upeer_t *out, int max);  /* fresh ones */
+/* send buf to every fresh peer by unicast, or once by broadcast when none
+   is known; returns the unicast count (0 = broadcast) or -1 on failure */
+int       whm_sync_sendto_peers(const void *buf, int len);
 bool whm_sync_secure_status(bool *strict);
 void whm_sync_secure_strict(bool on);
 int whm_sync_peer_iter(int i, char n16[16], char f8[8],
@@ -91,7 +118,13 @@ void      whm_sync_defer_line_ex(const char *line, int64_t at,
                                  const char *origin, bool bcast);
 /* true only inside a fleet-scheduled line, on the exec task */
 bool      whm_sync_exec_ctx(char *origin, size_t n, bool *bcast);
-int64_t   whm_sync_exec_deadline(void);   /* the running fleet line's */
+/* inside a fleet-scheduled line: its shared deadline (the exec_at every
+   unit received), else 0 - derive fleet-wide start times from this, never
+   from the clock at execution (FS-12) */
+int64_t   whm_sync_exec_at(void);
+/* inside a fleet-scheduled line: it came Ed25519-signed (284 B) or from
+   this unit; false for a legacy unsigned 212 B line, and outside */
+bool      whm_sync_exec_signed(void);
 bool      whm_sync_pop_due(char *out, size_t olen);
 void whm_sync_life_send(uint8_t idx, uint8_t side, uint32_t gen,
                         const uint8_t *col64);

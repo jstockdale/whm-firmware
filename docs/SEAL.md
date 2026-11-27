@@ -149,12 +149,28 @@ Coverage – which packets carry the SEAL (call sites):
 | 33   | MX beacon       | 0.72.7 block | 4-slot (from,seq) ring + self-skip      |
 | 4    | Mode A session  | rx type-4    | 4-slot (from,seq) ring + self-skip (0.73) |
 | 8    | Mode A beacon   | rx type-8    | current show's conductor + epoch only   |
+| 15   | LIVE fragment   | rx type-15 (0.74.1) | exact geometry per fragment; one sender per lane until it idles 3 s; due no more than 1 s ahead and not past; per-fragment mask drops duplicates |
 
 Deliberately outside the SEAL: type 3 (its own signed plane, below);
 13/14 (self-authenticating by construction); and – flagged as open
-debt – 6 DJ, 7 NYE, 15 LIVE frags (4 PLAY joined the SEAL in 0.73),
-which today ride
-magic/ver/size checks only. Queued for the strict era.
+debt – 1 announce, 2 life edge, 6 DJ, 7 NYE (4 PLAY joined the SEAL in
+0.73, 15 LIVE in 0.74.1), which today ride magic/ver/size checks only.
+Queued for the strict era.
+
+Type 15 (0.74.1, docs/MEDIA.md). Each fragment is sealed on its own:
+the tag covers the 52 B header and the payload that follows it, so the
+door's size rule is `52 + plen` (unsealed, grace) or `52 + plen + 16`.
+`whm_sync_frame_send` seals with `seal_tx`; the rx handler calls
+`seal_rx(rbuf, n, 52 + plen, "live")` exactly as the other sealed types
+do, then drops its own name (an AP echo) and hands the fragment to
+`whm_media_live_frag`, which enforces the frame law in the table above.
+A replayed sealed fragment is refused once its due has passed; before
+that it is a duplicate of a frame still in the ring, or it re-completes
+one already drawn, which is never drawn twice (a panel draws only a due
+later than the last it drew). The unicast peer table it fans out to is learned
+from type-1 announces, which are not sealed (B-4): a forged announce can
+add a destination (one copy per address, same subnet only) but cannot
+inject a frame.
 
 Command plane v3 (284 B; tx `sync.c:1915` sign / `:745-783` verify)
 - Layout: `whm_cmd_t` 212 B (`magic ver=1 type=3 rsv[2] seq u32
@@ -196,7 +212,8 @@ Known limitations (stated, not hidden)
   outside each type's dedupe/ordering window is possible. The
   step/seq disciplines bound the impact; a per-packet counter under
   the tag is the strict-era upgrade path.
-- 4/6/7/15 unauthenticated today (listed above).
+- 1/2/6/7 unauthenticated today (listed above); 4 sealed since 0.73,
+  15 since 0.74.1.
 
 Appendix – primary sources
 - `main/sync.c` : seal core 196-241 · idents/wraps 475-513 ·

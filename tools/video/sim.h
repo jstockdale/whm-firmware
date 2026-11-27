@@ -1,0 +1,123 @@
+/* Video harness - the simulator's own interface (sim.c <-> scen.c). */
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include "hv.h"
+#include "hv_contract.h"   /* the spec: limits, codes, the peer type */
+
+/* ---- each panel's functions, by unit (weak: an older tree may lack
+        some - scen.c reports a missing one as a failure) ------------- */
+#define UFNS(X) \
+    X(void, whm_id_init, (void)) \
+    X(bool, whm_ui_screen_set, (const char *)) \
+    X(bool, whm_ui_pattern_set, (const char *)) \
+    X(int, whm_http_start, (void)) \
+    X(int, whm_sync_init, (void)) \
+    X(int, whm_media_live_frag, (const char *, uint32_t, uint8_t, uint8_t, \
+        uint16_t, uint16_t, uint32_t, int64_t, const uint8_t *, uint16_t)) \
+    X(int, whm_media_play, (const char *, int64_t, int)) \
+    X(void, whm_media_stop, (void)) \
+    X(void, whm_media_live_begin, (void)) \
+    X(void, whm_media_live_rx, (uint16_t, uint8_t, uint8_t, uint16_t, uint16_t, \
+        uint32_t, const uint8_t *, uint16_t, int64_t)) /* 0.74.0's rx entry */ \
+    X(void, whm_media_poll, (void)) \
+    X(void, whm_media_tick, (int64_t)) \
+    X(void, whm_media_after_present, (void)) \
+    X(int, whm_sync_upeers, (hv_upeer_t *, int)) \
+    X(bool, whm_http_upload_open, (uint32_t *)) \
+    X(int, whm_settings_set_str, (const char *, const char *)) \
+    X(int, whm_settings_set_u8, (const char *, uint8_t)) \
+    X(void, hv_unit_init, (void)) \
+    X(void, hv_console_loop, (void *)) \
+    X(void, hv_httpd_loop, (void *)) \
+    X(void, hv_ui_loop, (void *)) \
+    X(int, hv_media_state, (void)) \
+    X(int64_t, hv_media_shown_due, (void)) \
+    X(uint32_t, hv_media_nidx, (void)) \
+    X(uint32_t, hv_media_nframes, (void)) \
+    X(int32_t, hv_media_shown_fi, (void)) \
+    X(int, hv_media_file_open, (void)) \
+    X(int64_t, hv_media_start, (void)) \
+    X(int, hv_media_ring_alloc, (void)) \
+    X(uint32_t, hv_media_drop, (int)) \
+    X(uint32_t, hv_media_shown, (void)) \
+    X(uint32_t, hv_media_reanchors, (void)) \
+    X(int, hv_sync_keyed, (void)) \
+    X(uint32_t, hv_sync_key_fp, (void)) \
+    X(int, hv_sync_role, (void)) \
+    X(void, hv_sync_strict, (int)) \
+    X(void, hv_sync_t15, (uint32_t *, uint32_t *, uint32_t *, uint32_t *)) \
+    X(int, hv_sync_seal, (uint8_t *, int)) \
+    X(int, hv_ui_mode, (void)) \
+    X(int, hv_ui_pattern, (void)) \
+    X(int, hv_ui_screen, (void)) \
+    X(int, hv_ui_is_screens, (void)) \
+    X(int, hv_ui_pat_media, (void)) \
+    X(int, hv_ui_pat_idx, (const char *)) \
+    X(int, hv_ui_scr_idx, (const char *)) \
+    X(const char *, hv_http_live_page, (void))
+
+typedef struct {
+#define HV_FIELD(ret, name, args) ret (*name) args;
+    UFNS(HV_FIELD)
+#undef HV_FIELD
+} ufn_t;
+extern ufn_t U[HV_UNITS];
+bool ufn_have(int u, const char *what, const void *fp);   /* reports */
+
+/* ---- the world ------------------------------------------------------ */
+extern int64_t g_now;              /* sim time on the TSF timeline, us */
+extern int g_nunits;
+extern const char *k_names[HV_UNITS];
+typedef struct {
+    int dtim;                      /* broadcasts held for a 307.2 ms DTIM */
+    double loss_b, loss_u;         /* per-receiver datagram loss */
+    int64_t tsf_jump_at, tsf_jump_by;  /* router reboot: TSF steps back */
+    int64_t cmd_delay_us[HV_UNITS];    /* extra delay of type-3 to a unit */
+    uint32_t seed;
+} net_cfg_t;
+extern net_cfg_t g_net;
+typedef struct {
+    uint64_t sent, delivered, lost, mbox_drop, enomem, to_stranger, bcast,
+             ucast, t15, t15_bcast;
+} net_stats_t;
+extern net_stats_t g_ns;
+
+void sim_reset(int nunits, const char *sdroot);
+void sim_boot_units(void);         /* identities, http, sync, ui tasks */
+void sim_run(int64_t until);
+void sim_run_for(int64_t us);
+bool sim_run_until(bool (*cond)(void), int64_t timeout_us);
+int64_t sim_tsf(int u);
+void sim_inject(int to, uint32_t src_ip, const void *b, int n);  /* raw */
+uint32_t sim_ip(int u);
+int  sim_console(int u, const char *line);      /* runs it, returns rc */
+int  sim_http(int u, int method, const char *uri, const uint8_t *body,
+              size_t len, uint32_t client_ip, char *resp, size_t rn);
+void sim_fake_server(const char *host, const char *path, const uint8_t *b,
+                     size_t n);
+void sim_set_hook(void (*fn)(int u, const char *op));
+void sim_spawn(const char *name, void (*fn)(void *), void *arg);
+void sim_sleep(int64_t us);         /* from a driver task */
+const char *sim_cur_name(void);     /* "One/ui", "Two/console", ... */
+const char *sim_log(int u);         /* everything panel u printed */
+void sim_log_clear(int u);
+uint64_t sim_unexpected(void);
+
+/* ---- what each panel showed: one record per flip --------------------- */
+enum { CL_BLACK = -1, CL_GARBAGE = -2, CL_SCREEN = -100, CL_PATTERN = -200 };
+typedef struct { int64_t tsf; int cls; int strip; } shown_t;
+typedef struct { shown_t *v; int n, cap; } shown_log_t;
+extern shown_log_t g_shown[HV_UNITS];
+void cls_reset(void);
+void cls_add(const uint8_t *crop, int id, int strip);
+int  cls_of(const uint8_t *fb, int *strip);
+uint64_t fnv64(const void *p, size_t n);
+
+/* type-15 seen on the wire (sender view): seq -> due */
+typedef struct { uint32_t seq; int64_t due; uint16_t w, h; uint32_t total; } t15_t;
+extern t15_t *g_t15;
+extern int g_nt15;
+
+int  scen_main(int argc, char **argv);

@@ -200,8 +200,8 @@ esp_err_t F(whm_sync_world_send)(int64_t anchor, uint8_t owner, uint16_t n_in,
     return ESP_OK;
 }
 CHECK(whm_sync_world_send);
-int64_t F(whm_sync_exec_deadline)(void) { return hx_exec_deadline(UNIT); }
-CHECK(whm_sync_exec_deadline);
+int64_t F(whm_sync_exec_at)(void) { return hx_exec_deadline(UNIT); }
+CHECK(whm_sync_exec_at);
 bool F(whm_sync_exec_ctx)(char *origin, size_t n, bool *bcast)
 {
     if (hx_exec_deadline(UNIT) <= 0) return false;

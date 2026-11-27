@@ -27,6 +27,7 @@ int64_t whm_wifi_tsf_now(void);
 const char *whm_wifi_ssid(void);
 int     whm_wifi_rssi(void);                 /* 127 when n/a */
 esp_err_t whm_wifi_ip_str(char *out, size_t out_len);
+esp_err_t whm_wifi_ip4(uint32_t *ip, uint32_t *mask);   /* net order */
 int     whm_wifi_ap_stations(void);          /* -1 when not SoftAP */
 bool    whm_wifi_drift(double *ppm);
 const char *whm_wifi_ap_default_psk(void);

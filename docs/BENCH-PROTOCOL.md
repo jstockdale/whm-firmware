@@ -69,9 +69,9 @@ Key already on card from your session (ed25519).
    no phase drift audible). Full Mode A suite: T12.
 2. Bulk-fetch: drop new mp3 on One's card → `media rescan` (or
    reboot) → Two pulls; `status` audio shows it fleet-wide.
-3. Live lane: browser → http://<One>/live → share screen 30 s.
-   PASS: both panels show the same frames at the same instant
-   (film both, frame-step the video). Note FPS + any tearing.
+3. Live lane: the full procedure is T15 (0.74.1). Screen share needs
+   the page from `whmcast.py --serve` (a secure context); the panel's
+   own http page plays video files only, and says so.
 4. Mode B DJ: the full check is T13.
 
 ## T6 — monitors (10 min)
@@ -230,6 +230,76 @@ Both panels flashed 0.74.0; `walk diag` on both; `fleet pattern walker`.
 5. Router reboot (FS-3, now safe): both displays keep running through
    the drop; the walker re-anchors ("RE-ANCHOR ... windows") and both
    panels agree again within seconds. (0.73.3: displays freeze.)
+
+## T15 – video end to end (0.74.1, two panels, ~25 min)
+Both panels on 0.74.1, same AP, `sync auto`, strips set (`wander 0 2`
+on One, `wander 1 2` on Two). A camera that films both panels at 120 or
+240 fps. On the laptop, from the repo root (edit the first lines):
+
+    ONE=one.local            # the ingest panel (the anchor is fine)
+    TWO=two.local
+    CLIP="$HOME/Movies/clip.mp4"
+    PORT=8090
+    for t in python3 ffmpeg; do command -v "$t" > /dev/null || echo "MISSING: $t"; done
+    [ -f "$CLIP" ] || echo "MISSING: $CLIP"
+
+1. Peers. `status` on One prints `unicast: 1 peer (live video fan-out):
+   Two@<ip>`, and on Two `... One@<ip>`. `media status` on both: `off`,
+   ring 0/16.
+2. File cast, the screen behind it. Put One on `screen clock`, Two on
+   `pattern walker`. On the laptop:
+
+       python3 tools/whmcast.py --host "$ONE" --file "$CLIP" --fps 10
+
+   PASS: both panels leave their screen within ~0.5 s and show the clip
+   across the bezel; filmed and frame-stepped, every change of picture
+   happens on the same camera frame on both (at 240 fps one camera frame
+   is 4 ms; a grid line is 16.7 ms). whmcast ends `exit 0` (`echo $?`).
+   On Two, `media status`: `frames ... shown` within a few of One's,
+   drops `late 0 full 0 mismatch 0`; a non-zero `shape` or `sender`
+   means a stray sender - note it. ~3 s after the clip ends, One is back
+   on clock and Two on the walker.
+3. `media stop` on Two in the middle of a second cast: Two returns to its
+   screen at once and stays there; One keeps playing. After the cast,
+   a third one engages Two again.
+4. The panel's page, plain http. Open `http://$ONE/live` in a desktop
+   browser. PASS: the orange line says screen share and camera need a
+   secure context and names `whmcast.py --serve`; both buttons are
+   greyed; the video-file button casts to both panels.
+5. Screen share and camera. On the laptop:
+
+       python3 tools/whmcast.py --host "$ONE" --serve "$PORT"
+
+   Open `http://localhost:8090/live` (the port above). Share screen
+   30 s, then Camera 30 s. PASS: both panels in step as in 2; the
+   status line counts frames; Ctrl-C ends the forwarder.
+6. Refusals show. In that page set W to 600: it snaps to 512. From a
+   second computer (another IP address - one client is one address)
+   cast to `$ONE` while the first is casting: its page shows `REFUSED
+   HTTP 409: another client is casting ...` and keeps it on the red
+   line until the first stops for 3 s.
+7. Upload. On One's console: `fleet media recv 300`. On the laptop:
+
+       python3 tools/whmconv.py "$CLIP" /tmp/clip.whm --size 128x64 --fps 12
+       python3 tools/whmcast.py --host "$ONE,$TWO" --upload /tmp/clip.whm
+
+   PASS: `201` from both; `media list` shows `clip.whm` on both. Then
+   `media recv 0` on both (or wait 300 s) and the same upload prints 403
+   with "open the window first".
+8. Fleet play. On the anchor: `fleet media play clip.whm`. PASS: both
+   print the same `downbeat in` slot (`media: ... downbeat in N ms`),
+   stay on their screens until then, start on the same camera frame
+   and end together, back on their screens. `media play clip.whm loop`
+   on One, then `media stop`: back on its screen.
+9. Router reboot during a cast (optional): both print `show clock
+   jumped back - media stopped`, return to their screens, and the next
+   frames of the still-running cast show again in step.
+10. With a phone joined to the AP in power save (DTIM buffering on),
+    repeat 2. PASS: as before - video goes unicast; fleet commands still
+    land on their deadline.
+
+Record: the whmcast exit codes, `media status` from both panels after
+2 and 8, and the camera clips.
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

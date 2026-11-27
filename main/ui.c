@@ -2394,7 +2394,7 @@ uint32_t whm_ui_walk_send(uint8_t act, float arg)
     /* a fleet line runs on every unit at one deadline: stamp from THAT
        (each unit runs it 0-10 ms late, on its own poll - stamping from
        each one's clock split 'fleet walk speed' across a step: R1) */
-    int64_t at = whm_sync_exec_deadline();
+    int64_t at = whm_sync_exec_at();
     bool every = false;
     if (at > 0) {
         char org[16];
@@ -3489,7 +3489,7 @@ void whm_ui_fw_sparkle(int secs)
        0.74.2 (a fleet line starts it at its deadline on every unit) -
        and DRAWN: until 0.74.1 its particles were stepped every frame
        and never rendered outside a show. */
-    int64_t at = whm_sync_exec_deadline();
+    int64_t at = whm_sync_exec_at();
     if (at <= 0) {
         at = whm_wifi_tsf_now();
         if (at <= 0) at = esp_timer_get_time();
@@ -5658,12 +5658,15 @@ bool whm_ui_pattern_active(const char **name)
     return act;
 }
 
-uint8_t whm_ui_strip_idx(void) { return s_w_idx; }
+/* the strip index from NVS before anyone crops by it (0.74.1, #12: media
+   cropped every panel at column 0 until some other screen loaded it) */
+uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }
 
+/* through the pattern-hold path, which saves the screen to return to
+   (B-12: this used to set the pattern alone, invisible from screens) */
 void whm_ui_pattern_media(void)
 {
-    s_pattern = P_MEDIA;
-    /* mode set via console path */
+    (void)whm_ui_pattern_set("media");
 }
 
 void whm_ui_pattern_off(void)
@@ -7738,6 +7741,11 @@ void whm_ui_task(void *arg)
             }
         }
 
+        /* media requests and live arrivals are APPLIED here, by the one
+           task that draws (0.74.1): it engages the media pattern and
+           returns to the saved screen when the file ends or the lane
+           idles */
+        if (s_mode != M_BOOT) whm_media_poll();
         ui_mode_t mode = s_mode;
         if (s_sas.active) {            /* SAS pairing takes the
                                           stage (and the button) */
@@ -7862,8 +7870,9 @@ void whm_ui_task(void *arg)
             }
             if (p == P_MEDIA) {
                 int64_t tf = ui_frame_wait_div(1);
-                whm_media_tick(tf);
+                whm_media_tick(tf);          /* redraws its frame EVERY line */
                 ui_present(tf);
+                whm_media_after_present();   /* SD reads after the flip */
                 continue;
             }
             if (p == P_WANDER || p == P_WALKER) {

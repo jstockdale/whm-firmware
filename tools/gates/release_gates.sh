@@ -9,7 +9,14 @@
 SP=${SP:-$(mktemp -d)}            # scratch for harness output
 R=0
 need() { command -v "$1" > /dev/null 2>&1 || { echo "MISSING dependency: $1"; R=2; }; }
-for d in python3 strings sha256sum cc sh grep git ffmpeg; do need "$d"; done
+for d in python3 strings sha256sum cc ld nm objcopy sh grep git ffmpeg; do need "$d"; done
+# the page and tool tests need Playwright + Pillow; inside an exported IDF
+# shell 'python3' is IDF's venv, so take the first interpreter that has them
+PYW=""
+for p in python3 /usr/local/bin/python3 /usr/bin/python3; do
+    "$p" -c "import playwright.sync_api, PIL" 2> /dev/null && { PYW=$p; break; }
+done
+[ -n "$PYW" ] || { echo "MISSING dependency: a python3 with playwright + Pillow (pip install playwright pillow; a Chromium for Playwright)"; R=2; }
 [ -f version.txt ] && [ -f main/sync.c ] || { echo "run from the repo root"; R=2; }
 [ -f build/whm_bringup.bin ] || { echo "no build/whm_bringup.bin - build first"; R=2; }
 if [ "$R" = 2 ]; then echo "GATES: NOT RUN (dependencies)"; exit 2; fi
@@ -18,6 +25,40 @@ g() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; R=1; fi; }
 
 g "version $V in binary (version.txt sole source)" \
   '[ "$(strings build/whm_bringup.bin | grep -c "^$V\$")" -ge 1 ]'
+
+# ---- 0.74.1: the video path, end to end (the video review's 19 findings) --
+# behavioural - each run against 0.74.0 (d78c73d) and failed there:
+g "VIDEO: real panels draw every live frame on its due grid line (2-3 panels, LAN/DTIM/loss), .whm, routing, upload, peers, hostile, races, ASan" \
+  'sh tools/video/run_video_harness.sh main > "$SP/video.txt" 2>&1'
+g "VIDEO PAGE: plain http says why and points at --serve; on localhost camera + screen reach the panel" \
+  '"$PYW" -I tools/video/browser_test.py > "$SP/page.txt" 2>&1'
+g "VIDEO TOOLS: whmcast stops on a refusal, paces, clamps, uploads; whmconv keeps GIF timing" \
+  '"$PYW" -I tools/video/tools_test.py > "$SP/tools.txt" 2>&1'
+# structural - the cure is present where the behaviour lives, and the
+# harness's UI loop is held to ui.c's own media lines:
+g "UI: media applied at the loop head; tick, flip, then SD work - as the harness runs it" 'python3 -I - <<PY
+import sys
+s = open("main/ui.c").read()
+f = s[s.index("void whm_ui_task(void *arg)"):]
+poll = "if (s_mode != M_BOOT) whm_media_poll();"
+b = f[f.index("if (p == P_MEDIA) {"):]
+b = b[:b.index("continue;")]
+seq = ["ui_frame_wait_div(1);", "whm_media_tick(tf);", "ui_present(tf);", "whm_media_after_present();"]
+pos = [b.index(x) for x in seq]
+h = open("tools/video/vx_ui.c").read()
+ok = (f.index(poll) < f.index("ui_mode_t mode = s_mode;") and pos == sorted(pos)
+      and poll in h and all(x in h for x in seq))
+sys.exit(0 if ok else 1)
+PY'
+g "B-5/SEAL: whole-MTU static rx buffer; type 15 sealed and size-exact at the door" \
+  'grep -q "static uint8_t rbuf\[1536\];" main/sync.c && grep -q "seal_rx(rbuf, n, base, \"live\")" main/sync.c && grep -q "(n != base && n != base + 16)) {" main/sync.c && grep -q "int n = seal_tx(ob, (int)sizeof(\*f) + pl);" main/sync.c'
+g "UNICAST: peers learned from announces; type 15 fans out to them" \
+  'grep -q "upeer_note(p.name, from.sin_addr.s_addr);" main/sync.c && grep -q "int np = whm_sync_upeers(pe, PEER_MAX), nd = np;" main/sync.c'
+g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
+  'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
+g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; uploads only in the window" \
+  'grep -q "int64_t base = whm_sync_exec_at();" main/whm_media.c && grep -q "return whm_media_cmd(argc, argv);" main/console.c && grep -q "strcasecmp(dot, \".whm\") != 0)) continue;" main/http_svc.c && grep -q "if (!whm_http_upload_open(NULL))" main/http_svc.c'
+# ---- end 0.74.1 -----------------------------------------------------------
 
 # ---- 0.74.0: the walker in lockstep (Round F1) -------------------------
 # behavioural - run against 0.73.3 and failed there:

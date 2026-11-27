@@ -1,249 +1,1012 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (c) 2026 John Stockdale (jstockdale@gmail.com)
  *
- * whm_media.c - P1: the .whm container player + the LIVE lane.
+ * whm_media.c - the .whm container player + the LIVE lane (docs/MEDIA.md).
  *
- * CONTAINER (docs/MEDIA.md): 32B header { "WHMV", ver u8, flags u8,
- * w u16, h u16, fps_q8 u16, nframes u32, loop u32, rsv[14] }, then
- * per frame: { size u32, payload = RGB888 row-RLE }. RLE: each row is
- * runs of [len u8 (1..255), r, g, b] until the row's w pixels are
- * emitted; frames are independent (any frame is a seek point).
+ * CONTAINER: 32 B header { "WHMV", ver u8 (=1), flags u8 (=0), w u16,
+ * h u16, fps_q8 u16, nframes u32, loop u32, rsv[12] }, little-endian,
+ * then per frame { size u32, payload = RGB888 row-RLE }. RLE: each row is
+ * runs of [len u8 (1..255), r, g, b] that end exactly at the row's w
+ * pixels; frames are independent (every frame is a seek point). Every
+ * count and size is checked against the file's own size, in arithmetic
+ * that cannot wrap (0.74.1: a crafted header overflowed the heap).
  *
- * CLOCK: frame index is pure f(TSF): fi = (tsf-start)*fps/1e6, the
- * same physics that locked the walker and the music. A fleet-wide
- * file (w > 64) is cropped per node at x = strip_idx*64: the movie
- * spans the bezel because the format never knew the bezel existed.
+ * CLOCK: frame index is pure f(TSF): fi = (tf - start) * fps / 1e6, on
+ * the grid line the UI task is drawing. A fleet-wide file (w > 64) is
+ * cropped per node at x = strip_idx * 64.
  *
- * LIVE: type-15 fragments reassemble into a 3-slot PSRAM ring keyed
- * by seq; each carries pts_ms. The first frame anchors pts->tsf
- * (due0 = arrival + LATENCY_US), after which every frame schedules
- * at due0 + (pts-pts0)*1000 - identical arithmetic on every node,
- * so live video hits both panels at the same TSF instant. Loss
- * drops a frame and holds the last: live semantics. */
+ * LIVE: the ingest panel (HTTP) stamps every frame with an absolute due
+ * TSF and fans it out as type-15 fragments (sync.c); followers reassemble
+ * into a PSRAM ring; every panel, the ingest one included, shows a frame
+ * on the first grid line at or after its due - the same line everywhere,
+ * because the due is ONE number carried by every fragment. A frame that
+ * misses its due is dropped, never shown late; the panel keeps the last
+ * frame it had.
+ *
+ * ONE OWNER: see whm_media.h. Producers touch only the ring's slot
+ * metadata under s_mux and copy payload into slots they have claimed; the
+ * UI task allocates and frees the ring, owns the file and the decoded
+ * frame, and redraws that frame on EVERY grid line, so both HUB75
+ * buffers always carry it (the UI flips every line; the driver swaps
+ * buffers without copying - 0.74.0 flickered against the stale one).
+ */
 #include "whm_media.h"
 #include "display_hal.h"
 #include "wifi_tsf.h"
 #include "ui.h"
+#include "sync.h"
+#include "http_svc.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
+#include <sys/stat.h>
 
 static const char *TAG = "whm_media";
-#define LATENCY_US 150000LL
 
+#define GRID_US       16667LL        /* the UI's 60 fps grid (ui.c FRAME_US) */
+#define MEDIA_DIR     "/sdcard/media"
+#define IDX_AT_OPEN   16             /* .whm frames indexed when opened */
+#define IDX_PER_DRAW  8              /* ...on a grid line that needs one */
+#define IDX_PER_IDLE  4              /* ...after the flip, ahead of need */
+#define LIVE_JITTER_US 150000LL      /* sender lateness/earliness tolerated
+                                        before the ingest re-anchors */
+#define ENGAGE_LEAD_US 150000LL      /* put the pattern up this long before
+                                        the first frame (> the 100 ms poll
+                                        of a static pattern + a grid line) */
+
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+#define LOCK()   portENTER_CRITICAL(&s_mux)
+#define UNLOCK() portEXIT_CRITICAL(&s_mux)
+
+/* ------------------------------------------------------------ requests */
+enum { RQ_NONE, RQ_PLAY, RQ_STOP, RQ_LIVE };
+static struct { uint8_t op; int8_t loop; char name[64]; int64_t start; } s_rq;
+static uint32_t s_rq_posted, s_rq_taken;          /* under s_mux */
+
+static void post(uint8_t op, const char *name, int64_t start, int loop)
+{
+    LOCK();
+    s_rq.op = op;
+    s_rq.loop = (int8_t)(loop < -1 ? -1 : loop > 1 ? 1 : loop);
+    s_rq.start = start;
+    s_rq.name[0] = 0;
+    if (name) strlcpy(s_rq.name, name, sizeof(s_rq.name));
+    s_rq_posted++;                                  /* latest wins */
+    UNLOCK();
+}
+
+/* ------------------------------------------------------- UI-owned state */
+enum { MS_OFF = 0, MS_FILE = 1, MS_LIVE = 2 };
+static volatile int s_state;          /* written by the UI task only */
+static const char *s_ret_pat;         /* pattern to resume, NULL = screens */
+static bool s_engaged;                /* the media pattern is up for us */
+EXT_RAM_BSS_ATTR static uint8_t s_cache[64 * 64 * 3];   /* frame on show */
+static bool s_cache_ok;
+static int64_t s_last_tsf;            /* clock-jump detection */
+
+typedef struct {
+    FILE    *f;
+    char     name[64];
+    uint16_t w, h, fps_q8;
+    uint32_t nframes;                 /* header's claim, cut on a bad size */
+    bool     loop;
+    int64_t  start;
+    uint32_t fsize, cap;              /* cap = w*h*4: the largest frame */
+    uint32_t *ofs;                    /* ofs[i]: offset of frame i's size */
+    uint32_t nidx, next_off;          /* frames indexed; frame nidx's ofs */
+    uint8_t *buf;                     /* cap bytes, frame buf_fi */
+    int32_t  buf_fi;
+    uint32_t buf_len;
+    int32_t  shown;                   /* decoded into s_cache, -1 none */
+    bool     ended, failed;
+} fp_t;
+static fp_t s_fp;                     /* the UI task's, swapped whole */
+
+/* published for 'media status' (other tasks) */
+static struct { int state; char file[64]; uint32_t fi, nframes, nidx; } s_pub;
+
+/* ----------------------------------------------------------- LIVE ring */
+enum { LS_FREE = 0, LS_FILL, LS_READY, LS_SHOW };
+typedef struct {
+    uint8_t  st, writers;             /* writers: claimed, copying */
+    uint16_t w, h;
+    uint32_t seq, total, nfrag, ngot, gen;
+    int64_t  due;
+    uint8_t  mask[(WHM_LIVE_FRAG_MAX + 7) / 8];
+} lv_slot_t;
+static lv_slot_t s_sl[WHM_LIVE_SLOTS];
+static uint8_t *s_arena;              /* SLOTS x FRAME_MAX PSRAM: any task
+                                         allocates it, only the UI frees */
+static bool s_ring_alloc;             /* a task is allocating it */
+static int64_t s_ring_fail_up;        /* last failed allocation */
+static uint32_t s_gen = 1;            /* lane generation: bumps on reset */
+static char s_from[16];               /* the sender holding the lane */
+static int64_t s_last_up;             /* uptime of its last accepted frag */
+static int64_t s_ready_up;            /* ...of its last COMPLETE frame */
+static char s_mute[16];               /* 'media stop'ped: ignored till idle */
+static int64_t s_mute_up;
+static int64_t s_arm_until;           /* 'media live' arms without a sender */
+static int64_t s_ring_up;             /* uptime the ring was last used */
+static int64_t s_shown_due;           /* UI task: due of the frame on show */
+static whm_media_stats_t s_st;        /* counters, under s_mux */
+
+/* ingest timing: the httpd task's alone */
+static struct { bool anch; int64_t due0, last_due, last_up; uint32_t pts0,
+                last_pts; } s_in;
+
+/* --------------------------------------------------------------- names */
+bool whm_media_name_ok(const char *n)
+{
+    if (!n) return false;
+    size_t l = strlen(n);
+    if (l < 5 || l > 63 || n[0] == '.') return false;
+    for (size_t i = 0; i < l; i++) {
+        char c = n[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    const char *x = n + l - 4;
+    return strcasecmp(x, ".whm") == 0 || strcasecmp(x, ".mp3") == 0;
+}
+
+static bool is_whm(const char *n)
+{
+    size_t l = n ? strlen(n) : 0;
+    return l >= 5 && strcasecmp(n + l - 4, ".whm") == 0;
+}
+
+static bool media_path(char *out, size_t n, const char *name)
+{
+    strlcpy(out, MEDIA_DIR "/", n);
+    return strlcat(out, name, n) < n;
+}
+
+int64_t whm_media_start_slot(int64_t base)
+{
+    return (base / WHM_MEDIA_SLOT_US + 2) * WHM_MEDIA_SLOT_US;
+}
+
+/* ----------------------------------------------------------------- RLE */
+bool whm_media_rle_check(const uint8_t *p, uint32_t len, uint16_t w,
+                         uint16_t h)
+{
+    if (!p || !w || !h || w > WHM_MEDIA_MAX_W || h > WHM_MEDIA_MAX_H)
+        return false;
+    uint32_t i = 0;
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t x = 0;
+        while (x < w) {
+            if (len - i < 4 || i > len) return false;
+            uint32_t run = p[i];
+            if (!run || run > w - x) return false;
+            x += run;
+            i += 4;
+        }
+    }
+    return i == len;
+}
+
+/* decode the strip's 64 columns of one frame into dst (64x64 RGB888);
+   bounds-safe on any input: a short or malformed stream stops early */
+static void decode_crop(const uint8_t *p, uint32_t len, uint16_t w,
+                        uint16_t h, uint8_t *dst)
+{
+    memset(dst, 0, 64 * 64 * 3);
+    int32_t xoff = (int32_t)whm_ui_strip_idx() * 64;
+    uint32_t i = 0;
+    for (int32_t y = 0; y < (int32_t)h && y < 64; y++) {
+        int32_t x = 0;
+        while (x < (int32_t)w) {
+            if (len < 4 || i > len - 4) return;
+            int32_t run = p[i];
+            uint8_t r = p[i + 1], g = p[i + 2], b = p[i + 3];
+            i += 4;
+            if (!run) return;
+            int32_t x1 = x + run > (int32_t)w ? (int32_t)w : x + run;
+            int32_t a = x > xoff ? x : xoff;
+            int32_t z = x1 < xoff + 64 ? x1 : xoff + 64;
+            for (int32_t k = a; k < z; k++) {
+                uint8_t *q = dst + ((size_t)y * 64 + (size_t)(k - xoff)) * 3;
+                q[0] = r; q[1] = g; q[2] = b;
+            }
+            x = x1;
+        }
+    }
+}
+
+/* ------------------------------------------------------ the .whm file */
 typedef struct __attribute__((packed)) {
     char magic[4]; uint8_t ver, flags; uint16_t w, h, fps_q8;
     uint32_t nframes, loop; uint8_t rsv[12];
 } whmv_hdr_t;
 _Static_assert(sizeof(whmv_hdr_t) == 32, "whmv header");
 
-static FILE *s_f;
-static whmv_hdr_t s_h;
-static uint32_t *s_ofs;                  /* PSRAM frame offsets */
-static int64_t s_start;
-static int32_t s_last_fi = -1;
-static bool s_loop;
-static uint8_t *s_buf;                   /* PSRAM frame payload */
-static uint32_t s_buf_cap;
-
-/* ---- LIVE ring ---- */
-#define LV_SLOTS 3
-#define LV_CAP   16384
-static struct {
-    uint16_t seq, w, h;
-    uint32_t pts, len, got;
-    uint8_t frag_n, mask;
-    int64_t due;
-    uint8_t *buf;
-} s_lv[LV_SLOTS];
-static bool s_live;
-static int64_t s_lv_due0; static uint32_t s_lv_pts0; static bool s_lv_anch;
-static uint16_t s_lv_shown_seq = 0xffff;
-
-static void media_close(void)
+static void fp_close(fp_t *p)
 {
-    if (s_f) { fclose(s_f); s_f = NULL; }
-    if (s_ofs) { free(s_ofs); s_ofs = NULL; }
-    s_last_fi = -1;
+    if (p->f) fclose(p->f);
+    free(p->ofs);
+    free(p->buf);
+    memset(p, 0, sizeof(*p));
+    p->buf_fi = -1;
+    p->shown = -1;
 }
 
-static void rle_blit(const uint8_t *p, uint32_t len, uint16_t w,
-                     uint16_t h)
+/* index frames until frame 'upto' is known or 'budget' size words are
+   read; a size that does not fit the file ends the movie there */
+static void fp_index(fp_t *p, uint32_t upto, int budget)
 {
-    int xoff = (int)whm_ui_strip_idx() * 64;
-    uint32_t i = 0;
-    for (int y = 0; y < h && y < 64; y++) {
-        int x = 0;
-        while (x < w) {
-            if (i + 4 > len) return;
-            uint8_t run = p[i], r = p[i+1], g = p[i+2], b = p[i+3];
-            i += 4;
-            if (!run) return;
-            for (int k = 0; k < run && x < w; k++, x++) {
-                int sx = x - xoff;
-                if (sx >= 0 && sx < 64)
-                    whm_display_set_pixel(sx, y, r, g, b);
+    while (p->nidx < p->nframes && p->nidx <= upto && budget-- > 0) {
+        uint32_t off = p->next_off, sz = 0;
+        bool ok = p->fsize >= 4 && off <= p->fsize - 4 &&
+                  fseek(p->f, (long)off, SEEK_SET) == 0 &&
+                  fread(&sz, 1, 4, p->f) == 4;
+        ok = ok && sz >= 4 && (sz & 3) == 0 && sz <= p->cap &&
+             sz <= p->fsize - off - 4;
+        if (!ok) {
+            printf("media: '%s' frame %lu has no valid size - the movie "
+                   "ends at %lu frames\n", p->name,
+                   (unsigned long)p->nidx, (unsigned long)p->nidx);
+            p->nframes = p->nidx;
+            if (!p->nidx) p->failed = true;
+            return;
+        }
+        p->ofs[p->nidx++] = off;
+        p->next_off = off + 4 + sz;
+    }
+}
+
+static bool fp_read(fp_t *p, uint32_t fi)
+{
+    if (fi >= p->nidx) return false;
+    uint32_t end = fi + 1 < p->nidx ? p->ofs[fi + 1] : p->next_off;
+    uint32_t sz = end - p->ofs[fi] - 4;
+    if (fseek(p->f, (long)(p->ofs[fi] + 4), SEEK_SET) != 0 ||
+        fread(p->buf, 1, sz, p->f) != sz) {
+        printf("media: '%s' read error at frame %lu - stopped\n", p->name,
+               (unsigned long)fi);
+        p->failed = true;
+        return false;
+    }
+    p->buf_fi = (int32_t)fi;
+    p->buf_len = sz;
+    return true;
+}
+
+static bool fp_open(fp_t *p, const char *name, int64_t start, int loop_ovr)
+{
+    memset(p, 0, sizeof(*p));
+    p->buf_fi = -1;
+    p->shown = -1;
+    char path[96];
+    if (!media_path(path, sizeof(path), name)) return false;
+    strlcpy(p->name, name, sizeof(p->name));
+    p->f = fopen(path, "rb");
+    if (!p->f) { printf("media: no %s\n", path); return false; }
+    whmv_hdr_t h;
+    long sz = -1;
+    if (fseek(p->f, 0, SEEK_END) == 0) sz = ftell(p->f);
+    const char *why = NULL;
+    if (sz < 0 || (unsigned long)sz > 0xFFFFFFFFul) why = "size unknown";
+    else if (fseek(p->f, 0, SEEK_SET) != 0 ||
+             fread(&h, 1, sizeof(h), p->f) != sizeof(h)) why = "short header";
+    else if (memcmp(h.magic, "WHMV", 4)) why = "not a .whm (magic)";
+    else if (h.ver != 1) why = "unsupported version (want 1)";
+    else if (!h.w || h.w > WHM_MEDIA_MAX_W || !h.h || h.h > WHM_MEDIA_MAX_H)
+        why = "size outside 1..512 x 1..64";
+    else if (!h.fps_q8 || h.fps_q8 > 60 * 256) why = "fps outside 0..60";
+    else if (!h.nframes || h.nframes > WHM_MEDIA_NFRAMES_MAX)
+        why = "frame count outside 1..262144";
+    else if (h.nframes > ((uint32_t)sz - 32u) / 8u)
+        why = "more frames than the file can hold";
+    if (why) {
+        printf("media: '%s': %s\n", name, why);
+        fp_close(p);
+        return false;
+    }
+    p->fsize = (uint32_t)sz;
+    p->w = h.w; p->h = h.h; p->fps_q8 = h.fps_q8;
+    p->nframes = h.nframes;
+    p->cap = (uint32_t)h.w * h.h * 4u;
+    p->loop = loop_ovr >= 0 ? loop_ovr != 0 : h.loop != 0;
+    p->start = start;
+    p->next_off = 32;
+    p->ofs = heap_caps_malloc((size_t)h.nframes * 4u, MALLOC_CAP_SPIRAM);
+    p->buf = heap_caps_malloc(p->cap, MALLOC_CAP_SPIRAM);
+    if (!p->ofs || !p->buf) {
+        printf("media: '%s': no PSRAM for %lu frames\n", name,
+               (unsigned long)h.nframes);
+        fp_close(p);
+        return false;
+    }
+    fp_index(p, IDX_AT_OPEN - 1, IDX_AT_OPEN);
+    if (p->failed) { fp_close(p); return false; }
+    return true;
+}
+
+/* the frame due at grid line tf, or -1 before the downbeat; sets ended */
+static int64_t fp_due_frame(fp_t *p, int64_t tf)
+{
+    if (tf < p->start) return -1;
+    int64_t fi = (tf - p->start) * (int64_t)p->fps_q8 / (256LL * 1000000LL);
+    if (fi >= (int64_t)p->nframes) {
+        if (!p->loop || !p->nframes) { p->ended = true; return -1; }
+        fi %= p->nframes;
+    }
+    return fi;
+}
+
+static void file_draw(int64_t tf)
+{
+    fp_t *p = &s_fp;
+    if (!p->f || p->ended || p->failed) return;
+    int64_t fi = fp_due_frame(p, tf);
+    if (fi < 0) {                          /* before the downbeat: black */
+        if (!p->ended) s_cache_ok = false;
+        return;
+    }
+    if ((int32_t)fi == p->shown) return;   /* s_cache already holds it */
+    if ((uint32_t)fi >= p->nidx) {
+        fp_index(p, (uint32_t)fi, IDX_PER_DRAW);
+        fi = fp_due_frame(p, tf);           /* the index may cut nframes */
+        if (fi < 0 || (uint32_t)fi >= p->nidx) return;   /* hold: catching up */
+    }
+    if (p->buf_fi != (int32_t)fi && !fp_read(p, (uint32_t)fi)) return;
+    decode_crop(p->buf, p->buf_len, p->w, p->h, s_cache);
+    s_cache_ok = true;
+    p->shown = (int32_t)fi;
+}
+
+/* after the flip: read the next frame (or index ahead) so that the grid
+   line it falls due on draws from RAM, not from the card */
+void whm_media_after_present(void)
+{
+    fp_t *p = &s_fp;
+    if (s_state != MS_FILE || !p->f || p->ended || p->failed) return;
+    int64_t t = whm_wifi_tsf_now();
+    int64_t nx = fp_due_frame(p, t + GRID_US);
+    if (p->ended) { p->ended = false; return; }  /* the draw decides */
+    if (nx < 0) nx = 0;
+    if ((int32_t)nx == p->shown) {
+        nx++;
+        if (nx >= (int64_t)p->nframes) { if (!p->loop) return; nx = 0; }
+    }
+    if ((uint32_t)nx < p->nidx) {
+        if (p->buf_fi != (int32_t)nx) fp_read(p, (uint32_t)nx);
+    } else {
+        fp_index(p, (uint32_t)nx, IDX_PER_IDLE);
+    }
+}
+
+/* ------------------------------------------------------------ LIVE ring */
+static void st_drop(int rc)
+{
+    if (rc < 0 && -rc < (int)(sizeof(s_st.drop) / sizeof(s_st.drop[0])))
+        s_st.drop[-rc]++;
+}
+
+static bool lv_shape(uint16_t w, uint16_t h, uint32_t total, uint32_t fn,
+                     uint32_t fi0, uint32_t nf, uint32_t dlen)
+{
+    if (!w || w > WHM_MEDIA_MAX_W || !h || h > WHM_MEDIA_MAX_H) return false;
+    if (!total || total > (uint32_t)w * h * 4u) return false;
+    if (fn != (total + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY) return false;
+    if (!nf || fi0 >= fn || nf > fn - fi0) return false;
+    uint32_t end = fi0 + nf == fn ? total : (fi0 + nf) * WHM_LIVE_FRAG_PAY;
+    return dlen == end - fi0 * WHM_LIVE_FRAG_PAY;
+}
+
+static int64_t grid_ceil(int64_t t) { return ((t + GRID_US - 1) / GRID_US) * GRID_US; }
+
+/* under s_mux: a slot for a new frame (never one being copied into) */
+static int pick_slot(int64_t now)
+{
+    int best = -1;
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++)
+        if (s_sl[i].st == LS_FREE && !s_sl[i].writers) return i;
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++) {    /* past due, incomplete */
+        lv_slot_t *s = &s_sl[i];
+        if (!s->writers && s->st != LS_SHOW && (s->gen != s_gen ||
+            (s->st == LS_FILL && grid_ceil(s->due) < now))) return i;
+    }
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++) {    /* complete, never drawn */
+        lv_slot_t *s = &s_sl[i];
+        if (!s->writers && s->st == LS_READY &&
+            s->due + 3 * GRID_US < now) return i;
+    }
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++) {    /* oldest incomplete */
+        lv_slot_t *s = &s_sl[i];
+        if (!s->writers && s->st == LS_FILL &&
+            (best < 0 || s->due < s_sl[best].due)) best = i;
+    }
+    return best;
+}
+
+/* any task: the ring, allocated on first need, so a follower keeps the
+   first frame of a stream. Only the UI task frees it (after a long idle,
+   with nobody copying in). */
+static bool ring_ensure(void)
+{
+    int64_t up = esp_timer_get_time();
+    LOCK();
+    bool have = s_arena != NULL;
+    bool mine = !have && !s_ring_alloc &&
+                (!s_ring_fail_up || up - s_ring_fail_up > 1000000LL);
+    if (mine) s_ring_alloc = true;
+    UNLOCK();
+    if (!mine) return have;
+    uint8_t *a = heap_caps_malloc((size_t)WHM_LIVE_SLOTS *
+                                  WHM_MEDIA_FRAME_MAX, MALLOC_CAP_SPIRAM);
+    LOCK();
+    s_arena = a;
+    s_ring_alloc = false;
+    s_ring_up = up;
+    s_ring_fail_up = a ? 0 : up;
+    UNLOCK();
+    if (a) ESP_LOGI(TAG, "live ring: %d slots x %d KB PSRAM", WHM_LIVE_SLOTS,
+                    WHM_MEDIA_FRAME_MAX / 1024);
+    else printf("media: no PSRAM for the live ring (%u KB) - live frames "
+                "refused\n", (unsigned)(WHM_LIVE_SLOTS *
+                                         (WHM_MEDIA_FRAME_MAX / 1024)));
+    return a != NULL;
+}
+
+/* fragments [fi0, fi0+nf) of frame (from, seq), contiguous in data */
+static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
+                  uint32_t fn, uint16_t w, uint16_t h, uint32_t total,
+                  int64_t due, const uint8_t *data, uint32_t dlen)
+{
+    int64_t now = whm_wifi_tsf_now();
+    int rc = WHM_LV_OK;
+    if (now <= 0) rc = WHM_LV_E_CLOCK;
+    else if (!lv_shape(w, h, total, fn, fi0, nf, dlen)) rc = WHM_LV_E_SHAPE;
+    else if (grid_ceil(due) < now) rc = WHM_LV_E_LATE;
+    else if (due > now + WHM_LIVE_AHEAD_MS * 1000LL) rc = WHM_LV_E_AHEAD;
+    if (rc) { LOCK(); st_drop(rc); UNLOCK(); return rc; }
+    ring_ensure();
+    int64_t up = esp_timer_get_time();
+    int si = -1;
+    uint32_t gen = 0;
+    LOCK();
+    do {
+        if (!s_arena) { rc = WHM_LV_E_NORING; break; }
+        if (s_mute[0] && !strncmp(s_mute, from, 16)) {
+            if (up - s_mute_up < WHM_LIVE_IDLE_MS * 1000LL) {
+                s_mute_up = up;
+                rc = WHM_LV_E_MUTED;
+                break;
             }
+            s_mute[0] = 0;
+        }
+        if (strncmp(s_from, from, 16)) {
+            if (s_from[0] && up - s_last_up < WHM_LIVE_IDLE_MS * 1000LL) {
+                rc = WHM_LV_E_SENDER;
+                break;
+            }
+            strlcpy(s_from, from, sizeof(s_from));   /* the lane changes */
+            s_gen++;                                 /* hands: old frames go */
+        }
+        gen = s_gen;
+        for (int i = 0; i < WHM_LIVE_SLOTS; i++) {
+            lv_slot_t *s = &s_sl[i];
+            if (s->st == LS_FREE || s->gen != gen || s->seq != seq) continue;
+            bool same = s->w == w && s->h == h && s->total == total &&
+                        s->due == due && s->nfrag == fn;
+            if (!same && s->st == LS_FILL && !s->writers) {
+                s->st = LS_FREE;          /* a stale partial of an older */
+                break;                    /* frame that had this seq */
+            }
+            if (!same) rc = WHM_LV_E_MISMATCH;
+            else if (s->st != LS_FILL) rc = WHM_LV_E_DUP;
+            si = i;
+            break;
+        }
+        if (rc) break;
+        if (si < 0) {
+            si = pick_slot(now);
+            if (si < 0) { rc = WHM_LV_E_FULL; break; }
+            lv_slot_t *s = &s_sl[si];
+            s->st = LS_FILL; s->w = w; s->h = h; s->seq = seq;
+            s->total = total; s->nfrag = fn; s->ngot = 0; s->due = due;
+            s->gen = gen;
+            memset(s->mask, 0, sizeof(s->mask));
+        }
+        lv_slot_t *s = &s_sl[si];
+        for (uint32_t k = fi0; k < fi0 + nf; k++)
+            if (s->mask[k >> 3] & (1u << (k & 7))) { rc = WHM_LV_E_DUP; break; }
+        if (rc) break;
+        for (uint32_t k = fi0; k < fi0 + nf; k++)
+            s->mask[k >> 3] |= (uint8_t)(1u << (k & 7));
+        s->writers++;
+        s_last_up = up;
+        s_ring_up = up;
+        s_st.lead_ms = (int32_t)((due - now) / 1000);
+    } while (0);
+    if (rc) { st_drop(rc); UNLOCK(); return rc; }
+    uint8_t *dst = s_arena + (size_t)si * WHM_MEDIA_FRAME_MAX +
+                   (size_t)fi0 * WHM_LIVE_FRAG_PAY;
+    UNLOCK();
+    memcpy(dst, data, dlen);                 /* outside the lock: claimed */
+    LOCK();
+    lv_slot_t *s = &s_sl[si];
+    s->writers--;
+    if (s->gen != gen || s->st != LS_FILL) {   /* the lane reset under us */
+        if (!s->writers) s->st = LS_FREE;
+        UNLOCK();
+        return WHM_LV_E_DUP;
+    }
+    s->ngot += nf;
+    s_st.frag_ok += nf;
+    if (s->ngot == s->nfrag) {
+        if (grid_ceil(s->due) < whm_wifi_tsf_now()) {
+            s->st = LS_FREE;
+            rc = WHM_LV_E_LATE;
+            st_drop(rc);
+        } else {
+            s->st = LS_READY;
+            s_st.frames_ready++;
+            s_ready_up = esp_timer_get_time();
+            rc = WHM_LV_COMPLETE;
         }
     }
+    UNLOCK();
+    return rc;
 }
 
-esp_err_t whm_media_play(const char *path, int64_t start_tsf,
-                         int loop_ovr)
+int whm_media_live_frag(const char *from, uint32_t seq, uint8_t fi,
+                        uint8_t fn, uint16_t w, uint16_t h, uint32_t total,
+                        int64_t due, const uint8_t *pl, uint16_t plen)
 {
-    media_close(); s_live = false;
-    char full[96];
-    snprintf(full, sizeof(full), "/sdcard/media/%s", path);
-    s_f = fopen(full, "rb");
-    if (!s_f) { printf("media: no %s\n", full); return ESP_FAIL; }
-    if (fread(&s_h, 1, 32, s_f) != 32 ||
-        memcmp(s_h.magic, "WHMV", 4)) {
-        printf("media: bad header\n"); media_close();
-        return ESP_FAIL;
-    }
-    s_ofs = heap_caps_malloc(s_h.nframes * 4, MALLOC_CAP_SPIRAM);
-    if (!s_ofs) { media_close(); return ESP_ERR_NO_MEM; }
-    uint32_t off = 32;
-    for (uint32_t i = 0; i < s_h.nframes; i++) {
-        uint32_t sz;
-        fseek(s_f, off, SEEK_SET);
-        if (fread(&sz, 1, 4, s_f) != 4) { s_h.nframes = i; break; }
-        s_ofs[i] = off + 4;
-        off += 4 + sz;
-        if (sz > s_buf_cap) s_buf_cap = sz;
-    }
-    if (!s_buf || 1) {
-        free(s_buf);
-        s_buf = heap_caps_malloc(s_buf_cap + 16, MALLOC_CAP_SPIRAM);
-    }
-    s_loop = loop_ovr >= 0 ? loop_ovr : (s_h.loop != 0);
-    s_start = start_tsf;
-    printf("media: '%s' %ux%u @%.1ffps, %lu frames%s, downbeat in "
-           "%lldms\n", path, s_h.w, s_h.h, s_h.fps_q8 / 256.0,
-           (unsigned long)s_h.nframes, s_loop ? " loop" : "",
-           (long long)((start_tsf - whm_wifi_tsf_now()) / 1000));
-    return ESP_OK;
+    char f16[16];
+    strlcpy(f16, from ? from : "", sizeof(f16));
+    if (!f16[0] || !pl) return WHM_LV_E_SHAPE;
+    return lv_put(f16, seq, fi, 1, fn, w, h, total, due, pl, plen);
 }
 
-void whm_media_stop(void) { media_close(); s_live = false; }
-bool whm_media_active(void) { return s_f != NULL || s_live; }
-
-void whm_media_live_begin(void)
+int whm_media_live_local(uint32_t seq, uint16_t w, uint16_t h, int64_t due,
+                         const uint8_t *rle, uint32_t len)
 {
-    media_close();
-    for (int i = 0; i < LV_SLOTS; i++) {
-        if (!s_lv[i].buf)
-            s_lv[i].buf = heap_caps_malloc(LV_CAP, MALLOC_CAP_SPIRAM);
-        s_lv[i].seq = 0xffff;
-    }
-    s_lv_anch = false; s_lv_shown_seq = 0xffff;
-    s_live = true;
-    ESP_LOGI(TAG, "LIVE lane open (pts->tsf anchors on first frame)");
+    if (!rle || !len || len > WHM_MEDIA_FRAME_MAX) return WHM_LV_E_SHAPE;
+    uint32_t fn = (len + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY;
+    return lv_put(whm_sync_node_name(), seq, 0, fn, fn, w, h, len, due,
+                  rle, len);
 }
 
-static void lv_map(uint32_t pts, int64_t rx_tsf)
-{
-    if (!s_lv_anch) {
-        s_lv_anch = true; s_lv_pts0 = pts;
-        s_lv_due0 = rx_tsf + LATENCY_US;
-    }
-}
+bool whm_media_live_ready(void) { return ring_ensure(); }
 
-void whm_media_live_rx(uint16_t seq, uint8_t fi, uint8_t fn,
-                       uint16_t w, uint16_t h, uint32_t pts,
-                       const uint8_t *pl, uint16_t plen,
-                       int64_t rx_tsf)
+int64_t whm_media_live_stamp(uint32_t pts)
 {
-    if (!s_live) whm_media_live_begin();
-    lv_map(pts, rx_tsf);
-    int sl = seq % LV_SLOTS;
-    if (s_lv[sl].seq != seq) {
-        s_lv[sl].seq = seq; s_lv[sl].w = w; s_lv[sl].h = h;
-        s_lv[sl].pts = pts; s_lv[sl].len = 0; s_lv[sl].got = 0;
-        s_lv[sl].frag_n = fn; s_lv[sl].mask = 0;
-        s_lv[sl].due = s_lv_due0 +
-            (int64_t)(pts - s_lv_pts0) * 1000LL;
-    }
-    uint32_t at = (uint32_t)fi * 1100u;
-    if (at + plen <= LV_CAP && !(s_lv[sl].mask & (1u << fi))) {
-        memcpy(s_lv[sl].buf + at, pl, plen);
-        s_lv[sl].mask |= 1u << fi;
-        s_lv[sl].got++;
-        if (at + plen > s_lv[sl].len) s_lv[sl].len = at + plen;
-    }
-}
-
-void whm_media_live_local(uint16_t w, uint16_t h, uint32_t pts,
-                          const uint8_t *rle, uint32_t len)
-{
-    if (!s_live) whm_media_live_begin();
     int64_t now = whm_wifi_tsf_now();
-    lv_map(pts, now);
-    int sl = 0; static uint16_t lseq = 0x8000;
-    sl = (++lseq) % LV_SLOTS;
-    s_lv[sl].seq = lseq; s_lv[sl].w = w; s_lv[sl].h = h;
-    s_lv[sl].pts = pts;
-    s_lv[sl].len = len > LV_CAP ? LV_CAP : len;
-    memcpy(s_lv[sl].buf, rle, s_lv[sl].len);
-    s_lv[sl].frag_n = 1; s_lv[sl].mask = 1; s_lv[sl].got = 1;
-    s_lv[sl].due = s_lv_due0 + (int64_t)(pts - s_lv_pts0) * 1000LL;
+    if (now <= 0) return 0;
+    int64_t up = esp_timer_get_time();
+    const int64_t D = WHM_LIVE_DUE_MS * 1000LL;
+    bool re = !s_in.anch ||
+              up - s_in.last_up > WHM_LIVE_IDLE_MS * 1000LL ||
+              pts < s_in.last_pts ||
+              pts - s_in.last_pts > WHM_LIVE_PTS_JUMP_MS;
+    int64_t due = 0;
+    if (!re) {
+        due = s_in.due0 + (int64_t)(pts - s_in.pts0) * 1000LL;
+        if (due < now + D - LIVE_JITTER_US || due > now + D + LIVE_JITTER_US)
+            re = true;                   /* the sender fell behind or ran on */
+    }
+    if (re) {
+        int64_t d0 = now + D;
+        /* never behind the last stamp - unless that stamp is on a clock
+           that has since jumped (router reboot): then the new one rules */
+        if (s_in.anch && d0 <= s_in.last_due && s_in.last_due - d0 < 2 * D)
+            d0 = s_in.last_due + 1000;
+        s_in.anch = true;
+        s_in.due0 = d0;
+        s_in.pts0 = pts;
+        due = d0;
+        LOCK(); s_st.reanchors++; UNLOCK();
+    }
+    s_in.last_pts = pts;
+    s_in.last_up = up;
+    s_in.last_due = due;
+    return due;
+}
+
+/* UI task: the frame due ON grid line tf, if there is one. A frame whose
+   line has passed (this panel was not drawing media then) is skipped,
+   never drawn late: every panel draws a frame on its due line or not at
+   all. */
+static void live_draw(int64_t tf)
+{
+    int best = -1;
+    int64_t bd = 0;
+    LOCK();
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++) {
+        lv_slot_t *s = &s_sl[i];
+        if (s->st != LS_READY || s->gen != s_gen || s->due > tf) continue;
+        if (s->due <= s_shown_due || s->due <= tf - GRID_US) {
+            if (!s->writers) { s->st = LS_FREE; s_st.frames_skipped++; }
+            continue;
+        }
+        if (best < 0 || s->due > bd) { best = i; bd = s->due; }
+    }
+    if (best >= 0) {
+        for (int i = 0; i < WHM_LIVE_SLOTS; i++) {   /* superseded */
+            lv_slot_t *s = &s_sl[i];
+            if (i != best && s->st == LS_READY && s->gen == s_gen &&
+                s->due <= bd && !s->writers) {
+                s->st = LS_FREE;
+                s_st.frames_skipped++;
+            }
+        }
+        s_sl[best].st = LS_SHOW;
+    }
+    UNLOCK();
+    if (best < 0) return;
+    lv_slot_t *s = &s_sl[best];
+    decode_crop(s_arena + (size_t)best * WHM_MEDIA_FRAME_MAX, s->total, s->w,
+                s->h, s_cache);
+    s_cache_ok = true;
+    s_shown_due = bd;
+    LOCK();
+    s->st = LS_FREE;
+    s_st.frames_shown++;
+    UNLOCK();
+}
+
+/* UI task: is there something to show within ENGAGE_LEAD_US? */
+static bool due_soon(int64_t t)
+{
+    if (s_state == MS_FILE) return t >= s_fp.start - ENGAGE_LEAD_US;
+    if (s_arm_until) return true;                 /* 'media live': now */
+    bool soon = false;
+    LOCK();
+    for (int i = 0; i < WHM_LIVE_SLOTS && !soon; i++)
+        soon = s_sl[i].st == LS_READY && s_sl[i].gen == s_gen &&
+               s_sl[i].due <= t + ENGAGE_LEAD_US;
+    UNLOCK();
+    return soon;
+}
+
+/* UI task: forget the lane; mute = ignore its sender until it idles */
+static void lane_close(bool mute)
+{
+    int64_t up = esp_timer_get_time();
+    LOCK();
+    if (mute && s_from[0]) {
+        strlcpy(s_mute, s_from, sizeof(s_mute));
+        s_mute_up = up;
+    }
+    s_from[0] = 0;
+    s_ready_up = 0;
+    s_arm_until = 0;
+    s_gen++;
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++)
+        if (!s_sl[i].writers) s_sl[i].st = LS_FREE;
+    UNLOCK();
+    s_shown_due = 0;
+    s_cache_ok = false;
+}
+
+/* -------------------------------------------------------------- the UI */
+static bool media_on(void)
+{
+    const char *n = NULL;
+    return whm_ui_pattern_active(&n) && n && strcmp(n, "media") == 0;
+}
+
+static void engage(void)
+{
+    s_engaged = true;
+    const char *n = NULL;
+    if (whm_ui_pattern_active(&n) && n && strcmp(n, "media") != 0)
+        s_ret_pat = n;                      /* a pattern to come back to */
+    else if (!media_on())
+        s_ret_pat = NULL;                   /* screens or text */
+    if (!media_on()) whm_ui_pattern_set("media");
+}
+
+static void disengage(void)
+{
+    if (!s_engaged) return;
+    s_engaged = false;
+    if (media_on()) {
+        if (s_ret_pat) whm_ui_pattern_set(s_ret_pat);
+        else whm_ui_pattern_off();
+    }
+    s_ret_pat = NULL;
+}
+
+static void file_close(void)
+{
+    fp_close(&s_fp);
+    s_cache_ok = false;
+}
+
+static void publish(void)
+{
+    LOCK();
+    s_pub.state = s_state;
+    strlcpy(s_pub.file, s_state == MS_FILE ? s_fp.name : "",
+            sizeof(s_pub.file));
+    s_pub.fi = s_fp.shown < 0 ? 0 : (uint32_t)s_fp.shown;
+    s_pub.nframes = s_fp.nframes;
+    s_pub.nidx = s_fp.nidx;
+    UNLOCK();
+}
+
+void whm_media_poll(void)
+{
+    int64_t up = esp_timer_get_time();
+    /* 1. a request, the latest one */
+    uint8_t op = RQ_NONE;
+    char name[64] = "";
+    int64_t start = 0;
+    int loop = -1;
+    LOCK();
+    if (s_rq_taken != s_rq_posted) {
+        s_rq_taken = s_rq_posted;
+        op = s_rq.op; loop = s_rq.loop; start = s_rq.start;
+        strlcpy(name, s_rq.name, sizeof(name));
+    }
+    UNLOCK();
+    if (op == RQ_PLAY) {
+        fp_t n;
+        if (fp_open(&n, name, start, loop)) {
+            if (s_state == MS_LIVE) lane_close(true);
+            file_close();
+            s_fp = n;                         /* the one swap */
+            s_state = MS_FILE;                /* engaged near the downbeat */
+            printf("media: '%s' %ux%u @%u.%02u fps, %lu frames%s, downbeat "
+                   "in %lld ms\n", n.name, n.w, n.h, n.fps_q8 / 256,
+                   (n.fps_q8 % 256) * 100 / 256, (unsigned long)n.nframes,
+                   n.loop ? " loop" : "",
+                   (long long)((start - whm_wifi_tsf_now()) / 1000));
+        }
+    } else if (op == RQ_STOP) {
+        if (s_state == MS_FILE) file_close();
+        if (s_state == MS_LIVE) lane_close(true);
+        if (s_state != MS_OFF) disengage();
+        s_state = MS_OFF;
+    } else if (op == RQ_LIVE) {
+        if (s_state == MS_FILE) file_close();
+        s_arm_until = up + WHM_LIVE_ARM_MS * 1000LL;
+        LOCK();
+        s_mute[0] = 0;
+        UNLOCK();
+        s_state = MS_LIVE;
+        engage();                             /* asked for: up at once */
+    }
+    /* 2. a live sender took the lane */
+    bool fresh;
+    char who[16];
+    LOCK();         /* fresh = complete frames, not a lone fragment */
+    fresh = s_from[0] && s_ready_up && up - s_ready_up < WHM_LIVE_IDLE_MS * 1000LL;
+    strlcpy(who, s_from, sizeof(who));
+    UNLOCK();
+    if (fresh) s_arm_until = 0;               /* armed until a sender came */
+    if (fresh && s_state != MS_LIVE) {
+        if (s_state == MS_FILE) {
+            printf("media: live from %s - '%s' stopped\n", who, s_fp.name);
+            file_close();
+        }
+        s_state = MS_LIVE;
+    }
+    /* 3. the pattern goes up just before there is something to show: the
+          screen stays until the downbeat / the first frame's due line */
+    int64_t t = whm_wifi_tsf_now();
+    if (s_state != MS_OFF && !s_engaged && t > 0 && due_soon(t)) engage();
+    /* 4. the clock jumped (router reboot, link loss): nothing on the old
+          timeline can fall due on the new one */
+    bool jump = t <= 0 || (s_last_tsf > 0 && t < s_last_tsf - 1000000LL);
+    s_last_tsf = t;
+    if (jump && s_state != MS_OFF) {
+        printf("media: show clock %s - media stopped\n",
+               t <= 0 ? "lost" : "jumped back");
+        if (s_state == MS_FILE) file_close();
+        else lane_close(false);
+        disengage();
+        s_state = MS_OFF;
+    }
+    /* 5. the end: a file ran out, the lane went idle, or the viewer left */
+    if (s_state == MS_FILE && (s_fp.ended || s_fp.failed)) {
+        printf("media: '%s' %s\n", s_fp.name, s_fp.failed ? "failed" : "ended");
+        file_close();
+        disengage();
+        s_state = MS_OFF;
+    } else if (s_state == MS_LIVE && !fresh && up >= s_arm_until) {
+        lane_close(false);
+        disengage();
+        s_state = MS_OFF;
+    } else if (s_state != MS_OFF && s_engaged && !media_on()) {
+        if (s_state == MS_FILE) file_close();
+        else lane_close(true);                /* left it: don't re-engage */
+        s_ret_pat = NULL;
+        s_engaged = false;
+        s_state = MS_OFF;
+    }
+    /* 6. give the ring's PSRAM back after a long quiet */
+    if (s_state != MS_LIVE && s_arena) {
+        uint8_t *a = NULL;
+        LOCK();
+        bool busy = s_ring_alloc || up - s_ring_up <= WHM_LIVE_FREE_MS * 1000LL;
+        for (int i = 0; i < WHM_LIVE_SLOTS; i++) busy |= s_sl[i].writers != 0;
+        if (!busy) {
+            a = s_arena;
+            s_arena = NULL;
+            s_gen++;
+            for (int i = 0; i < WHM_LIVE_SLOTS; i++) s_sl[i].st = LS_FREE;
+        }
+        UNLOCK();
+        free(a);
+    }
+    publish();
 }
 
 void whm_media_tick(int64_t tf)
 {
-    int64_t tsf = whm_wifi_tsf_now();
-    if (s_live) {
-        int best = -1; int64_t bdue = 0;
-        for (int i = 0; i < LV_SLOTS; i++) {
-            if (s_lv[i].seq == 0xffff) continue;
-            if (s_lv[i].got < s_lv[i].frag_n) continue;
-            if (s_lv[i].due > tsf) continue;
-            if (s_lv[i].seq == s_lv_shown_seq) continue;
-            if (best < 0 || s_lv[i].due > bdue) {
-                best = i; bdue = s_lv[i].due;
-            }
-        }
-        if (best >= 0) {
-            whm_display_clear();
-            rle_blit(s_lv[best].buf, s_lv[best].len,
-                     s_lv[best].w, s_lv[best].h);
-            s_lv_shown_seq = s_lv[best].seq;
-        }
-        return;
+    if (s_state == MS_LIVE && s_arena) live_draw(tf);
+    else if (s_state == MS_FILE) file_draw(tf);
+    if (s_cache_ok) whm_display_blit_rgb888(0, 0, 64, 64, s_cache);
+    else whm_display_clear();
+}
+
+/* --------------------------------------------------- request posting */
+esp_err_t whm_media_play(const char *name, int64_t start, int loop_ovr)
+{
+    if (!whm_media_name_ok(name) || !is_whm(name)) {
+        printf("media: '%s' is not a .whm name ([A-Za-z0-9._-])\n",
+               name ? name : "");
+        return ESP_ERR_INVALID_ARG;
     }
-    if (!s_f || tsf < s_start) return;
-    int64_t fi64 = (tsf - s_start) * (int64_t)s_h.fps_q8 /
-                   (256LL * 1000000LL);
-    if (s_h.nframes == 0) return;
-    if (fi64 >= (int64_t)s_h.nframes) {
-        if (!s_loop) { media_close(); return; }
-        fi64 %= s_h.nframes;
+    char path[96];
+    struct stat st;
+    if (!media_path(path, sizeof(path), name) || stat(path, &st) != 0) {
+        printf("media: no %s\n", path);
+        return ESP_ERR_NOT_FOUND;
     }
-    int32_t fi = (int32_t)fi64;
-    if (fi == s_last_fi) return;
-    s_last_fi = fi;
-    fseek(s_f, s_ofs[fi] - 4, SEEK_SET);
-    uint32_t sz;
-    if (fread(&sz, 1, 4, s_f) != 4 || sz > s_buf_cap) return;
-    if (fread(s_buf, 1, sz, s_f) != sz) return;
-    whm_display_clear();
-    rle_blit(s_buf, sz, s_h.w, s_h.h);
+    post(RQ_PLAY, name, start, loop_ovr);
+    return ESP_OK;
+}
+
+void whm_media_stop(void) { post(RQ_STOP, NULL, 0, -1); }
+void whm_media_live_begin(void) { post(RQ_LIVE, NULL, 0, -1); }
+bool whm_media_active(void) { return s_state != MS_OFF; }
+
+bool whm_media_busy_name(const char *name)
+{
+    LOCK();
+    bool b = s_pub.state == MS_FILE && name &&
+             strcasecmp(s_pub.file, name) == 0;
+    UNLOCK();
+    return b;
+}
+
+void whm_media_stats(whm_media_stats_t *o)
+{
+    LOCK();
+    *o = s_st;
+    o->state = s_pub.state;
+    strlcpy(o->file, s_pub.file, sizeof(o->file));
+    o->fi = s_pub.fi;
+    o->nframes = s_pub.nframes;
+    o->indexed = s_pub.nidx;
+    strlcpy(o->sender, s_from, sizeof(o->sender));
+    o->ring_used = 0;
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++)
+        o->ring_used += s_sl[i].st != LS_FREE;
+    UNLOCK();
 }
 
 int whm_media_list(void)
 {
-    DIR *d = opendir("/sdcard/media");
+    DIR *d = opendir(MEDIA_DIR);
     if (!d) return 0;
     struct dirent *e; int n = 0;
     while ((e = readdir(d))) {
-        const char *x = strrchr(e->d_name, '.');
-        if (x && strcasecmp(x, ".whm") == 0) {
-            printf("  [%d] %s\n", n++, e->d_name);
-        }
+        if (is_whm(e->d_name)) printf("  [%d] %s\n", n++, e->d_name);
     }
     closedir(d);
-    if (!n) printf("  (no .whm files - see tools/whmconv.py)\n");
+    if (!n) printf("  (no .whm files - see tools/whmconv.py; 'media recv' "
+                   "+ tools/whmcast.py --upload)\n");
     return n;
+}
+
+/* ------------------------------------------------------- the console */
+static void status_print(void)
+{
+    whm_media_stats_t s;
+    whm_media_stats(&s);
+    static const char *const k_st[] = { "off", "file", "live" };
+    printf("media: %s", k_st[s.state < 0 || s.state > 2 ? 0 : s.state]);
+    if (s.state == 1)
+        printf(" '%s' frame %lu/%lu (indexed %lu)", s.file,
+               (unsigned long)s.fi, (unsigned long)s.nframes,
+               (unsigned long)s.indexed);
+    printf("\nlive:  sender %s, ring %lu/%d, lead %ld ms, re-anchors %lu\n",
+           s.sender[0] ? s.sender : "-", (unsigned long)s.ring_used,
+           WHM_LIVE_SLOTS, (long)s.lead_ms, (unsigned long)s.reanchors);
+    printf("       frags %lu, frames ready %lu shown %lu skipped %lu\n",
+           (unsigned long)s.frag_ok, (unsigned long)s.frames_ready,
+           (unsigned long)s.frames_shown, (unsigned long)s.frames_skipped);
+    printf("       drops: shape %lu clock %lu late %lu ahead %lu sender %lu "
+           "muted %lu noring %lu full %lu dup %lu mismatch %lu\n",
+           (unsigned long)s.drop[1], (unsigned long)s.drop[2],
+           (unsigned long)s.drop[3], (unsigned long)s.drop[4],
+           (unsigned long)s.drop[5], (unsigned long)s.drop[6],
+           (unsigned long)s.drop[7], (unsigned long)s.drop[8],
+           (unsigned long)s.drop[9], (unsigned long)s.drop[10]);
+    uint32_t left = 0;
+    printf("upload: %s", whm_http_upload_open(&left) ? "OPEN" : "closed");
+    if (left) printf(" (%lu s left)", (unsigned long)left);
+    printf("\n");
+}
+
+int whm_media_cmd(int argc, char **argv)
+{
+    const char *v = argc >= 2 ? argv[1] : "list";
+    if (!strcmp(v, "list")) {
+        printf("media (.whm) on " MEDIA_DIR ":\n");
+        whm_media_list();
+        return 0;
+    }
+    if (!strcmp(v, "status")) { status_print(); return 0; }
+    if (!strcmp(v, "stop")) {
+        whm_media_stop();
+        printf("media: stopping\n");
+        return 0;
+    }
+    if (!strcmp(v, "live")) {
+        whm_media_live_begin();
+        printf("media: LIVE lane armed for %d s - cast to "
+               "http://<this-panel>/live, or run tools/whmcast.py --host "
+               "<this-panel> --serve 8090 for screen share and camera\n",
+               WHM_LIVE_ARM_MS / 1000);
+        return 0;
+    }
+    if (!strcmp(v, "play") && argc >= 3) {
+        int loop = -1;
+        if (argc >= 4 && !strcmp(argv[3], "loop")) loop = 1;
+        else if (argc >= 4 && !strcmp(argv[3], "once")) loop = 0;
+        /* a fleet line starts from its shared deadline (exec_at), so every
+           unit picks the same slot however late it runs the line (FS-12) */
+        int64_t base = whm_sync_exec_at();
+        bool fleet = base > 0;
+        if (!fleet) base = whm_wifi_tsf_now();
+        if (base <= 0) { printf("media: no show clock (TSF)\n"); return 1; }
+        int64_t start = whm_media_start_slot(base);
+        if (whm_media_play(argv[2], start, loop) != ESP_OK) return 1;
+        printf("media: '%s' queued, downbeat in %lld ms%s\n", argv[2],
+               (long long)((start - whm_wifi_tsf_now()) / 1000),
+               fleet ? " (slot from the fleet deadline)" : "");
+        return 0;
+    }
+    if (!strcmp(v, "recv")) {
+        long secs = argc >= 3 ? atol(argv[2]) : 120;
+        if (secs < 0) secs = 0;
+        if (secs > 3600) secs = 3600;
+        char org[17] = "";
+        bool bc = false;
+        if (whm_sync_exec_ctx(org, sizeof(org), &bc) &&
+            !whm_sync_exec_signed()) {
+            printf("media recv: REFUSED - an unsigned fleet line from %s "
+                   "cannot open the upload window\n", org);
+            return 1;
+        }
+        whm_http_upload_window((uint32_t)secs);
+        if (secs)
+            printf("media recv: upload window open %ld s - PUT "
+                   "http://<this-panel>/media/<name> (.whm/.mp3), e.g. "
+                   "tools/whmcast.py --upload <file>\n", secs);
+        else
+            printf("media recv: upload window closed\n");
+        return 0;
+    }
+    printf("usage: media list|status|play <f.whm> [loop|once]|stop|live|"
+           "recv [secs]\n");
+    return 1;
 }

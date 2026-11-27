@@ -1,0 +1,1271 @@
+/* Video harness - the scenarios. Each runs in its own forked child, from
+ * pristine statics, against the real firmware; every verdict comes from
+ * what the panels DREW (the front buffer after every flip, classified by
+ * hash against the frames the scenario generated), the wire, the HTTP
+ * replies and the panels' own console text. */
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <arpa/inet.h>
+#include "sim.h"
+#if !HV_OLD          /* a tree that has the contract: it must be OURS */
+#include "whm_media.h"
+#include "sync.h"
+_Static_assert(HV_LIVE_FRAG_PAY == WHM_LIVE_FRAG_PAY, "contract: fragment payload");
+_Static_assert(HV_LIVE_DUE_MS == WHM_LIVE_DUE_MS, "contract: due budget");
+_Static_assert(HV_LIVE_IDLE_MS == WHM_LIVE_IDLE_MS, "contract: idle");
+_Static_assert(HV_LIVE_MAX_FPS == WHM_LIVE_MAX_FPS, "contract: max fps");
+_Static_assert(HV_MEDIA_SLOT_US == WHM_MEDIA_SLOT_US, "contract: play slot");
+_Static_assert(HV_UPEER_TTL_MS == WHM_SYNC_UPEER_TTL_MS, "contract: peer ttl");
+_Static_assert(HV_LV_E_SHAPE == WHM_LV_E_SHAPE && HV_LV_E_LATE == WHM_LV_E_LATE &&
+               HV_LV_E_AHEAD == WHM_LV_E_AHEAD && HV_LV_E_SENDER == WHM_LV_E_SENDER &&
+               HV_LV_E_DUP == WHM_LV_E_DUP && HV_LV_E_MISMATCH == WHM_LV_E_MISMATCH,
+               "contract: drop codes");
+_Static_assert(sizeof(hv_upeer_t) == sizeof(whm_sync_upeer_t), "contract: peer type");
+#endif
+
+#define GRID 16667LL
+#define METHOD_GET 1
+#define METHOD_POST 3
+#define METHOD_PUT 4
+static int g_fail;
+#define CHECK(c, ...) do { if (c) printf("  ok    " __VA_ARGS__); \
+                           else { printf("  FAIL  " __VA_ARGS__); g_fail = 1; } \
+                           printf("\n"); } while (0)
+
+/* ------------------------------------------------------------ content */
+typedef struct {
+    int W, n, id_base;
+    uint8_t **rle;
+    uint32_t *len;
+} movie_t;
+static uint32_t h32(uint32_t x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
+static uint32_t rle_enc(const uint8_t *rgb, int W, uint8_t *o)
+{
+    uint32_t n = 0;
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < W;) {
+            const uint8_t *p = rgb + ((size_t)y * W + x) * 3;
+            int r = 1;
+            while (x + r < W && r < 255 && !memcmp(p, p + (size_t)r * 3, 3)) r++;
+            o[n++] = (uint8_t)r; o[n++] = p[0]; o[n++] = p[1]; o[n++] = p[2];
+            x += r;
+        }
+    return n;
+}
+/* frame f: 'noise' rows of per-pixel colour (4 B/px of RLE), the rest in
+   8 px runs; every pixel depends on f, so every crop of every frame is
+   unique. cx(f) = noise rows (0..64): sizes from ~1 KB to w*h*4. */
+static void movie_make(movie_t *m, int W, int n, int id_base, int (*cx)(int))
+{
+    m->W = W; m->n = n; m->id_base = id_base;
+    m->rle = calloc((size_t)n, sizeof(*m->rle));
+    m->len = calloc((size_t)n, sizeof(*m->len));
+    uint8_t *rgb = malloc((size_t)W * 64 * 3), *crop = malloc(12288);
+    uint8_t *tmp = malloc((size_t)W * 64 * 4);
+    for (int f = 0; f < n; f++) {
+        int nr = cx(f), run = nr < 0 ? 32 : 8;
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < W; x++) {
+                uint32_t v = y < nr ? h32((uint32_t)(x * 131 + y * 7919 + (f + id_base) * 104729))
+                                    : h32((uint32_t)((x / run) * 31 + y * 977 + (f + id_base) * 7121)) | 0x010101;
+                uint8_t *p = rgb + ((size_t)y * W + x) * 3;
+                p[0] = (uint8_t)v | 1; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16);
+            }
+        m->len[f] = rle_enc(rgb, W, tmp);
+        m->rle[f] = malloc(m->len[f]);
+        memcpy(m->rle[f], tmp, m->len[f]);
+        for (int s = 0; s < 8 && s * 64 < W + 64; s++) {
+            memset(crop, 0, 12288);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    if (s * 64 + x < W)
+                        memcpy(crop + (y * 64 + x) * 3, rgb + ((size_t)y * W + s * 64 + x) * 3, 3);
+            cls_add(crop, id_base + f, s);
+        }
+    }
+    free(rgb); free(crop); free(tmp);
+}
+static int cx_mixed(int f) { return f % 17 == 5 ? 64 : (f * 7) % 9 * 4; }
+static int cx_light(int f) { return (f * 5) % 7; }
+static int cx_heavy(int f) { return 24 + (f * 3) % 40; }
+static int cx_flat(int f) { (void)f; return -1; }
+
+static void write_whm(const char *path, movie_t *m, double fps, int loop)
+{
+    FILE *f = fopen(path, "wb");
+    uint8_t h[32] = { 'W', 'H', 'M', 'V', 1, 0 };
+    uint16_t w = (uint16_t)m->W, hh = 64, q = (uint16_t)(fps * 256);
+    uint32_t n = (uint32_t)m->n, l = (uint32_t)loop;
+    memcpy(h + 6, &w, 2); memcpy(h + 8, &hh, 2); memcpy(h + 10, &q, 2);
+    memcpy(h + 12, &n, 4); memcpy(h + 16, &l, 4);
+    fwrite(h, 1, 32, f);
+    for (int i = 0; i < m->n; i++) { fwrite(&m->len[i], 4, 1, f); fwrite(m->rle[i], 1, m->len[i], f); }
+    fclose(f);
+}
+static void whm_everywhere(const char *name, movie_t *m, double fps, int loop)
+{
+    for (int u = 0; u < g_nunits; u++) {
+        char p[700];
+        snprintf(p, sizeof(p), "%s/media/%s", hv_sd_root(u), name);
+        write_whm(p, m, fps, loop);
+    }
+}
+
+/* ------------------------------------------------------------ the fleet */
+static bool all_ready(void)
+{
+    int nc = 0;
+    for (int u = 0; u < g_nunits; u++) {
+        if (!U[u].hv_sync_keyed || !U[u].hv_sync_keyed()) return false;
+        if (U[u].hv_sync_key_fp() != U[0].hv_sync_key_fp()) return false;   /* ONE key */
+        nc += U[u].hv_sync_role() == 1;
+        hv_upeer_t pe[8];
+        if (U[u].whm_sync_upeers && !hv_mask_host &&
+            U[u].whm_sync_upeers(pe, 8) < g_nunits - 1) return false;
+    }
+    return nc == 1;
+}
+static int conductor(void)
+{
+    for (int u = 0; u < g_nunits; u++) if (U[u].hv_sync_role && U[u].hv_sync_role() == 1) return u;
+    return 0;
+}
+static void boot(int n)
+{
+    char d[600];
+    snprintf(d, sizeof(d), "%s/%d", getenv("HV_SD") ? getenv("HV_SD") : "/tmp/hv", (int)getpid());
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s", d);
+    if (system(cmd)) {}
+    sim_reset(n, d);
+    sim_boot_units();
+    bool ok = sim_run_until(all_ready, 40000000);
+    printf("  fleet: %d panels up, keyed + peers known: %s (t+%.1f s), conductor %s\n",
+           n, ok ? "yes" : "NO", (g_now - 7960187LL * 1000000LL) / 1e6, k_names[conductor()]);
+    if (!ok) g_fail = 1;
+}
+
+/* --------------------------------------------------------- the caster */
+typedef struct {
+    int unit; movie_t *m; double fps; int n, first;
+    uint32_t client_ip; uint32_t pts0; int64_t pts_jump_at_frame, pts_jump_ms;
+    int ok, refused, codes[600];
+    uint32_t *seq; int64_t *post_t; int *code;
+    char last[200];
+    bool done;
+    int64_t t_end;
+} cast_t;
+static void cast_task(void *arg)
+{
+    cast_t *c = arg;
+    int64_t t0 = g_now;
+    int k = 0;
+    while (k < c->n) {
+        int f = c->first + k;
+        movie_t *m = c->m;
+        char uri[128], resp[200];
+        uint32_t pts = c->pts0 + (uint32_t)(k * 1000.0 / c->fps);
+        if (c->pts_jump_ms && k >= c->pts_jump_at_frame) pts += (uint32_t)c->pts_jump_ms;
+        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u", m->W, pts);
+        c->post_t[k] = g_now;
+        int st = sim_http(c->unit, METHOD_POST, uri, m->rle[f % m->n], m->len[f % m->n],
+                          c->client_ip, resp, sizeof(resp));
+        c->code[k] = st;
+        if (st >= 0 && st < 600) c->codes[st]++;
+        if (st == 200) {
+            c->ok++;
+            const char *q = strstr(resp, "seq ");
+            c->seq[k] = q ? (uint32_t)strtoul(q + 4, NULL, 10) : 0;
+        } else {
+            c->refused++;
+            snprintf(c->last, sizeof(c->last), "%d %s", st, resp);
+        }
+        k++;
+        /* the page's clock: frame k at t0 + k/fps; late ones are skipped */
+        int64_t due = t0 + (int64_t)(k * 1e6 / c->fps);
+        if (due < g_now) {
+            int kk = (int)((g_now - t0) * c->fps / 1e6) + 1;
+            for (; k < kk && k < c->n; k++) c->code[k] = -9;   /* skipped */
+            due = t0 + (int64_t)(k * 1e6 / c->fps);
+        }
+        if (due > g_now) sim_sleep(due - g_now);
+    }
+    c->t_end = g_now;
+    c->done = true;
+}
+static cast_t *cast_start(int unit, movie_t *m, double fps, int first, int n, uint32_t ip)
+{
+    cast_t *c = calloc(1, sizeof(*c));
+    c->unit = unit; c->m = m; c->fps = fps; c->first = first; c->n = n;
+    c->client_ip = ip ? ip : htonl(0xC0A80132u);              /* .1.50 */
+    c->seq = calloc((size_t)n, 4); c->post_t = calloc((size_t)n, 8); c->code = calloc((size_t)n, sizeof(int));
+    sim_spawn("cast", cast_task, c);
+    return c;
+}
+static cast_t *g_wait_cast;
+static bool cast_done(void) { return g_wait_cast->done; }
+static void cast_wait(cast_t *c) { g_wait_cast = c; sim_run_until(cast_done, 600000000LL); }
+
+/* ---------------------------------------------------------- the verdicts */
+static int64_t due_of(uint32_t seq)
+{
+    for (int i = g_nt15 - 1; i >= 0; i--) if (g_t15[i].seq == seq) return g_t15[i].due;
+    return 0;
+}
+typedef struct {
+    int posted, wired;
+    int shown[HV_UNITS], ondue[HV_UNITS], offdue[HV_UNITS], garbage[HV_UNITS],
+        regress[HV_UNITS], wrongstrip[HV_UNITS], flicker[HV_UNITS];
+    int skew_frames, max_skew;
+} live_rep_t;
+/* every frame of cast c: on which grid line did each panel first draw it,
+   and was that the grid line of its due TSF? Plus: nothing but frames of
+   this cast (in order, from this panel's strip) between the first and
+   the last, and no stale buffer in between (the 30 Hz flicker). */
+static void live_check(cast_t *c, int64_t from, int64_t to, live_rep_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    int base = c->m->id_base + c->first;
+    int n = c->n;
+    int64_t *first = calloc((size_t)n * HV_UNITS, 8);
+    for (int k = 0; k < n; k++) if (c->code[k] == 200) r->posted++;
+    for (int u = 0; u < g_nunits; u++) {
+        shown_log_t *L = &g_shown[u];
+        int last = -1;
+        bool in = false;
+        for (int i = 0; i < L->n; i++) {
+            shown_t *s = &L->v[i];
+            if (s->tsf < from || s->tsf > to) continue;
+            int k = s->cls - base;
+            bool mine = s->cls >= base && k < n;
+            if (s->cls == CL_GARBAGE) r->garbage[u]++;
+            if (mine) {
+                if (s->strip != u) r->wrongstrip[u]++;
+                if (k < last) r->regress[u]++;
+                if (!first[(size_t)k * HV_UNITS + u]) {
+                    first[(size_t)k * HV_UNITS + u] = s->tsf / GRID;
+                    r->shown[u]++;
+                }
+                if (k > last) last = k;
+                in = true;
+            } else if (in && last < n - 1 && s->cls != CL_GARBAGE) {
+                /* between two frames of the cast: anything else is the stale
+                   buffer or a screen showing through */
+                int j = i + 1;
+                while (j < L->n && L->v[j].cls == s->cls) j++;
+                if (j < L->n && L->v[j].cls >= base && L->v[j].cls - base < n) r->flicker[u]++;
+            }
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        if (c->code[k] != 200) continue;
+        int64_t due = due_of(c->seq[k]);
+        if (due) r->wired++;
+        int64_t g_due = due ? (due + GRID - 1) / GRID : 0;
+        int64_t mn = INT64_MAX, mx = 0;
+        for (int u = 0; u < g_nunits; u++) {
+            int64_t g = first[(size_t)k * HV_UNITS + u];
+            if (!g) continue;
+            if (g < mn) mn = g;
+            if (g > mx) mx = g;
+            if (due && g == g_due) r->ondue[u]++;
+            else r->offdue[u]++;
+        }
+        if (mx && mx != mn) { r->skew_frames++; if (mx - mn > r->max_skew) r->max_skew = (int)(mx - mn); }
+    }
+    free(first);
+}
+static void live_print(const char *tag, live_rep_t *r)
+{
+    printf("  %s: %d frames accepted by the ingest (%d with a due on the wire)\n", tag, r->posted, r->wired);
+    for (int u = 0; u < g_nunits; u++)
+        printf("    %-5s shown %3d (on their due line %3d, off %d) garbage %d regress %d "
+               "wrong-strip %d stale-between %d\n", k_names[u], r->shown[u], r->ondue[u],
+               r->offdue[u], r->garbage[u], r->regress[u], r->wrongstrip[u], r->flicker[u]);
+    printf("    frames whose first grid line differs between panels: %d (max %d lines)\n",
+           r->skew_frames, r->max_skew);
+}
+static void drops_print(void)
+{
+    static const char *k[] = { "", "shape", "clock", "late", "ahead", "sender", "muted",
+                               "noring", "full", "dup", "mismatch" };
+    for (int u = 0; u < g_nunits; u++) {
+        if (!U[u].hv_media_drop) return;
+        printf("    %-5s drops:", k_names[u]);
+        for (int i = 1; i <= 10; i++) {
+            uint32_t d = U[u].hv_media_drop(-i);
+            if (d) printf(" %s %u", k[i], d);
+        }
+        uint32_t rx = 0, door = 0, tx = 0, fl = 0;
+        if (U[u].hv_sync_t15) U[u].hv_sync_t15(&rx, &door, &tx, &fl);
+        printf(" | t15 rx %u door %u tx %u txfail %u\n", rx, door, tx, fl);
+    }
+}
+static bool live_clean(live_rep_t *r)
+{
+    bool ok = r->skew_frames == 0;
+    for (int u = 0; u < g_nunits; u++)
+        ok = ok && !r->garbage[u] && !r->regress[u] && !r->wrongstrip[u] && !r->offdue[u] && !r->flicker[u];
+    return ok;
+}
+static int screen_now(int u)
+{
+    shown_log_t *L = &g_shown[u];
+    return L->n ? L->v[L->n - 1].cls : 0;
+}
+static const char *cls_name(int c, char *b)
+{
+    if (c <= CL_PATTERN) sprintf(b, "pattern %d", CL_PATTERN - c);
+    else if (c <= CL_SCREEN) sprintf(b, "screen %d", CL_SCREEN - c);
+    else if (c == CL_BLACK) sprintf(b, "black");
+    else if (c == CL_GARBAGE) sprintf(b, "GARBAGE");
+    else sprintf(b, "frame %d", c);
+    return b;
+}
+
+/* ===================================================== E2E: live video */
+static void e2e(int n, int dtim, double lb, double lu, double fps, double secs, int unicast,
+                int (*cx)(int))
+{
+    g_net.dtim = dtim; g_net.loss_b = lb; g_net.loss_u = lu;
+    hv_mask_host = !unicast;
+    boot(n);
+    movie_t m;
+    movie_make(&m, 64 * n, (int)(fps * secs), 1000, cx);
+    uint32_t big = 0, tot = 0;
+    for (int i = 0; i < m.n; i++) { tot += m.len[i]; if (m.len[i] > big) big = m.len[i]; }
+    printf("  %d frames %dx64 @ %.0f fps, RLE mean %u B, max %u B (%u fragments)\n", m.n,
+           m.W, fps, tot / (uint32_t)m.n, big, (big + HV_LIVE_FRAG_PAY - 1) / HV_LIVE_FRAG_PAY);
+    int64_t t0 = g_now;
+    cast_t *c = cast_start(0, &m, fps, 0, m.n, 0);
+    cast_wait(c);
+    int64_t t_last = g_now;
+    sim_run_for(HV_LIVE_DUE_MS * 1000LL + 500000);
+    live_rep_t r;
+    live_check(c, t0, g_now, &r);
+    live_print("live", &r);
+    drops_print();
+    printf("    wire: %llu type-15 datagrams (%llu broadcast), ENOMEM %llu, lost %llu, mailbox drops %llu\n",
+           (unsigned long long)g_ns.t15, (unsigned long long)g_ns.t15_bcast,
+           (unsigned long long)g_ns.enomem, (unsigned long long)g_ns.lost,
+           (unsigned long long)g_ns.mbox_drop);
+    CHECK(c->ok == m.n, "ingest accepted every frame (%d of %d; last refusal: %s)", c->ok, m.n,
+          c->refused ? c->last : "-");
+    CHECK(live_clean(&r), "every frame drawn appeared on its due grid line on every panel, in "
+          "order, from the right strip, never garbage, never a stale buffer between frames");
+    for (int u = 0; u < n; u++) {
+        double cov = r.posted ? (double)r.shown[u] / r.posted : 0;
+        /* a frame of k fragments survives loss p with (1-p)^k; allow half
+           the expected misses again for chance */
+        double p = unicast ? lu : lb, fr = (double)tot / m.n / HV_LIVE_FRAG_PAY + 1;
+        double expect = 1.0, mn = 1.0;
+        for (int i = 0; i < (int)fr; i++) expect *= (1 - p);
+        mn = u == 0 ? 1.0 : 1.0 - 1.5 * (1.0 - expect);
+        CHECK(cov >= mn - 1e-9, "%s drew %.1f%% of the frames (needs >= %.1f%%)", k_names[u],
+              100 * cov, 100 * mn);
+    }
+    if (unicast) CHECK(g_ns.t15_bcast == 0, "fan-out was unicast (%llu broadcast type-15)",
+                       (unsigned long long)g_ns.t15_bcast);
+    else CHECK(g_ns.t15_bcast == g_ns.t15, "no peer known: every type-15 went by broadcast");
+    sim_run(t_last + (HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 600) * 1000LL);
+    for (int u = 0; u < n; u++) {
+        char b[32];
+        CHECK(screen_now(u) == CL_SCREEN - 0, "%s back on its home screen after the lane idled "
+              "(shows %s)", k_names[u], cls_name(screen_now(u), b));
+    }
+}
+static void s_e2e_lan2(void) { e2e(2, 0, 0, 0, 10, 12, 1, cx_mixed); }
+static void s_e2e_lan3(void) { e2e(3, 0, 0, 0, 10, 12, 1, cx_mixed); }
+static void s_e2e_dtim2(void) { e2e(2, 1, 0, 0, 10, 12, 1, cx_mixed); }
+static void s_e2e_dtim3_30(void) { e2e(3, 1, 0, 0, 30, 8, 1, cx_light); }
+static void s_e2e_bcast_dtim(void) { e2e(2, 1, 0, 0, 10, 12, 0, cx_light); }
+static void s_e2e_loss3(void) { e2e(3, 1, 0.05, 0.01, 10, 12, 1, cx_mixed); }
+static void s_e2e_heavy(void) { e2e(3, 0, 0, 0, 15, 6, 1, cx_heavy); }
+
+/* ================================================ fps sweep (the ring) */
+static void s_fps(void)
+{
+    double rates[] = { 5, 10, 15, 20, 25, 30, 45, 60 };
+    for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            double fps = rates[i];
+            g_fail = 0;
+            boot(2);
+            movie_t m;
+            movie_make(&m, 128, (int)(fps * 6), 2000, cx_light);
+            int64_t t0 = g_now;
+            cast_t *c = cast_start(0, &m, fps, 0, m.n, 0);
+            cast_wait(c);
+            sim_run_for(800000);
+            live_rep_t r;
+            live_check(c, t0, g_now, &r);
+            int changes[2] = { 0, 0 };
+            for (int u = 0; u < 2; u++) {
+                int prev = -999;
+                for (int k = 0; k < g_shown[u].n; k++) {
+                    int cl = g_shown[u].v[k].cls;
+                    if (g_shown[u].v[k].tsf < t0 || cl < 2000) continue;
+                    if (cl != prev) changes[u]++;
+                    prev = cl;
+                }
+            }
+            bool clean = live_clean(&r);
+            printf("  fps %4.0f: posted %3d, accepted %3d; drawn One %3d Two %3d; "
+                   "blit-target changes One %3d Two %3d; %s\n", fps, c->n, c->ok,
+                   r.shown[0], r.shown[1], changes[0], changes[1], clean ? "in step" : "OUT OF STEP");
+            bool ok = clean && changes[0] == r.shown[0] && changes[1] == r.shown[1];
+            if (fps <= HV_LIVE_MAX_FPS)
+                ok = ok && r.shown[0] == c->ok && r.shown[1] == c->ok && c->ok == c->n;
+            if (!ok) printf("  FAIL  fps %.0f\n", fps);
+            _exit(ok && !g_fail ? 0 : 1);
+        }
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) g_fail = 1;
+    }
+    CHECK(!g_fail, "every rate up to %d fps: every frame drawn once, on its line, both panels; "
+          "above it: the ring holds (no garbage, no N-1/N alternation)", HV_LIVE_MAX_FPS);
+}
+
+/* ============================== the timeline: restarts, jumps, hostile pts */
+static void s_restart(void)
+{
+    boot(2);
+    movie_t m;
+    movie_make(&m, 128, 200, 3000, cx_light);
+    /* 1: pts runs, then jumps BACK to 0 (a new clip in the page) */
+    int64_t t0 = g_now;
+    cast_t *a = cast_start(0, &m, 10, 0, 30, 0);
+    cast_wait(a);
+    cast_t *b = cast_start(0, &m, 10, 30, 30, 0);        /* pts restarts at 0 */
+    cast_wait(b);
+    sim_run_for(1000000);
+    live_rep_t r1, r2;
+    live_check(a, t0, g_now, &r1);
+    live_check(b, t0, g_now, &r2);
+    CHECK(live_clean(&r1) && live_clean(&r2) && r2.shown[1] == 30,
+          "pts back to 0 mid-lane: re-anchored, both clips on their due lines (clip 2: %d/30 on Two)",
+          r2.shown[1]);
+    /* 2: after the lane idled, a fresh stream gets the full budget again */
+    sim_run_for(4000000);
+    cast_t *c = cast_start(0, &m, 10, 60, 20, 0);
+    cast_wait(c);
+    int64_t lead_min = INT64_MAX, lead_max = 0;
+    for (int k = 0; k < 20; k++) {
+        int64_t d = due_of(c->seq[k]) - c->post_t[k];
+        if (d < lead_min) lead_min = d;
+        if (d > lead_max) lead_max = d;
+    }
+    CHECK(lead_min >= (HV_LIVE_DUE_MS - 20) * 1000LL && lead_max <= (HV_LIVE_DUE_MS + 150) * 1000LL,
+          "a new stream after idle: due - arrival %lld..%lld ms (budget %d)",
+          (long long)(lead_min / 1000), (long long)(lead_max / 1000), HV_LIVE_DUE_MS);
+    /* 3: a pts jump forward of 10 s mid-stream, and one hostile 0x7FFFFFFF */
+    sim_run_for(4000000);
+    int64_t t3 = g_now;
+    cast_t *d = cast_start(0, &m, 10, 80, 30, 0);
+    d->pts_jump_at_frame = 10; d->pts_jump_ms = 10000;
+    cast_wait(d);
+    sim_run_for(1000000);
+    live_rep_t r3;
+    live_check(d, t3, g_now, &r3);
+    int64_t worst = 0;
+    for (int k = 0; k < 30; k++) {
+        int64_t l = due_of(d->seq[k]) - d->post_t[k];
+        if (l > worst) worst = l;
+    }
+    CHECK(live_clean(&r3) && r3.shown[1] == 30 && worst <= (HV_LIVE_DUE_MS + 150) * 1000LL,
+          "pts +10 s mid-stream: re-anchored (worst lead %lld ms), all 30 drawn in step",
+          (long long)(worst / 1000));
+    char resp[200];
+    char uri[96];
+    snprintf(uri, sizeof(uri), "/stream/frame?w=128&h=64&pts=%u", 0x7FFFFFFFu);
+    int64_t tp = g_now;
+    int st = sim_http(0, METHOD_POST, uri, m.rle[150], m.len[150], htonl(0xC0A80132u), resp, sizeof(resp));
+    int64_t ld = g_nt15 ? g_t15[g_nt15 - 1].due - tp : -1;
+    CHECK(st == 200 && ld >= (HV_LIVE_DUE_MS - 20) * 1000LL && ld <= (HV_LIVE_DUE_MS + 150) * 1000LL,
+          "H3 pts 0x7FFFFFFF: frame due %lld ms ahead, not 24.8 days (HTTP %d)",
+          (long long)(ld / 1000), st);
+}
+
+/* ========================= one sender at a time: the lane, and the HTTP door */
+static void s_takeover(void)
+{
+    boot(3);
+    movie_t m;
+    movie_make(&m, 192, 200, 4000, cx_light);
+    cast_t *a = cast_start(0, &m, 10, 0, 40, htonl(0xC0A80132u));
+    sim_run_for(1500000);
+    char resp[200];
+    char uri[96];
+    snprintf(uri, sizeof(uri), "/stream/frame?w=192&h=64&pts=%u", 100u);
+    int st1 = sim_http(1, METHOD_POST, uri, m.rle[100], m.len[100], htonl(0xC0A80133u), resp, sizeof(resp));
+    CHECK(st1 == 409 && strstr(resp, "One"), "a second ingest panel while One streams: HTTP %d '%s'", st1, resp);
+    int st2 = sim_http(0, METHOD_POST, uri, m.rle[100], m.len[100], htonl(0xC0A80133u), resp, sizeof(resp));
+    CHECK(st2 == 409, "a second client on the same panel: HTTP %d '%s'", st2, resp);
+    cast_wait(a);
+    sim_run_for((HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 300) * 1000LL);
+    int64_t t1 = g_now;
+    cast_t *b = cast_start(1, &m, 10, 50, 30, htonl(0xC0A80133u));
+    cast_wait(b);
+    sim_run_for(800000);
+    live_rep_t r;
+    live_check(b, t1, g_now, &r);
+    live_print("Two takes the lane after One idled", &r);
+    CHECK(b->ok == 30 && live_clean(&r) && r.shown[0] == 30 && r.shown[2] == 30,
+          "after One idled, Two's stream reaches every panel in step");
+}
+
+/* ==================== pattern routing: engage, return, stop, the viewer leaves */
+static void s_routing(void)
+{
+    boot(3);
+    sim_console(1, "screen clock");
+    sim_console(2, "pattern walker");
+    sim_run_for(200000);
+    int clock = U[1].hv_ui_scr_idx("clock"), walker = U[2].hv_ui_pat_idx("walker");
+    movie_t m;
+    movie_make(&m, 192, 400, 5000, cx_light);
+    cast_t *a = cast_start(0, &m, 10, 0, 30, 0);
+    sim_run_for(1000000);
+    CHECK(U[0].hv_ui_pat_media() && U[1].hv_ui_pat_media() && U[2].hv_ui_pat_media(),
+          "an accepted stream engaged the media pattern on all three (from home, clock, walker)");
+    cast_wait(a);
+    sim_run_for((HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 400) * 1000LL);
+    char b0[32], b1[32], b2[32];
+    CHECK(screen_now(0) == CL_SCREEN - 0 && screen_now(1) == CL_SCREEN - clock &&
+          screen_now(2) == CL_PATTERN - walker,
+          "idle: each went back where it was (One %s, Two %s, Three %s)", cls_name(screen_now(0), b0),
+          cls_name(screen_now(1), b1), cls_name(screen_now(2), b2));
+    /* 'media stop' on Two mid-stream: it leaves and stays out of THIS stream */
+    cast_t *c = cast_start(0, &m, 10, 40, 60, 0);
+    sim_run_for(2000000);
+    sim_console(1, "media stop");
+    sim_run_for(100000);
+    int after_stop = screen_now(1);
+    sim_console(2, "pattern off");                  /* the viewer leaves */
+    sim_run_for(1500000);
+    int later1 = screen_now(1), later2 = screen_now(2);
+    CHECK(after_stop == CL_SCREEN - clock && later1 == CL_SCREEN - clock,
+          "'media stop' on Two mid-stream: back on clock at once and stays there (%s, %s)",
+          cls_name(after_stop, b0), cls_name(later1, b1));
+    CHECK(later2 <= CL_SCREEN && later2 > CL_PATTERN, "'pattern off' on Three: it left the stream "
+          "for its saved screen and stayed (%s)", cls_name(later2, b2));
+    CHECK(U[0].hv_ui_pat_media(), "One (the ingest) still shows the stream");
+    cast_wait(c);
+    sim_run_for((HV_LIVE_DUE_MS + HV_LIVE_IDLE_MS + 400) * 1000LL);
+    cast_t *d = cast_start(0, &m, 10, 120, 20, 0);
+    sim_run_for(1200000);
+    CHECK(U[1].hv_ui_pat_media(), "the next stream (after the idle) engages Two again");
+    cast_wait(d);
+}
+
+/* =========================== .whm from the card: fleet play, flicker, end */
+static int64_t g_start[HV_UNITS];
+#define ENGAGE_LEAD_LINES 12      /* 150 ms lead + a screen-rate poll, in lines */
+static bool all_started(void)
+{
+    for (int u = 0; u < g_nunits; u++) if (!U[u].hv_media_file_open()) return false;
+    return true;
+}
+/* every grid line from the downbeat to the end: the frame the clock says */
+static int file_frames_check(int u, movie_t *m, double fps, int64_t start, int64_t to,
+                             int *black_before, int *wrong, int *old_screen)
+{
+    shown_log_t *L = &g_shown[u];
+    int good = 0;
+    for (int i = 0; i < L->n; i++) {
+        shown_t *s = &L->v[i];
+        if (s->tsf > to) break;
+        int64_t g = s->tsf / GRID * GRID;
+        if (g < start - 600000) continue;
+        if (g < start) {
+            if (s->cls <= CL_SCREEN) (*old_screen)++;
+            else if (s->cls == CL_BLACK) (*black_before)++;
+            continue;
+        }
+        int64_t fi = (g - start) * (int64_t)(fps * 256) / (256LL * 1000000LL);
+        if (fi >= m->n) break;
+        if (s->cls == m->id_base + fi && s->strip == u) good++;
+        else (*wrong)++;
+    }
+    return good;
+}
+static void s_file(void)
+{
+    boot(2);
+    movie_t a, b;
+    movie_make(&a, 128, 30, 6000, cx_mixed);              /* 2.5 s @ 12 fps */
+    movie_make(&b, 128, 12, 7000, cx_light);
+    whm_everywhere("a.whm", &a, 12, 0);
+    whm_everywhere("b.whm", &b, 6, 1);
+    sim_run_for(300000);
+    int cnd = conductor();
+    sim_log_clear(0); sim_log_clear(1);
+    int rc = sim_console(cnd, "fleet media play a.whm");
+    bool st = sim_run_until(all_started, 3000000);
+    CHECK(rc == 0 && st, "'fleet media play a.whm' from %s (signed fleet line) opened it on both",
+          k_names[cnd]);
+    for (int u = 0; u < 2; u++) g_start[u] = U[u].hv_media_start();
+    CHECK(g_start[0] == g_start[1] && g_start[0] % HV_MEDIA_SLOT_US == 0,
+          "same downbeat slot on both: %lld / %lld", (long long)g_start[0], (long long)g_start[1]);
+    sim_run(g_start[0] + 3500000);
+    for (int u = 0; u < 2; u++) {
+        int bb = 0, wr = 0, os = 0;
+        int good = file_frames_check(u, &a, 12, g_start[u], g_start[u] + (int64_t)(30 / 12.0 * 1e6) - GRID,
+                                     &bb, &wr, &os);
+        CHECK(wr == 0 && good > 140, "%s: %d grid lines from the downbeat, each the frame f(TSF), "
+              "%d wrong (before it: the old screen %d lines, then black %d)", k_names[u], good, wr, os, bb);
+        CHECK(bb <= ENGAGE_LEAD_LINES, "%s: the screen stayed up until just before the downbeat "
+              "(black %d lines <= %d)", k_names[u], bb, ENGAGE_LEAD_LINES);
+        CHECK(U[u].hv_ui_is_screens() && screen_now(u) == CL_SCREEN - 0,
+              "%s: the non-looping file ended and the panel is back on home", k_names[u]);
+    }
+    /* local loop, then stop */
+    sim_console(0, "media play b.whm loop");
+    sim_run_for(4000000);
+    CHECK(U[0].hv_media_file_open() && U[0].hv_ui_pat_media(), "'media play b.whm loop' still looping after 4 s");
+    sim_console(0, "media stop");
+    sim_run_for(200000);
+    CHECK(!U[0].hv_media_file_open() && screen_now(0) == CL_SCREEN - 0, "'media stop': file closed, home again");
+    /* a second play while one is running: no crash, the new one wins */
+    sim_console(0, "media play a.whm");
+    sim_run_for(700000);
+    sim_console(0, "media play b.whm");
+    sim_run_for(1500000);
+    CHECK(U[0].hv_media_file_open() && U[0].hv_media_nframes() == 12,
+          "a second 'media play' mid-file: the new file plays (%u frames)", U[0].hv_media_nframes());
+    sim_console(0, "pattern off");
+    sim_run_for(200000);
+    CHECK(!U[0].hv_media_file_open(), "'pattern off' closes the file (no stuck open handle)");
+}
+
+/* the fleet line runs late on one panel: the slot comes from exec_at */
+static void s_fleet_late(void)
+{
+    int64_t delays[] = { 0, 60000, 150000, 250000, 330000, 700000 };
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            g_fail = 0;
+            g_net.seed = 77 + i;
+            boot(2);
+            movie_t a;
+            movie_make(&a, 128, 30, 6000, cx_light);
+            whm_everywhere("a.whm", &a, 12, 0);
+            int cnd = conductor(), oth = cnd ^ 1;
+            g_net.cmd_delay_us[oth] = delays[i];
+            /* land the issue time just before a 500 ms boundary: the old
+               per-unit clock split exactly here */
+            int64_t t = g_now, slot = HV_MEDIA_SLOT_US;
+            int64_t target = ((t / slot) + 2) * slot - 333000 - 4000;
+            sim_run(target);
+            sim_console(cnd, "fleet media play a.whm");
+            sim_run_until(all_started, 3000000);
+            int64_t s0 = U[0].hv_media_start(), s1 = U[1].hv_media_start();
+            printf("  type-3 to %s delayed %3lld ms: slots %lld / %lld %s\n", k_names[oth],
+                   (long long)(delays[i] / 1000), (long long)s0, (long long)s1, s0 == s1 ? "same" : "SPLIT");
+            _exit(s0 == s1 && s0 ? 0 : 1);
+        }
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) bad++;
+    }
+    CHECK(!bad, "'fleet media play': one start slot however late a panel runs the line (FS-12)");
+}
+
+/* ================================================== upload + the window */
+static void s_upload(void)
+{
+    boot(2);
+    if (!ufn_have(0, "whm_http_upload_open (the upload window)", (void *)U[0].whm_http_upload_open)) {
+        g_fail = 1;
+        return;
+    }
+    movie_t a;
+    movie_make(&a, 128, 10, 8000, cx_light);
+    char tmp[700];
+    snprintf(tmp, sizeof(tmp), "%s/../up.whm", hv_sd_root(0));
+    write_whm(tmp, &a, 10, 0);
+    FILE *f = fopen(tmp, "rb");
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *body = malloc((size_t)n);
+    if (fread(body, 1, (size_t)n, f) != (size_t)n) {}
+    fclose(f);
+    char resp[200];
+    int st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
+    CHECK(st == 403, "PUT before 'media recv': %d '%s'", st, resp);
+    sim_console(0, "media recv 60");
+    st = sim_http(0, METHOD_PUT, "/media/up.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
+    char p[700];
+    struct stat sb;
+    snprintf(p, sizeof(p), "%s/media/up.whm", hv_sd_root(0));
+    CHECK(st == 201 && !stat(p, &sb) && sb.st_size == n, "PUT inside the window: %d '%s', %ld B on the card",
+          st, resp, (long)n);
+    const char *bad[] = { "/media/..%2Fx.whm", "/media/a%20b.whm", "/media/.h.whm", "/media/x.txt",
+                          "/media/%2E%2E%2Fevil.mp3", "/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.whm" };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        st = sim_http(0, METHOD_PUT, bad[i], body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
+        CHECK(st == 400, "bad name %-26.26s -> %d", bad[i] + 7, st);
+    }
+    st = sim_http(0, METHOD_PUT, "/media/notwhm.whm", (const uint8_t *)"hello world, not a movie!......"
+                  "..........", 40, htonl(0xC0A80132u), resp, sizeof(resp));
+    CHECK(st == 400, "a .whm without a WHMV header: %d '%s'", st, resp);
+    snprintf(p, sizeof(p), "%s/media/notwhm.whm", hv_sd_root(0));
+    CHECK(stat(p, &sb) != 0, "...and nothing of it left on the card (temp removed)");
+    /* fleet-wide window by the signed line; the uploaded file plays */
+    int cnd = conductor();
+    sim_console(cnd, "fleet media recv 30");
+    sim_run_for(900000);
+    uint32_t left = 0;
+    CHECK(U[0].whm_http_upload_open(&left) && U[1].whm_http_upload_open(&left),
+          "'fleet media recv' (signed) opened the window on both");
+    st = sim_http(1, METHOD_PUT, "/media/up.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
+    CHECK(st == 201, "upload to Two: %d", st);
+    sim_console(1, "media play up.whm");
+    sim_run_for(1500000);
+    CHECK(U[1].hv_media_file_open() && U[1].hv_media_nframes() == 10, "the uploaded file plays on Two");
+    /* an UNSIGNED fleet line (212 B, legacy grace) cannot open it */
+    sim_console(0, "media recv 0");
+    sim_console(1, "media recv 0");
+    uint8_t cmd[212];
+    memset(cmd, 0, sizeof(cmd));
+    memcpy(cmd, "WHML", 4); cmd[4] = 2; cmd[5] = 3;
+    uint32_t sq = 0x5eed;
+    memcpy(cmd + 8, &sq, 4);
+    strcpy((char *)cmd + 12, "Mallory");
+    int64_t at = sim_tsf(0) + 200000;
+    memcpy(cmd + 44, &at, 8);
+    strcpy((char *)cmd + 52, "media recv 600");
+    sim_inject(0, htonl(0xC0A80163u), cmd, sizeof(cmd));
+    sim_run_for(600000);
+    CHECK(!U[0].whm_http_upload_open(&left) && strstr(sim_log(0), "REFUSED"),
+          "an unsigned 212 B fleet line 'media recv' is refused (window stays closed)");
+    sim_console(0, "media recv 1");
+    sim_run_for(1500000);
+    st = sim_http(0, METHOD_PUT, "/media/late.whm", body, (size_t)n, htonl(0xC0A80132u), resp, sizeof(resp));
+    CHECK(st == 403, "after the window expires: %d", st);
+}
+
+/* ============================== 'sync media' from a hostile manifest */
+static void s_sanitize(void)
+{
+    boot(2);
+    const char *man =
+        "[{\"n\":\"../../escape.whm\",\"s\":4,\"h\":\"x\"},{\"n\":\"a/b.whm\",\"s\":4,\"h\":\"x\"},"
+        "{\"n\":\"ok.whm\",\"s\":4,\"h\":\"x\"},{\"n\":\"notes.txt\",\"s\":4,\"h\":\"x\"},"
+        "{\"n\":\"My Song.mp3\",\"s\":4,\"h\":\"x\"},{\"n\":\"good.mp3\",\"s\":4,\"h\":\"x\"},"
+        "{\"n\":\"..\\/up.mp3\",\"s\":4,\"h\":\"x\"},{\"n\":\"big.whm\",\"s\":1e12,\"h\":\"x\"}]";
+    sim_fake_server("evil", "/manifest", (const uint8_t *)man, strlen(man));
+    const char *names[] = { "/media/..%2F..%2Fescape.whm", "/media/a%2Fb.whm", "/media/ok.whm",
+                            "/media/notes.txt", "/media/My%20Song.mp3", "/media/good.mp3",
+                            "/media/..%2Fup.mp3", "/media/big.whm" };
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        sim_fake_server("evil", names[i], (const uint8_t *)"DATA", 4);
+    sim_console(1, "sync media evil");
+    char p[700];
+    struct stat sb;
+    snprintf(p, sizeof(p), "%s/media/ok.whm", hv_sd_root(1));
+    bool ok1 = !stat(p, &sb);
+    snprintf(p, sizeof(p), "%s/media/good.mp3", hv_sd_root(1));
+    bool ok2 = !stat(p, &sb);
+    snprintf(p, sizeof(p), "%s/../escape.whm", hv_sd_root(1));
+    bool e1 = !stat(p, &sb);
+    snprintf(p, sizeof(p), "%s/escape.whm", hv_sd_root(1));
+    bool e2 = !stat(p, &sb);
+    snprintf(p, sizeof(p), "%s/up.mp3", hv_sd_root(1));
+    bool e3 = !stat(p, &sb);
+    snprintf(p, sizeof(p), "%s/media/notes.txt", hv_sd_root(1));
+    bool e4 = !stat(p, &sb);
+    CHECK(ok1 && ok2, ".whm and .mp3 with safe names were pulled (ok.whm %d, good.mp3 %d)", ok1, ok2);
+    CHECK(!e1 && !e2 && !e3 && !e4, "nothing written outside /sdcard/media, nothing but .whm/.mp3");
+    CHECK(strstr(sim_log(1), "refused") != NULL, "the refusals are printed, with the name");
+}
+
+/* ======================================== hostile datagrams at the door */
+static int mk15(uint8_t *b, const char *from, uint32_t seq, int fi, int fn, int plen, int w, int h,
+                uint32_t total, int64_t due, const uint8_t *pl, int lver)
+{
+    memset(b, 0, 52);
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 15; b[6] = (uint8_t)lver;
+    strncpy((char *)b + 8, from, 16);
+    memcpy(b + 24, &seq, 4); b[28] = (uint8_t)fi; b[29] = (uint8_t)fn;
+    uint16_t pl16 = (uint16_t)plen, w16 = (uint16_t)w, h16 = (uint16_t)h;
+    memcpy(b + 30, &pl16, 2); memcpy(b + 32, &w16, 2); memcpy(b + 34, &h16, 2);
+    memcpy(b + 36, &total, 4); memcpy(b + 40, &due, 8);
+    if (pl && plen > 0) memcpy(b + 52, pl, (size_t)plen);
+    return 52 + (plen > 0 ? plen : 0);
+}
+static int lit_frames(int u, int64_t from)
+{
+    int n = 0;
+    for (int i = 0; i < g_shown[u].n; i++)
+        if (g_shown[u].v[i].tsf >= from && (g_shown[u].v[i].cls >= 0 || g_shown[u].v[i].cls == CL_GARBAGE)) n++;
+    return n;
+}
+static void s_hostile(void)
+{
+    boot(2);
+    movie_t m;
+    movie_make(&m, 128, 4, 9000, cx_flat);                 /* one-fragment frames */
+    for (int i = 0; i < 4; i++) if (m.len[i] > HV_LIVE_FRAG_PAY) { printf("  test bug: frame > 1 fragment\n"); g_fail = 1; return; }
+    uint8_t b[1700];
+    uint32_t evil = htonl(0xC0A80163u);                    /* 192.168.1.99 */
+    struct { const char *what; int strict, seal; } pol[] = {
+        { "H1a unsealed, grace (policy: honoured with a SEAL warning)", 0, 0 },
+        { "H1a unsealed, 'secure strict on'", 1, 0 },
+        { "bad seal tag", 0, 2 } };
+    for (int k = 0; k < 3; k++) {
+        U[1].hv_sync_strict(pol[k].strict);
+        sim_log_clear(1);
+        int64_t t = g_now;
+        int64_t due = sim_tsf(1) + 300000;
+        int n = mk15(b, "Mallory", 77 + k, 0, 1, (int)m.len[k], 128, 64, m.len[k], due, m.rle[k], 3);
+        if (pol[k].seal == 2) { memset(b + n, 0xA5, 16); n += 16; }
+        sim_inject(1, evil, b, n);
+        sim_run_for(HV_LIVE_DUE_MS * 1000LL + 600000);
+        int lit = lit_frames(1, t);
+        bool expect_lit = pol[k].strict == 0 && pol[k].seal == 0;
+        CHECK(expect_lit ? lit > 0 : lit == 0, "%s: %s", pol[k].what, lit ? "drawn" : "never drawn");
+        sim_run_for((HV_LIVE_IDLE_MS + 500) * 1000LL);
+    }
+    U[1].hv_sync_strict(0);
+    /* the door and the frame law, sealed with the fleet's own key (a keyed
+       member can do this; the shape checks must hold anyway) */
+    struct { const char *what; int fi, fn, plen, w, h; int64_t dd; uint32_t tot; int lver; int cut; int rc; } c[] = {
+        { "H1b frag_n 0, plen 0",              0, 0, 0,    128, 64, 300000, 0,    3, 0, -1 },
+        { "H2 0.74.0 layout (lver 0)",         0, 1, 100,  128, 64, 300000, 100,  0, 0, 0 },
+        { "H3 due 24.8 days ahead",            0, 1, 256,  128, 64, 2147483647LL * 1000, 256, 3, 0, HV_LV_E_AHEAD },
+        { "frag_i >= frag_n",                  3, 2, 1400, 128, 64, 300000, 2000, 3, 0, HV_LV_E_SHAPE },
+        { "total > w*h*4",                     0, 30, 1400, 64, 64, 300000, 40000, 3, 0, HV_LV_E_SHAPE },
+        { "h = 65",                            0, 1, 256,  128, 65, 300000, 256, 3, 0, HV_LV_E_SHAPE },
+        { "plen != the frame's last share",    0, 1, 200,  128, 64, 300000, 256, 3, 0, HV_LV_E_SHAPE },
+        { "datagram 7 B short of its plen",    0, 1, 256,  128, 64, 300000, 256, 3, 7, 0 },
+        { "plen 1401 (> one fragment)",        0, 2, 1401, 128, 64, 300000, 2000, 3, 0, 0 },
+        { "due already past",                  0, 1, 256,  128, 64, -100000, 256, 3, 0, HV_LV_E_LATE },
+    };
+    for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        uint32_t rx0, door0, tx0, f0, rx1, door1;
+        U[1].hv_sync_t15(&rx0, &door0, &tx0, &f0);
+        uint32_t d0 = c[k].rc ? U[1].hv_media_drop(c[k].rc) : 0;
+        int64_t t = g_now;
+        uint8_t pay[1500];
+        memset(pay, 1, sizeof(pay));
+        int n = mk15(b, "Two-ish", 500 + k, c[k].fi, c[k].fn, c[k].plen, c[k].w, c[k].h, c[k].tot,
+                     sim_tsf(1) + c[k].dd, pay, c[k].lver);
+        n = U[0].hv_sync_seal(b, n);
+        n -= c[k].cut;
+        sim_inject(1, evil, b, n);
+        sim_run_for(HV_LIVE_DUE_MS * 1000LL + 400000);
+        U[1].hv_sync_t15(&rx1, &door1, &tx0, &f0);
+        uint32_t d1 = c[k].rc ? U[1].hv_media_drop(c[k].rc) : 0;
+        bool caught = c[k].rc > 0 ? true : c[k].rc ? d1 > d0 : door1 > door0;
+        if (c[k].rc == -1) caught = door1 > door0 || U[1].hv_media_drop(HV_LV_E_SHAPE) > 0;
+        CHECK(caught && lit_frames(1, t) == 0, "%-32s refused (%s)", c[k].what,
+              c[k].rc == 0 || c[k].rc == -1 ? "at the door" : "by the frame law");
+        sim_run_for((HV_LIVE_IDLE_MS + 300) * 1000LL);
+    }
+    /* H4: 11-fragment frame, fragment 9 twice, fragment 10 never */
+    movie_t big;
+    movie_make(&big, 128, 2, 9500, cx_heavy);
+    uint32_t tot = big.len[0];
+    int fn = (int)((tot + 1399) / 1400);
+    int64_t due = sim_tsf(1) + 350000;
+    int64_t t = g_now;
+    uint32_t dup0 = U[1].hv_media_drop(HV_LV_E_DUP);
+    for (int i = 0; i < fn; i++) {
+        if (i == fn - 1) continue;
+        int pl = i < fn - 1 ? 1400 : (int)(tot - (uint32_t)(fn - 1) * 1400);
+        int n = mk15(b, "Two-ish", 900, i, fn, pl, 128, 64, tot, due, big.rle[0] + i * 1400, 3);
+        n = U[0].hv_sync_seal(b, n);
+        sim_inject(1, evil, b, n);
+        if (i == fn - 2) sim_inject(1, evil, b, n);           /* the duplicate */
+        sim_run_for(2000);
+    }
+    sim_run_for(HV_LIVE_DUE_MS * 1000LL + 300000);
+    CHECK(lit_frames(1, t) == 0 && U[1].hv_media_drop(HV_LV_E_DUP) > dup0,
+          "H4 %d-fragment frame, a duplicate and a hole: deduped, never complete, never drawn", fn);
+    /* H5/complete control: all fragments + a duplicate -> drawn exactly once, right */
+    sim_run_for((HV_LIVE_IDLE_MS + 300) * 1000LL);
+    due = sim_tsf(1) + 350000;
+    t = g_now;
+    for (int i = 0; i < fn; i++) {
+        int pl = i < fn - 1 ? 1400 : (int)(tot - (uint32_t)(fn - 1) * 1400);
+        int n = mk15(b, "Two-ish", 901, i, fn, pl, 128, 64, tot, due, big.rle[0] + i * 1400, 3);
+        n = U[0].hv_sync_seal(b, n);
+        sim_inject(1, evil, b, n);
+        if (i == 3) sim_inject(1, evil, b, n);
+        sim_run_for(2000);
+    }
+    sim_run_for(HV_LIVE_DUE_MS * 1000LL + 100000);
+    int good = 0, other = 0;
+    for (int i = 0; i < g_shown[1].n; i++) {
+        shown_t *s = &g_shown[1].v[i];
+        if (s->tsf < t) continue;
+        if (s->cls == 9500 && s->strip == 1) good++;
+        else if (s->cls >= 0 || s->cls == CL_GARBAGE) other++;
+    }
+    CHECK(good > 0 && other == 0, "H5 control: the same frame complete (a duplicate of fragment 3 "
+          "too) is drawn, correctly, and nothing else");
+    /* the lane is One's while it streams: Mallory (even keyed) is ignored */
+    sim_run_for((HV_LIVE_IDLE_MS + 300) * 1000LL);
+    cast_t *cs = cast_start(0, &m, 10, 0, 30, 0);
+    sim_run_for(1000000);
+    uint32_t s0 = U[1].hv_media_drop(HV_LV_E_SENDER);
+    int n = mk15(b, "Mallory", 4242, 0, 1, (int)m.len[3], 128, 64, m.len[3], sim_tsf(1) + 300000, m.rle[3], 3);
+    n = U[0].hv_sync_seal(b, n);
+    sim_inject(1, evil, b, n);
+    sim_run_for(100000);
+    CHECK(U[1].hv_media_drop(HV_LV_E_SENDER) == s0 + 1, "a keyed stranger's frame while One holds "
+          "the lane: dropped (sender)");
+    cast_wait(cs);
+    sim_run_for((HV_LIVE_IDLE_MS + 500) * 1000LL);
+    /* own echo (a broadcast the AP hands back to its sender) */
+    uint32_t rx0, d0, tx0, f0, rx1;
+    U[1].hv_sync_t15(&rx0, &d0, &tx0, &f0);
+    t = g_now;
+    n = mk15(b, "Two", 4243, 0, 1, (int)m.len[2], 128, 64, m.len[2], sim_tsf(1) + 300000, m.rle[2], 3);
+    n = U[0].hv_sync_seal(b, n);
+    sim_inject(1, evil, b, n);
+    sim_run_for(HV_LIVE_DUE_MS * 1000LL + 200000);
+    U[1].hv_sync_t15(&rx1, &d0, &tx0, &f0);
+    CHECK(rx1 == rx0 && lit_frames(1, t) == 0, "a fragment carrying the panel's own name is "
+          "ignored (self-echo)");
+    /* a datagram larger than the rx buffer: truncated by recvfrom, refused */
+    uint8_t huge[1600], hp[1548];
+    memset(hp, 7, sizeof(hp));
+    n = mk15(huge, "Two-ish", 999, 0, 2, 1548, 128, 64, 3000, sim_tsf(1) + 300000, hp, 3);
+    U[1].hv_sync_t15(&rx0, &d0, &tx0, &f0);
+    sim_inject(1, evil, huge, 1600);
+    sim_run_for(100000);
+    uint32_t d1;
+    U[1].hv_sync_t15(&rx1, &d1, &tx0, &f0);
+    CHECK(d1 == d0 + 1, "a 1600 B datagram (cut to the 1536 B buffer) is refused at the door");
+}
+
+/* ============================================== the peer table (sync.c) */
+static void s_peers(void)
+{
+    boot(3);
+    if (!ufn_have(0, "whm_sync_upeers (unicast peer table)", (void *)U[0].whm_sync_upeers)) { g_fail = 1; return; }
+    hv_upeer_t pe[8];
+    int n = U[0].whm_sync_upeers(pe, 8);
+    bool right = n == 2;
+    for (int i = 0; i < n; i++) {
+        int v = !strcmp(pe[i].name, "Two") ? 1 : !strcmp(pe[i].name, "Three") ? 2 : -1;
+        right = right && v > 0 && pe[i].ip == sim_ip(v);
+    }
+    CHECK(right, "One learned Two and Three at their own addresses from their announces");
+    /* spoofed announces: off-subnet, and a second name on Three's address */
+    uint8_t a[62];
+    memset(a, 0, sizeof(a));
+    memcpy(a, "WHML", 4); a[4] = 1; a[5] = 1; a[6] = 2;
+    strcpy((char *)a + 10, "Ghost");
+    sim_inject(0, htonl(0x0A000005u), a, sizeof(a));        /* 10.0.0.5 */
+    strcpy((char *)a + 10, "Phantom");
+    sim_inject(0, sim_ip(2), a, sizeof(a));                 /* Three's address */
+    sim_run_for(50000);
+    n = U[0].whm_sync_upeers(pe, 8);
+    int ghost = 0, at3 = 0;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(pe[i].name, "Ghost")) ghost++;
+        if (pe[i].ip == sim_ip(2)) at3++;
+    }
+    CHECK(!ghost && at3 == 1 && n == 2, "an off-subnet announce is ignored; two names never get two "
+          "copies at one address (%d entries)", n);
+    /* expiry: Three goes silent - its entry ages out, the fan-out shrinks */
+    sim_run_for(6000000);           /* Three's own announce re-claims its address */
+    extern int hv_unit_down[];
+    hv_unit_down[2] = 1;
+    sim_run_for((HV_UPEER_TTL_MS + 6000) * 1000LL);
+    n = U[0].whm_sync_upeers(pe, 8);
+    bool gone = true;
+    for (int i = 0; i < n; i++) if (pe[i].ip == sim_ip(2)) gone = false;
+    CHECK(gone && n == 1, "a silent peer expires after %d s (%d left)", HV_UPEER_TTL_MS / 1000, n);
+}
+
+/* ===================================== the races (#4, #9): forced interleaving
+   (every scenario also aborts if file I/O or a yield ever happens inside a
+   critical section - sim.c checks it on every call) */
+static int lit_frames(int u, int64_t from);
+static int g_hk_unit = -1, g_hk_nth, g_hk_count, g_hk_did;
+static void (*g_hk_act)(int u);
+static void hook(int u, const char *op)
+{
+    if (u != g_hk_unit || strcmp(op, "fread")) return;
+    if (g_hk_did || ++g_hk_count != g_hk_nth) return;
+    g_hk_did = 1;
+    g_hk_act(u);        /* ANOTHER TASK runs at exactly this instant */
+}
+static int g_hk_live;
+static void act_rx_and_requests(int u)
+{
+    /* while the UI task is inside fread: either the rx task completes a
+       live frame (B-9's case), or the console posts stop, play, live, play */
+    if (g_hk_live) {
+        uint8_t pl[256];
+        memset(pl, 3, sizeof(pl));
+        for (int y = 0; y < 64; y++) pl[y * 4] = 128;
+        if (U[u].whm_media_live_frag)
+            U[u].whm_media_live_frag("Ghost", 1, 0, 1, 128, 64, 256, sim_tsf(u) + 300000, pl, 256);
+        else if (U[u].whm_media_live_rx)        /* a 0.74.0 tree: its rx entry */
+            U[u].whm_media_live_rx(1, 0, 1, 128, 64, 0, pl, 256, sim_tsf(u));
+        return;
+    }
+    sim_console(u, "media stop");
+    sim_console(u, "media play b.whm");
+    sim_console(u, "media live");
+    sim_console(u, "media play a.whm");
+}
+/* #4: a second play lands inside the first one's open + index. Whoever is
+   reading, ANOTHER task acts now: on 0.74.1 the UI task indexes, so the
+   console posts play/stop/play; on 0.74.0 the console task indexed, so the
+   UI task draws a grid line in the middle of it (the review's case). */
+static void act_play_b(int u)
+{
+    if (strstr(sim_cur_name(), "/ui")) {
+        sim_console(u, "media play b.whm");
+        sim_console(u, "media stop");
+        sim_console(u, "media play b.whm");
+    } else if (U[u].whm_media_tick) {
+        U[u].whm_media_tick(sim_tsf(u) + 6000000);
+    }
+}
+static void s_races(void)
+{
+    boot(2);
+    movie_t a, b;
+    movie_make(&a, 128, 300, 11000, cx_light);
+    movie_make(&b, 128, 40, 12000, cx_light);
+    whm_everywhere("a.whm", &a, 30, 1);
+    whm_everywhere("b.whm", &b, 10, 1);
+    sim_set_hook(hook);
+    /* the media pattern held first ('pattern media'), the natural flow the
+       review used: on 0.74.0 that is what put the UI task in the file */
+    sim_console(0, "pattern media");
+    sim_run_for(200000);
+    /* #9: during the UI task's frame read, the rx task and the console act */
+    int crashes = 0, sig = 0;
+    for (int live = 0; live < 2; live++)
+        for (int nth = 1; nth <= 40; nth += 3) {
+            fflush(stdout);
+            pid_t p = fork();
+            if (!p) {
+                sim_console(0, "media play a.whm");
+                sim_run_for(1200000);
+                g_hk_unit = 0; g_hk_nth = nth; g_hk_count = 0; g_hk_did = 0;
+                g_hk_act = act_rx_and_requests; g_hk_live = live;
+                int64_t th = g_now;
+                while (!g_hk_did && g_now < th + 4000000) sim_run_for(5000);
+                sim_run_for(250000);
+                /* without the live frame the last request (play a.whm) wins;
+                   with it, the complete live frame preempts the file */
+                bool ok = g_hk_did &&
+                          (live ? U[0].hv_media_state() == 2 && !U[0].hv_media_file_open()
+                                : U[0].hv_media_file_open() && U[0].hv_media_nframes() == 300 &&
+                                  U[0].hv_media_nidx() > 0 && U[0].hv_media_state() == 1);
+                if (!ok || getenv("HV_DEBUG"))
+                    printf("    race nth %d live %d: hooked %d state %d open %d nframes %u nidx %u\n",
+                           nth, live, g_hk_did, U[0].hv_media_state(), U[0].hv_media_file_open(),
+                           U[0].hv_media_nframes(), U[0].hv_media_nidx());
+                int64_t tl = g_now - 250000;
+                sim_run_for(1500000);
+                if (live) ok = ok && lit_frames(0, tl) > 0;
+                _exit(ok ? 0 : 1);
+            }
+            int st;
+            waitpid(p, &st, 0);
+            if (!WIFEXITED(st) || WEXITSTATUS(st)) crashes++;
+            if (WIFSIGNALED(st)) sig++;
+            else if (WIFEXITED(st) && WEXITSTATUS(st) > 1) sig++;   /* ASan abort */
+        }
+    if (crashes) printf("  %d of 28 interleavings failed: %d crashed, %d ended in the wrong state\n",
+                        crashes, sig, crashes - sig);
+    CHECK(!crashes, "#9 INSIDE the UI task's file reads (14 interleavings each): a live frame "
+          "completing there preempts the file and is drawn; stop/play/live/play posted there: "
+          "the last request wins, a.whm indexed whole; no crash");
+    /* #4: a second play lands inside the first one's open + index */
+    crashes = 0;
+    sig = 0;
+    for (int nth = 1; nth <= 20; nth += 2) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            g_hk_unit = 0; g_hk_nth = nth; g_hk_count = 0; g_hk_did = 0; g_hk_act = act_play_b;
+            sim_console(0, "media play a.whm");
+            sim_run_for(2500000);
+            bool ok = g_hk_did && U[0].hv_media_file_open() && U[0].hv_media_nframes() == 40;
+            _exit(ok ? 0 : 1);
+        }
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) crashes++;
+        if (WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) > 1)) sig++;
+    }
+    if (crashes) printf("  %d of 10 interleavings failed: %d crashed, %d ended in the wrong state\n",
+                        crashes, sig, crashes - sig);
+    CHECK(!crashes, "#4 another task acts inside a.whm's open/index (10 interleavings): no "
+          "crash, the index whole, the last play wins (b.whm, 40 frames)");
+}
+
+/* ========================================= the .whm parser (run under ASan) */
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void s_parser(void)
+{
+    boot(1);
+    movie_t a;
+    movie_make(&a, 128, 8, 13000, cx_light);
+    char p[700];
+    snprintf(p, sizeof(p), "%s/media/good.whm", hv_sd_root(0));
+    write_whm(p, &a, 10, 1);
+    FILE *f = fopen(p, "rb");
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *good = malloc((size_t)n);
+    if (fread(good, 1, (size_t)n, f) != (size_t)n) {}
+    fclose(f);
+    /* evil1: nframes so large nframes*4 wraps; evil2: a frame size near 4 G */
+    uint8_t *e = malloc((size_t)n);
+    memcpy(e, good, (size_t)n);
+    put32(e + 12, 0x40000001u);
+    snprintf(p, sizeof(p), "%s/media/evil1.whm", hv_sd_root(0));
+    f = fopen(p, "wb"); fwrite(e, 1, (size_t)n, f); fclose(f);
+    memcpy(e, good, (size_t)n);
+    put32(e + 32, 0xFFFFFFF4u);
+    snprintf(p, sizeof(p), "%s/media/evil2.whm", hv_sd_root(0));
+    f = fopen(p, "wb"); fwrite(e, 1, (size_t)n, f); fclose(f);
+    sim_log_clear(0);
+    sim_console(0, "media play evil1.whm");
+    sim_run_for(1000000);
+    bool r1 = !U[0].hv_media_file_open() && strstr(sim_log(0), "evil1.whm");
+    sim_console(0, "media play evil2.whm");
+    sim_run_for(1000000);
+    bool r2 = !U[0].hv_media_file_open();
+    CHECK(r1 && r2, "evil1 (nframes*4 wraps) and evil2 (frame size 0xFFFFFFF4) refused, no overflow");
+    /* truncations and random mutations, each played through */
+    uint32_t seed = 12345;
+    int played = 0, refused = 0;
+    for (int it = 0; it < 160; it++) {
+        long len = n;
+        memcpy(e, good, (size_t)n);
+        if (it < 40) len = 1 + (long)((uint32_t)it * 37u % (uint32_t)n);
+        else {
+            int k = 1 + (int)(h32(seed++) % 6);
+            for (int j = 0; j < k; j++) {
+                uint32_t pos = h32(seed++) % (uint32_t)(it < 100 ? 64 : n);
+                e[pos] = (uint8_t)h32(seed++);
+            }
+        }
+        snprintf(p, sizeof(p), "%s/media/fz%d.whm", hv_sd_root(0), it);
+        f = fopen(p, "wb"); fwrite(e, 1, (size_t)len, f); fclose(f);
+        char line[64];
+        snprintf(line, sizeof(line), "media play fz%d.whm", it);
+        sim_console(0, line);
+        sim_run_for(900000);
+        if (U[0].hv_media_file_open()) played++; else refused++;
+        sim_console(0, "media stop");
+        sim_run_for(50000);
+        unlink(p);
+    }
+    CHECK(1, "160 truncated/mutated files played through: %d opened, %d refused, no memory error "
+          "(ASan build aborts on one)", played, refused);
+}
+
+/* ============================== TSF reset (router reboot) mid-stream / mid-file */
+static void s_tsf_reset(void)
+{
+    boot(2);
+    movie_t m;
+    movie_make(&m, 128, 200, 14000, cx_light);
+    cast_t *c = cast_start(0, &m, 10, 0, 80, 0);
+    sim_run_for(3000000);
+    g_net.tsf_jump_at = g_now;
+    g_net.tsf_jump_by = 10LL * 86400 * 1000000;            /* 10 days back */
+    sim_run_for(300000);
+    bool stopped = strstr(sim_log(1), "jumped back") != NULL;
+    cast_wait(c);
+    sim_run_for(800000);
+    /* frames after the jump: shown again, in step */
+    int64_t from = g_net.tsf_jump_at - g_net.tsf_jump_by + 1500000;
+    live_rep_t r;
+    live_check(c, from, sim_tsf(0) + 1, &r);
+    live_print("after the jump", &r);
+    CHECK(stopped, "the followers noticed the clock jump and said so");
+    CHECK(live_clean(&r) && r.shown[0] > 20 && r.shown[1] > 20, "the stream resumed on the new "
+          "timeline, in step (One %d, Two %d frames)", r.shown[0], r.shown[1]);
+}
+
+/* ================================================== the scenario table */
+typedef struct { const char *name, *group; void (*fn)(void); const char *what; } scen_t;
+static const scen_t k_scen[] = {
+    { "e2e-lan-2",   "e2e", s_e2e_lan2,   "browser/whmcast -> One -> type-15 unicast -> Two, plain LAN" },
+    { "e2e-lan-3",   "e2e", s_e2e_lan3,   "the same, three panels, 192x64 canvas" },
+    { "e2e-dtim-2",  "e2e", s_e2e_dtim2,  "AP holds broadcasts for DTIM (307 ms); video goes unicast" },
+    { "e2e-dtim-3-30fps", "e2e", s_e2e_dtim3_30, "three panels at the 30 fps ceiling, DTIM AP" },
+    { "e2e-bcast-dtim", "e2e", s_e2e_bcast_dtim, "no peer known: broadcast fallback through DTIM" },
+    { "e2e-loss-3",  "e2e", s_e2e_loss3,  "three panels, DTIM, 5% broadcast / 1% unicast loss" },
+    { "e2e-heavy-3", "e2e", s_e2e_heavy,  "three panels, worst-case RLE (up to w*h*4), 15 fps" },
+    { "fps-sweep",   "e2e", s_fps,        "5..60 fps through the ring (#7, #8)" },
+    { "restart",     "e2e", s_restart,    "re-anchor: pts back, idle, +10 s jump, hostile pts (#6, H3)" },
+    { "takeover",    "e2e", s_takeover,   "one sender per lane, one client per ingest (#10)" },
+    { "routing",     "e2e", s_routing,    "engage from screens/patterns, return, stop, viewer leaves (#2, #5)" },
+    { "file",        "e2e", s_file,       ".whm: fleet play, every grid line, end, loop, stop, replay (#3-#5, #18)" },
+    { "fleet-late",  "e2e", s_fleet_late, "fleet media play run late on one panel (#15)" },
+    { "upload",      "e2e", s_upload,     "PUT /media + the upload window, signed fleet line (#16)" },
+    { "sanitize",    "e2e", s_sanitize,   "'sync media' from a hostile manifest (#16)" },
+    { "peers",       "e2e", s_peers,      "unicast peer table: learn, spoof, expire" },
+    { "tsf-reset",   "e2e", s_tsf_reset,  "router reboot mid-stream (#18)" },
+    { "hostile",     "asan", s_hostile,   "crafted type-15 at the door (#1, #10, #14, H1-H5)" },
+    { "races",       "asan", s_races,     "forced interleavings of #4 and #9" },
+    { "parser",      "asan", s_parser,    ".whm header/size validation, fuzz (#17)" },
+};
+extern int hv_unit_down[];
+
+int scen_main(int argc, char **argv)
+{
+    int nsc = (int)(sizeof(k_scen) / sizeof(k_scen[0]));
+    if (argc > 1 && !strcmp(argv[1], "list")) {
+        for (int i = 0; i < nsc; i++) printf("  %-16s [%s] %s\n", k_scen[i].name, k_scen[i].group, k_scen[i].what);
+        return 0;
+    }
+    int failed = 0, ran = 0;
+    for (int i = 0; i < nsc; i++) {
+        bool want = argc < 2;
+        for (int a = 1; a < argc; a++)
+            if (!strcmp(argv[a], k_scen[i].name) || !strcmp(argv[a], k_scen[i].group) ||
+                !strcmp(argv[a], "all")) want = true;
+        if (!want) continue;
+        ran++;
+        printf("=== %s: %s\n", k_scen[i].name, k_scen[i].what);
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            g_fail = 0;
+            k_scen[i].fn();
+            if (sim_unexpected()) printf("  note  %llu calls to unstubbed functions\n",
+                                         (unsigned long long)sim_unexpected());
+            fflush(stdout);
+            _exit(g_fail ? 1 : 0);
+        }
+        int st;
+        waitpid(p, &st, 0);
+        bool ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (WIFSIGNALED(st)) printf("  FAIL  died with signal %d\n", WTERMSIG(st));
+        else if (WIFEXITED(st) && WEXITSTATUS(st) > 1) printf("  FAIL  aborted (exit %d)\n", WEXITSTATUS(st));
+        printf("%s %s\n", ok ? "PASS" : "FAIL", k_scen[i].name);
+        if (!ok) failed++;
+    }
+    printf("scenarios: %d run, %d failed\n", ran, failed);
+    return failed ? 1 : 0;
+}

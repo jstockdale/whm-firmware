@@ -263,6 +263,18 @@ esp_err_t whm_wifi_ip_str(char *out, size_t out_len)
     return ESP_OK;
 }
 
+/* this unit's IPv4 address and netmask, network byte order (0.74.1: the
+   unicast peer table keeps only same-subnet sources) */
+esp_err_t whm_wifi_ip4(uint32_t *ip, uint32_t *mask)
+{
+    esp_netif_t *nif = (s_desired == WHM_MODE_STA) ? s_netif_sta : s_netif_ap;
+    esp_netif_ip_info_t i;
+    if (!nif || esp_netif_get_ip_info(nif, &i) != ESP_OK) return ESP_FAIL;
+    *ip = i.ip.addr;
+    *mask = i.netmask.addr;
+    return ESP_OK;
+}
+
 int whm_wifi_ap_stations(void)
 {
     if (s_desired != WHM_MODE_SOFTAP) return -1;
