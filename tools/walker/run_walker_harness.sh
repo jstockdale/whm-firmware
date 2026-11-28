@@ -22,6 +22,8 @@ WK_V3=0                 # 0.74.2: windowed inputs, WORLD, rollback
 grep -q "^void whm_ui_walk_input_rx2" "$SRC/ui.c" && WK_V3=1
 FS5=0                   # 0.74.2: the flip at the line (FS-5)
 grep -q "^static void ui_line_wait(int64_t tf)" "$SRC/ui.c" && FS5=1
+DXA=0                   # 0.74.2-rc5: the direct write (display_hal.h)
+grep -q "^bool     whm_display_direct(void);" "$SRC/display_hal.h" && DXA=1
 CF="-std=gnu11 -O1 -w -fno-builtin -fno-stack-protector -fno-common \
     -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
 INC="-I tools/walker -I tools/walker/stubinc -I $SRC"
@@ -62,7 +64,7 @@ open(out + "/undef", "w").write("\n".join(undef) + "\n")
 PY
 for U in 0 1; do
     objcopy --redefine-syms="$OUT/map$U" "$OUT/unit.o" "$OUT/unit$U.o" &&
-    cc $CF $INC -DUNIT=$U -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -c tools/walker/stubs.c \
+    cc $CF $INC -DUNIT=$U -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -DHX_DXA=$DXA -c tools/walker/stubs.c \
         -o "$OUT/stubs$U.o" || { echo "stub build failed"; exit 2; }
     # everything else the panel references: a loud zero (the driver
     # reports any that the walker path actually calls)
@@ -90,4 +92,7 @@ cc -o "$OUT/walker" "$OUT/driver.o" "$OUT/unit0.o" "$OUT/unit1.o" \
 if [ "$WK_V3" = 1 ]; then API="world v3: windowed inputs, WORLD, rollback"
 else API="camera belt v$((CAM_V2 + 1))"; fi
 echo "walker harness: $SRC/ui.c ($API), ${SECS} s per run"
+# HX_KEEP=<path>: keep the built harness there too (the DIRECT gate runs it
+# several times without rebuilding)
+[ -n "$HX_KEEP" ] && cp "$OUT/walker" "$HX_KEEP"
 TZ=UTC "$OUT/walker" "$SECS"

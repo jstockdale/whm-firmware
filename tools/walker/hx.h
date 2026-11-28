@@ -29,6 +29,10 @@ int     hx_is_conductor(int unit);
 void    hx_delay(int unit, int64_t us);      /* a task spinning: time moves */
 void    hx_sleep(int unit, int64_t us);      /* a task blocked: time moves,
                                                 the core is free (FLIPLINE) */
+/* the direct write's bit planes (HX_DIRECT, 0.74.2-rc5) */
+int     hx_direct_on(void);
+uint16_t *hx_direct_buf(int unit);
+const uint32_t *hx_direct_spread(void);
 /* a fleet line running on this unit's fleet_exec task (0 = none) */
 int64_t hx_exec_deadline(int unit);
 int     hx_exec_every(int unit);

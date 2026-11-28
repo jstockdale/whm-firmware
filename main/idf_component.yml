@@ -4,8 +4,8 @@
 dependencies:
   idf:
     version: ">=5.3"
-  esphome/esp-hub75:
-    version: "^0.3.5"
+  # esphome/esp-hub75 (the HUB75 driver) is vendored since 0.74.2-rc5:
+  # components/esp-hub75 (0.3.6 + the walker's fast paths, WHM-PATCH.md)
   waveshare/qmi8658:
     version: "^1.0.1"
   waveshare/pcf85063a:

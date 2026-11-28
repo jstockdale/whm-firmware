@@ -121,7 +121,12 @@ GOCHAIR, SETUP, SIT, PACK (the camping quartet).
 ## 5. Layers + draw order (pat_walker, painter's)
 
 screen_x = world_x - (k*cam + 64*idx) for every layer (seam-
-continuous; lroundf like the platforms - one shared beat):
+continuous; lroundf like the platforms - one shared beat). cam is the
+ABSOLUTE camera (0.74.2-rc5): window origin + relative camera, exact in
+double; a periodic layer takes k*cam mod its period and places with
+floor, the trees' chunk ids are absolute - one camera, one picture,
+whichever window counts it (0.74.2-rc1..rc4 drew the layers against
+the relative camera: every 10-minute turn jumped them back k*600 px):
 
 1. wk_sky   - gradient by day-factor f; sun (r11, r15 at dusk;
    LIVING RIM hot-spot ~8 s/rev + breathing glow + 2 px ORBITING

@@ -553,6 +553,44 @@ static inline int32_t wk_cbase(int32_t id)   /* chunk id -> relative x */
 {
     return (id - s_org_id) * 64 - s_org_off;
 }
+/* THE PARALLAX ON THE ABSOLUTE WORLD (0.74.2-rc5; the owner, 18:27: "the
+   whole scene jerked and reset like the cameras moved suddenly"). FS-11
+   made the camera relative - 0 px at every window's start - and the
+   parallax layers kept drawing against it: at every 10-minute turn each
+   one jumped back k x 600 px (the sun 3.6, the moon and the wonders 24,
+   the stars and the birds 60, the comets 36, the clouds 90, the trees
+   420), and the trees showed the same stretch of forest every window. A
+   layer sits at k x the ABSOLUTE camera - origin + relative camera, an
+   exact sum in double - reduced by the period P its pattern repeats at
+   (exact: fmod), and placed with floor, so one absolute camera draws one
+   picture whichever window it is counted in. The trees don't repeat:
+   their chunk ids are absolute (tree-space in double). Drawing only. */
+enum { PAR_SUN, PAR_MOON, PAR_STAR, PAR_CLD, PAR_BIRD, PAR_COMET,
+       PAR_WONDER, PAR_N };
+static const struct { float k, p; } k_par[PAR_N] = {
+    { 0.006f, 900.0f }, { 0.04f, 900.0f }, { 0.10f, 512.0f },
+    { 0.15f, 640.0f }, { 0.10f, 640.0f }, { 0.06f, 560.0f },
+    { 0.04f, 2400.0f },
+};
+static inline double wk_cam_at_abs(float cam)    /* the camera, absolute */
+{
+    return (double)s_org_abs + (double)cam;
+}
+/* a layer's base: k x the absolute camera, mod its period, plus the
+   strip - the k*cam + 64*idx form, seam-continuous */
+static inline float wk_pbase(int i, float cam, int idx)
+{
+    return (float)fmod((double)k_par[i].k * wk_cam_at_abs(cam),
+                       (double)k_par[i].p) + 64.0f * (float)idx;
+}
+/* a position on a layer of period p: floor, not truncation - the same
+   pixel for the same absolute camera, whatever the sign on the way */
+static inline int wk_wrap(float v, int p)
+{
+    int i = (int)floorf(v) % p;
+    return i < 0 ? i + p : i;
+}
+
 static void wk_origin_set(int64_t anchor)
 {
     s_org_abs = (int64_t)llround((double)anchor *
@@ -2363,7 +2401,10 @@ static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
         }
     }
     if (x >= 0 && x < W && y >= 0 && y < H) {
-        whm_display_set_pixel((uint16_t)x, (uint16_t)y, r, g, b);
+        if (whm_direct_now.ok)      /* (rc5) straight into the planes */
+            whm_direct_px(&whm_direct_now, x, y, r, g, b);
+        else
+            whm_display_set_pixel((uint16_t)x, (uint16_t)y, r, g, b);
     }
 }
 
@@ -3958,10 +3999,10 @@ static void wk_comet(int64_t t, float cam, int idx, float f,
           (float)(s_comets[ci].d1 - s_comets[ci].dp + 1);
     float inten = (0.35f + 0.65f * ramp) * (1.0f - f / 0.45f);
     uint32_t nh = wk_h((uint32_t)ci * 40503u ^ 0xC03E7u);
-    float base = cam * 0.06f + 64.0f * (float)idx;
+    float base = wk_pbase(PAR_COMET, cam, idx);    /* (rc5) absolute */
     float wx = (float)(140u + nh % 360u) -
                (float)((double)t / 6.0e7);   /* slow proper motion */
-    int cx = (((int)(wx - base)) % 560 + 560) % 560 - 30;
+    int cx = wk_wrap(wx - base, 560) - 30;
     int cy = 5 + (int)((nh >> 9) % 8u);
     if (cx < -18 || cx > 80) return;
     uint8_t kr = 255, kg = 250, kb = 225;
@@ -4077,9 +4118,9 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
             wk_rect(0, y, W, 1, rr, gg, sb / 2);  /* a row (rc4) */
         }
     }
-    float base_slow = cam * 0.04f + 64.0f * (float)idx;
-    float base_star = cam * 0.10f + 64.0f * (float)idx;
-    float base_cld  = cam * 0.15f + 64.0f * (float)idx;
+    float base_slow = wk_pbase(PAR_MOON, cam, idx);   /* (rc5) absolute */
+    float base_star = wk_pbase(PAR_STAR, cam, idx);
+    float base_cld  = wk_pbase(PAR_CLD, cam, idx);
     if (f < 0.3f) {
         float dim = 1.0f - f / 0.3f;
         {   /* THE WORLDWIDE FOUR - constellations as citizens
@@ -4102,8 +4143,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
                 int cy0 = 1 + (int)((hc >> 10) % 22u);
                 for (int s9 = 0; s9 < 7; s9++) {
                     int wx2 = (cx0 + CPAT[ci][s9][0] * 3) % 512;
-                    int sx2 = ((int)((float)wx2 - base_star)
-                               % 512 + 512) % 512;
+                    int sx2 = wk_wrap((float)wx2 - base_star, 512);
                     if (sx2 >= W) continue;
                     int sy2 = cy0 + CPAT[ci][s9][1] * 3;
                     /* Owner's twinkle law: the centre breathes
@@ -4138,7 +4178,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
         for (int i = 0; i < 44; i++) {
             uint32_t h2 = wk_h(0x51A2u + (uint32_t)i * 747u);
             float wx = (float)(h2 % 512u);
-            int sx = ((int)(wx - base_star) % 512 + 512) % 512;
+            int sx = wk_wrap(wx - base_star, 512);
             if (sx >= W) continue;
             int sy = 1 + (int)((h2 >> 12) % 45u);
             float tw = 0.7f + 0.3f * sinf((float)t / 3.0e5f +
@@ -4153,8 +4193,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
                 wk_px(sx, sy, v, v, (uint8_t)(v / 2 + 40 * dim));
             }
         }
-        int mxi = (((int)(300.0f - base_slow)) % 900 + 900) % 900
-                  - 100;
+        int mxi = wk_wrap(300.0f - base_slow, 900) - 100;
         if (mxi > -12 && mxi < W + 12) {   /* MOON r9, scaled bite */
             for (int dy2 = -9; dy2 <= 9; dy2++)
                 for (int dx2 = -9; dx2 <= 9; dx2++) {
@@ -4196,9 +4235,8 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
                    infinity now (15% parallax) - it crosses the
                    sky because the DAY passes, not because the
                    walker walks. */
-                int sxi = (((int)(sunw -
-                           (cam * 0.006f + 64.0f * (float)idx)))
-                           % 900 + 900) % 900 - 100;
+                int sxi = wk_wrap(sunw - wk_pbase(PAR_SUN, cam, idx),
+                                  900) - 100;
                 /* strip offset stays FULL (seam continuity);
                    only the camera coupling shrinks to 15%. */
                 float dusk = hm > 17.0f ? (hm - 17.0f) / 3.0f : 0.0f;
@@ -4324,7 +4362,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
                        (float)((double)t / 1e6) * wvar;
             int bob = (int)(sinf((float)t / 4.0e6f +
                                  (float)(h2 & 15)) * 1.2f);
-            int sx = (((int)(wx - base_cld)) % 640 + 640) % 640 - 60;
+            int sx = wk_wrap(wx - base_cld, 640) - 60;
             /* (rc5) a cloud spans sx..sx+23: off this glass, it draws
                nothing - skip it, the same pixels */
             if (sx + 24 <= 0 || sx >= (int)W) continue;
@@ -4421,7 +4459,7 @@ static __attribute__((noinline)) void wk_birds(int64_t t, float cam, int idx, fl
     bool day = f > 0.5f && sw < 0.3f;
     bool syn = sw > 0.3f;
     if (!day && !syn) return;
-    float base = cam * 0.10f + 64.0f * (float)idx;
+    float base = wk_pbase(PAR_BIRD, cam, idx);     /* (rc5) absolute */
     /* CONTINUOUS SKIES (owner: birds vanished mid-flight - the
        15 s epoch reseeded the hash and reset elapsed, teleporting
        any bird on-screen; a crossing takes ~67 s of world-wrap and
@@ -4438,7 +4476,7 @@ static __attribute__((noinline)) void wk_birds(int64_t t, float cam, int idx, fl
         float head = 610.0f - (float)fmod(ts9 * 4.5, 640.0);
         for (int i = 0; i < 4; i++) {
             float wx = head + F9[i].off;
-            int sx = (((int)(wx - base)) % 640 + 640) % 640 - 20;
+            int sx = wk_wrap(wx - base, 640) - 20;
             if (sx < -6 || sx > 70) continue;
             int sy = 9 + ((i * 5) % 11) + F9[i].dy;
             int flap = (int)(t / 380000 + i * 3) & 1;
@@ -4459,7 +4497,7 @@ static __attribute__((noinline)) void wk_birds(int64_t t, float cam, int idx, fl
         }
     } else {                               /* synthwave pigeon */
         float wx = 300.0f - (float)fmod(ts9 * 2.2, 640.0);
-        int sx = (((int)(wx - base)) % 640 + 640) % 640 - 20;
+        int sx = wk_wrap(wx - base, 640) - 20;
         if (sx >= -6 && sx <= 70) {
             int sy = 12;
             int flap = (int)(t / 620000) & 1;
@@ -4729,9 +4767,9 @@ static __attribute__((noinline)) void wk_wonders(int64_t t, float cam, int idx, 
     bool evening = ((h >> 3) & 1u) == 0u;
     if (evening ? (lt.tm_hour < 17 || lt.tm_hour > 19)
                 : (lt.tm_hour < 8 || lt.tm_hour > 10)) return;
-    float base = cam * 0.04f + 64.0f * (float)idx;
+    float base = wk_pbase(PAR_WONDER, cam, idx);   /* (rc5) absolute */
     float wx = 700.0f + (float)((h >> 16) % 1500u);
-    int sx = (((int)(wx - base)) % 2400 + 2400) % 2400 - 24;
+    int sx = wk_wrap(wx - base, 2400) - 24;
     if (sx < -24 || sx > 70) return;
     float li = 0.55f + 0.45f * f;
     int pick = (int)((h >> 8) & 0xff);
@@ -4766,8 +4804,10 @@ static __attribute__((noinline)) void wk_flora(float cam, int idx, float f, int6
     /* TREE PARALLAX k=0.7, same k*cam+64*idx form as every sky
        layer (seam-continuous), lroundf like the platforms - one
        shared beat, no more off-phase chunk-origin stepping. */
-    float base = 0.7f * cam + 64.0f * (float)idx;
-    int32_t c0 = (int32_t)floorf(base / 64.0f);
+    /* (rc5) absolute tree-space - the forest goes on - in double: the
+       chunk ids and each chunk's screen offset exact */
+    double tb = 0.7 * wk_cam_at_abs(cam) + 64.0 * (double)idx;
+    int32_t c0 = (int32_t)floor(tb / 64.0);
     /* the plaza test is WORLD-fixed (k = 1): the relative camera */
     int32_t cw0 = wk_cid((float)s_cam_acc + 64.0f * (float)idx);
     for (int cj = cw0 - 1; cj <= cw0 + 2; cj++)
@@ -4775,7 +4815,7 @@ static __attribute__((noinline)) void wk_flora(float cam, int idx, float f, int6
     for (int ci = c0 - 1; ci <= c0 + 2; ci++) {
         uint32_t h = wk_h((uint32_t)ci * 2246822519u ^ 0xF10FAu);
         uint32_t roll = h % 100u;
-        int sxbase = (int)lroundf((float)(ci * 64) - base);
+        int sxbase = (int)lround((double)ci * 64.0 - tb);
         int gy = WK_GROUND - 1;
         if (roll < 30u) {                   /* LARGE tree */
             int wx = 10 + (int)((h >> 8) % 40u);
@@ -5520,6 +5560,9 @@ static void pat_walker(int64_t t)
     }
     fw_frame(t);                       /* the sky, to this frame's t */
     wk_show_announce(t);               /* (conductor) its zone label */
+    whm_display_direct();              /* (rc5) this frame's draw buffer:
+                                          wk_px writes it directly until
+                                          the flip */
     wp_switch(WP_SKY);
 
     float cam = wk_cam(t);
@@ -8429,6 +8472,7 @@ static __attribute__((noinline)) void ui_bench(void)
     volatile int64_t iacc = 0;
     uint32_t px = (uint32_t)W * H;
     if (!px) return;
+    bool dir = whm_display_direct();      /* (rc5) as a walker frame has it */
     int64_t t0 = esp_timer_get_time(), t1;
     for (int i = 0; i < 8; i++) whm_display_fill((uint8_t)(i * 9), 3, 7);
     t1 = esp_timer_get_time();
@@ -8445,6 +8489,14 @@ static __attribute__((noinline)) void ui_bench(void)
         for (int x = 0; x < W; x++) wk_px(x, y, 5, (uint8_t)x, (uint8_t)y);
     t1 = esp_timer_get_time();
     uint32_t wp_ns = (uint32_t)((t1 - t0) * 1000 / px);
+    t0 = t1;
+    if (dir)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                whm_direct_px(&whm_direct_now, x, y, (uint8_t)y, 7,
+                              (uint8_t)x);
+    t1 = esp_timer_get_time();
+    uint32_t dx_ns = dir ? (uint32_t)((t1 - t0) * 1000 / px) : 0;
     t0 = t1;
     for (int i = 0; i < 4096; i++) wk_px(-1 - (i & 7), i & 63, 1, 2, 3);
     t1 = esp_timer_get_time();
@@ -8479,11 +8531,13 @@ static __attribute__((noinline)) void ui_bench(void)
     t1 = esp_timer_get_time();
     uint32_t tm_ns = (uint32_t)((t1 - t0) * 10);
     (void)acc; (void)iacc;
-    printf("[B] fill %lu us | pixel: set_pixel %lu ns, wk_px %lu ns, off "
-           "the glass %lu ns, in a row rect %lu ns | sinf %lu ns | floorf "
-           "%lu ns | i64 div %lu ns | sky %lu us | wall_tm %lu ns\n",
+    printf("[B] fill %lu us | pixel: set_pixel %lu ns, wk_px %lu ns, "
+           "direct %s%lu ns, off the glass %lu ns, in a row rect %lu ns | "
+           "sinf %lu ns | floorf %lu ns | i64 div %lu ns | sky %lu us | "
+           "wall_tm %lu ns\n",
            (unsigned long)fill_us, (unsigned long)sp_ns,
-           (unsigned long)wp_ns, (unsigned long)off_ns,
+           (unsigned long)wp_ns, dir ? "" : "(none) ",
+           (unsigned long)dx_ns, (unsigned long)off_ns,
            (unsigned long)row_ns, (unsigned long)sin_ns,
            (unsigned long)flo_ns, (unsigned long)div_ns,
            (unsigned long)sky_us, (unsigned long)tm_ns);

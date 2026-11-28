@@ -1,5 +1,6 @@
 /*
- * display_hal.cpp - C bridge over esphome/esp-hub75's Hub75Driver.
+ * display_hal.cpp - C bridge over esp-hub75's Hub75Driver (vendored since
+ * 0.74.2-rc5 with the walker's fast paths: components/esp-hub75).
  *
  * Mirrors the structure of Waveshare's hub75_bridge.cpp but takes pins and
  * panel geometry from whm_board.h (single source of truth in this tree)
@@ -116,7 +117,30 @@ extern "C" void whm_display_blit_rgb888(uint16_t x, uint16_t y, uint16_t w, uint
 
 extern "C" void whm_display_flip(void)
 {
+    whm_direct_now.ok = 0;             /* the buffer is the panel's now */
     if (s_driver) s_driver->flip_buffer();
+}
+
+/* THE DIRECT WRITE (0.74.2-rc5): see display_hal.h */
+whm_direct_t whm_direct_now = {};   /* C linkage: display_hal.h */
+
+extern "C" bool whm_display_direct(void)
+{
+    whm_direct_now.ok = 0;
+    Hub75Direct hd{};
+    if (WHM_DIRECT_PLANES == 0 || !s_driver || !s_driver->direct(&hd) ||
+        hd.planes != WHM_DIRECT_PLANES)
+        return false;
+    whm_direct_now.base = hd.base;
+    whm_direct_now.row_words = hd.row_words;
+    whm_direct_now.plane_words = hd.plane_words;
+    whm_direct_now.rows = hd.num_rows;
+    whm_direct_now.w = hd.width;
+    whm_direct_now.h = hd.height;
+    whm_direct_now.planes = hd.planes;
+    whm_direct_now.spread = hd.spread;
+    whm_direct_now.ok = 1;
+    return true;
 }
 
 extern "C" void whm_display_set_brightness(uint8_t b)

@@ -1,20 +1,4 @@
 dependencies:
-  esphome/esp-hub75:
-    component_hash: 202ba936d1b18780903b734ce9e40b9ec04114dba7420714743018b3047753a8
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=4.4.0'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    targets:
-    - esp32
-    - esp32s2
-    - esp32s3
-    - esp32c6
-    - esp32p4
-    version: 0.3.6
   espressif/esp_codec_dev:
     component_hash: 420a8a931f8bdfc74ae89c4d2ce634823d10e1865b1e9bdb8428bfe4a1060def
     dependencies:
@@ -84,7 +68,6 @@ dependencies:
       type: service
     version: 5.8.2~1
 direct_dependencies:
-- esphome/esp-hub75
 - espressif/esp_codec_dev
 - espressif/mdns
 - idf
@@ -93,6 +76,6 @@ direct_dependencies:
 - waveshare/qmi8658
 - wolfssl/wolfssh
 - wolfssl/wolfssl
-manifest_hash: e421840b70b75028b5e242a6cd3f103a65bb40f1f6355903aa5744a4cf102db8
+manifest_hash: a2cb9c9fad89eb77f50aa983094acf18a60394a181325da9a1c7f5907ff443f5
 target: esp32s3
 version: 2.0.0

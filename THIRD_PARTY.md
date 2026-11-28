@@ -13,11 +13,16 @@ obligation either way is notice preservation.
 | `main/monocypher.{c,h}` (4.0.2) | monocypher.org | `BSD-2-Clause OR CC0-1.0` | yes | yes (keep notice) |
 | `main/minimp3.h` | github.com/lieff/minimp3 | `CC0-1.0` | yes | yes |
 
+## Vendored components (compiled into the binary)
+
+| Component | Upstream | License (SPDX) | GPLv3 now | BSD-3 later |
+|---|---|---|---|---|
+| `components/esp-hub75` (0.3.6, patched: `WHM-PATCH.md`) | github.com/esphome-libs/esp-hub75 - HUB75 LCD_CAM/GDMA panel driver | `MIT` | yes | yes (keep notice) |
+
 ## Managed components (linked)
 
 | Component | Role | License | GPLv3 now | BSD-3 later |
 |---|---|---|---|---|
-| `esphome__esp-hub75` | HUB75 LCD_CAM/GDMA panel driver | MIT | yes | yes |
 | `espressif__esp_codec_dev` | ES8311/ES7210 codec glue | Apache-2.0 | yes | yes |
 | `espressif__mdns` | mDNS responder | Apache-2.0 | yes | yes |
 | `pedrominatel__shtc3` | SHTC3 T/RH sensor | Apache-2.0 | yes | yes |

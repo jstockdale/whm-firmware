@@ -253,7 +253,17 @@ void F(whm_display_blit_rgb888)(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
         }
 }
 CHECK(whm_display_blit_rgb888);
+#if HV_DXA
+/* the walker's direct write (0.74.2-rc5): not here - the walker draws
+   through set_pixel in this harness (tools/walker covers the direct path) */
+whm_direct_t F(whm_direct_now);
+CHECK(whm_direct_now);
+bool F(whm_display_direct)(void) { F(whm_direct_now).ok = 0; return false; }
+CHECK(whm_display_direct);
+void F(whm_display_flip)(void) { F(whm_direct_now).ok = 0; hv_flip(UNIT); }
+#else
 void F(whm_display_flip)(void) { hv_flip(UNIT); }
+#endif
 CHECK(whm_display_flip);
 uint16_t F(whm_display_width)(void) { return 64; }
 CHECK(whm_display_width);

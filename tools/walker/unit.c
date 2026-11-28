@@ -269,3 +269,25 @@ void hx_ground_fuzz(int64_t a0, int nwin, uint32_t seed, hx_ground_t *o)
     }
 }
 #endif
+
+/* THE PARALLAX AT THE TURN (0.74.2-rc5): the layers drawn against the
+   camera - the sky (sun, moon, stars, clouds, comets), the wonders, the
+   trees, the birds - for the camera at 'cam' px into window 'anchor', at
+   TSF t, on strip idx. One absolute camera must draw one picture,
+   whichever window it is counted in (the 0.74.2 turn jumped every layer
+   back k x 600 px). */
+void hx_layers(int64_t anchor, float cam, int64_t t, int idx)
+{
+    hx_census_clock(t);
+    wk_origin_set(anchor);
+    s_cam_acc = cam;
+    s_w_idx = (uint8_t)idx;
+    s_sky_off_s = INT64_MIN;             /* this case's wall clock */
+    s_sky_off_ui = INT64_MIN;
+    wk_sky_prime();
+    float f = wk_daylight_at(t);
+    wk_sky(t, cam, idx, f);
+    wk_wonders(t, cam, idx, f);
+    wk_flora(cam, idx, f, t);
+    wk_birds(t, cam, idx, f, wk_synth_at(t));
+}

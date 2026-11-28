@@ -171,8 +171,36 @@ void F(whm_display_fill_rect)(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
         for (int i = x; i < x + w; i++) hx_pixel(UNIT, i, j, r, g, b);
 }
 CHECK(whm_display_fill_rect);
+#if HX_DXA
+/* the direct write (0.74.2-rc5): with HX_DIRECT the walker draws into this
+   panel's bit planes (the driver's layout, 8 planes, an identity gamma
+   table) and the driver reads the glass back out of them after the frame;
+   without it there is no direct path and wk_px goes through set_pixel */
+whm_direct_t F(whm_direct_now);
+CHECK(whm_direct_now);
+void F(whm_display_flip)(void) { F(whm_direct_now).ok = 0; }
+CHECK(whm_display_flip);
+bool F(whm_display_direct)(void)
+{
+    whm_direct_t *d = &F(whm_direct_now);
+    d->ok = 0;
+    if (!hx_direct_on()) return false;
+    d->base = hx_direct_buf(UNIT);
+    d->row_words = 8 * 64;
+    d->plane_words = 64;
+    d->rows = 32;
+    d->w = 64;
+    d->h = 64;
+    d->planes = 8;
+    d->spread = hx_direct_spread();
+    d->ok = 1;
+    return true;
+}
+CHECK(whm_display_direct);
+#else                                  /* an older tree: no direct write */
 void F(whm_display_flip)(void) { }
 CHECK(whm_display_flip);
+#endif
 uint16_t F(whm_display_width)(void) { return 64; }
 CHECK(whm_display_width);
 uint16_t F(whm_display_height)(void) { return 64; }

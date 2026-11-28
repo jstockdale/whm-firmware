@@ -211,10 +211,66 @@ static uint8_t g_fb_real[2][64][64][3];   /* what each panel last showed */
 #define SEN_G 3
 #define SEN_B 251                          /* no walker colour is this    */
 
+/* THE DIRECT WRITE'S PLANES (HX_DIRECT, 0.74.2-rc5): the walker writes
+   pixels straight into the driver's bit planes (main/display_hal.h). Here
+   each panel gets planes in the driver's layout - 32 rows, 8 planes of 64
+   words, bits 0-2 the upper half's R G B, 3-5 the lower's - and an
+   identity gamma table, so they hold the exact 8-bit colour. In this mode
+   the planes are the glass: every write the stubs take (set_pixel, the
+   fills, the sentinel) goes into them as well, in order with the direct
+   writes, and after each frame the glass is read back out of them. */
+static int g_direct;
+static uint16_t g_planes[2][32 * 8 * 64];
+static uint32_t g_spread[256];
+int hx_direct_on(void) { return g_direct; }
+uint16_t *hx_direct_buf(int u) { return g_planes[u]; }
+const uint32_t *hx_direct_spread(void) { return g_spread; }
+static void pl_init(void)
+{
+    for (int v = 0; v < 256; v++) {
+        uint32_t s = 0;
+        for (int k = 0; k < 8; k++)
+            if (v & (1 << k)) s |= 1u << (4 * k);
+        g_spread[v] = s;
+    }
+    for (size_t i = 0; i < sizeof(g_planes) / 2; i++)   /* control bits */
+        ((uint16_t *)g_planes)[i] = (uint16_t)(0xA5C0u ^ (i * 0x40u));
+}
+static void pl_put(int u, int x, int y, uint8_t r, uint8_t g, uint8_t b)
+{
+    int sh = y >= 32 ? 3 : 0;
+    uint16_t keep = (uint16_t)~(7u << sh);
+    uint16_t *p = &g_planes[u][(y & 31) * 512 + x];
+    for (int k = 0; k < 8; k++) {
+        unsigned bits = ((r >> k) & 1u) | (((g >> k) & 1u) << 1) |
+                        (((b >> k) & 1u) << 2);
+        p[k * 64] = (uint16_t)((p[k * 64] & keep) | (bits << sh));
+    }
+}
+static void pl_settle(int u)                 /* the planes -> the glass */
+{
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) {
+            const uint16_t *p = &g_planes[u][(y & 31) * 512 + x];
+            int sh = y >= 32 ? 3 : 0;
+            unsigned r = 0, g = 0, b = 0;
+            for (int k = 0; k < 8; k++) {
+                unsigned w = (unsigned)(p[k * 64] >> sh);
+                r |= (w & 1u) << k;
+                g |= ((w >> 1) & 1u) << k;
+                b |= ((w >> 2) & 1u) << k;
+            }
+            g_fb[u][y][x][0] = (uint8_t)r;
+            g_fb[u][y][x][1] = (uint8_t)g;
+            g_fb[u][y][x][2] = (uint8_t)b;
+        }
+}
+
 void hx_pixel(int u, int x, int y, uint8_t r, uint8_t g, uint8_t b)
 {
     if (x < 0 || x > 63 || y < 0 || y > 63) return;
     g_fb[u][y][x][0] = r; g_fb[u][y][x][1] = g; g_fb[u][y][x][2] = b;
+    if (g_direct) pl_put(u, x, y, r, g, b);
 }
 
 static void fb_sentinel(int u)
@@ -223,6 +279,7 @@ static void fb_sentinel(int u)
         for (int x = 0; x < 64; x++) {
             g_fb[u][y][x][0] = SEN_R; g_fb[u][y][x][1] = SEN_G;
             g_fb[u][y][x][2] = SEN_B;
+            if (g_direct) pl_put(u, x, y, SEN_R, SEN_G, SEN_B);
         }
 }
 
@@ -523,6 +580,7 @@ static xr_t cross_render(int64_t G, const int64_t fat[2])
             fb_sentinel(u);
             g_now = fat[u]; g_unit = u;
             if (u == 0) u0_hx_render_as(1, G); else u1_hx_render_as(0, G);
+            if (g_direct) pl_settle(u);
             x.diff[u] = fb_diff(g_fb[u], g_fb_real[other], &x.fx[u], &x.fy[u]);
             if (x.diff[u]) {
                 memcpy(x.a[u], g_fb[u][x.fy[u]][x.fx[u]], 3);
@@ -630,6 +688,7 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
             if (u == 0) { u0_hx_frame(G); u0_hx_state(&s[0]); }
             else        { u1_hx_frame(G); u1_hx_state(&s[1]); }
             g_unit = -1;
+            if (g_direct) pl_settle(u);   /* the glass out of the planes */
             if (s[u].st != r.pst[u]) {            /* the egg's states */
                 if (s[u].st == 24) r.ride_in[u]++;   /* WK_RIDE */
                 if (s[u].st == 15) r.base_in[u]++;   /* WK_BASE */
@@ -1032,6 +1091,59 @@ static int report(const scen_t *c, int seed, const res_t *r)
     return ok;
 }
 
+/* THE PARALLAX AT THE TURN (0.74.2-rc5; the owner, 18:27: "the whole scene
+   jerked and reset like the cameras moved suddenly"). At every 10-minute
+   window turn the camera restarts at 0 px of a window whose origin is 600
+   px on; since 0.74.2 (FS-11) the parallax layers drew against that
+   relative camera and every one jumped back k x 600 px (the trees 420 px).
+   The same absolute camera, counted at the end of window a (600 px in)
+   and at the start of window a + 1 (0 px in), must draw the same layers,
+   pixel for pixel - by day, at dusk, at night, under the synth sky and at
+   dawn, on both strips, at several origins; and in the middle of a window
+   (300.25 px into a, 900.25 px into a - 1). rc4: every case differs. */
+static int sky_turn_test(void)
+{
+    extern void u0_hx_layers(int64_t, float, int64_t, int);
+    static uint8_t keep[64][64][3];
+    const int64_t an[] = { 13266, 13355, 1, 250000 };
+    const int tod[] = { 9 * 60 + 40, 19 * 60, 23 * 60 + 30, 3 * 60 + 30,
+                        6 * 60 + 40 };
+    int ok = 1, n = 0, bad = 0;
+    g_census = 1;
+    u0_hx_setup(0, 2);
+    for (unsigned i = 0; i < sizeof(an) / sizeof(an[0]); i++)
+        for (unsigned j = 0; j < sizeof(tod) / sizeof(tod[0]); j++)
+            for (int idx = 0; idx < 2; idx++)
+                for (int mid = 0; mid < 2; mid++) {
+                    int64_t a = an[i] + 1;          /* the later window */
+                    int64_t t = a * 600LL * 1000000LL + 777000;
+                    /* the wall clock: tod minutes at this t (TZ=UTC) */
+                    g_t0 = g_now = t;
+                    g_wall0 = (DAY0 + (int64_t)tod[j] * 60) * 1000000LL;
+                    float c1 = mid ? 900.25f : 600.0f, c2 = mid ? 300.25f : 0.0f;
+                    fb_sentinel(0);
+                    u0_hx_layers(a - 1, c1, t, idx);
+                    memcpy(keep, g_fb[0], sizeof(keep));
+                    fb_sentinel(0);
+                    u0_hx_layers(a, c2, t, idx);
+                    int fx = 0, fy = 0;
+                    int d = fb_diff(g_fb[0], keep, &fx, &fy);
+                    n++;
+                    if (d) {
+                        bad++;
+                        if (bad <= 3)
+                            printf("SKYTURN origin %lld, %02d:%02d, strip %d, %s: %d px "
+                                   "differ, first (%d,%d)\n", (long long)an[i],
+                                   tod[j] / 60, tod[j] % 60, idx,
+                                   mid ? "mid-window" : "at the turn", d, fx, fy);
+                    }
+                }
+    ok = bad == 0;
+    printf("SKYTURN the parallax layers, one absolute camera in two windows: "
+           "%d cases, %d differ | %s\n", n, bad, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 #if WK_V3
 /* THE GROUND HOLDS (0.74.2-rc5; the owner, 17:25: "he walked off a
    platform into mid air ... and didn't fall"). Since P1 (v0.44.0) a
@@ -1096,6 +1208,8 @@ int main(int argc, char **argv)
     double secs = argc > 1 ? atof(argv[1]) : 400.0;
     g_verbose = getenv("HX_VERBOSE") != NULL;
     if (getenv("HX_LEAD")) g_input_lead = atoi(getenv("HX_LEAD"));
+    g_direct = getenv("HX_DIRECT") && atoi(getenv("HX_DIRECT"));
+    pl_init();
     /* FIELD: the owner's router, 92 days of TSF (cam ~7.96e6 px, float
        spacing 0.5 px), entered 580 s into a window - the rollover comes
        20 s in, then a full window. SMALL: a 1-day TSF. JOIN: B shows
@@ -1207,6 +1321,13 @@ int main(int argc, char **argv)
     if (!only || !strcmp(only, "FLIPLINE")) {
         pid_t pid = fork();
         if (pid == 0) { int k = flip_line_test(); fflush(stdout); _exit(k ? 0 : 1); }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;
+    }
+    if (!only || !strcmp(only, "SKYTURN")) {
+        pid_t pid = fork();
+        if (pid == 0) { int k = sky_turn_test(); fflush(stdout); _exit(k ? 0 : 1); }
         int st = 0;
         waitpid(pid, &st, 0);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;

@@ -163,15 +163,26 @@ nap made late. Expect E in the tens of microseconds and X at 0.
 task at the head of its next frame (that frame comes ~0.1 s late), and
 prints one line:
 
-    [B] fill F us | pixel: set_pixel A ns, wk_px B ns, off the glass C ns,
-        in a row rect D ns | sinf E ns | floorf G ns | i64 div H ns |
-        sky I us | wall_tm J ns
+    [B] fill F us | pixel: set_pixel A ns, wk_px B ns, direct K ns,
+        off the glass C ns, in a row rect D ns | sinf E ns | floorf G ns |
+        i64 div H ns | sky I us | wall_tm J ns
 
 A full-screen fill; one pixel through the driver, through the walker's
-wk_px, rejected off the glass, and as part of a one-row rect; then sinf,
-floorf, a 64-bit divide, one whole sky at the current time, and one
-wall-clock conversion. With the harness's count of what a frame does,
-these say what the `sky`/`back`/`land`/`fig` columns are made of.
+wk_px, written straight into the bit planes (rc5; `direct (none) 0 ns`
+when the build has no direct path), rejected off the glass, and as part
+of a one-row rect; then sinf, floorf, a 64-bit divide, one whole sky at
+the current time, and one wall-clock conversion. With the harness's
+count of what a frame does, these say what the `sky`/`back`/`land`/`fig`
+columns are made of. rc4 on the panel: fill 2,671 us, set_pixel 2,141 ns,
+wk_px 2,279 ns, sky 7,266 us.
+
+**The HUB75 driver is vendored** (0.74.2-rc5): `components/esp-hub75` is
+esp-hub75 0.3.6 (MIT) plus `whm-fastpath.diff` - a row-wise `fill`, a
+branch-free single pixel, and `direct()`, the frame's draw buffer for the
+walker's own pixel writes (`whm_direct_px`, `main/display_hal.h`). Why,
+what, and how to update it: `components/esp-hub75/WHM-PATCH.md`;
+`sh tools/hub75/run.sh` proves the vendored copy is the published one
+plus that diff and that every word it writes is the published driver's.
 
 ## Fleet viewer (tools/)
 

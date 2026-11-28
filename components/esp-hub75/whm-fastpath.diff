@@ -1,0 +1,281 @@
+--- a/include/hub75.h
++++ b/include/hub75.h
+@@ -122,6 +122,15 @@
+    */
+   void fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t r, uint8_t g, uint8_t b);
+ 
++  /**
++   * @brief The CPU's draw buffer for direct pixel writes (whm patch)
++   * @return false when the platform or the configuration has none (a
++   *         rotation, a layout or scan remap, more than 8 bit planes)
++   *
++   * Valid until the next flip_buffer(): ask again after every flip.
++   */
++  bool direct(Hub75Direct *d);
++
+   // ========================================================================
+   // Double Buffering API (if enabled in config)
+   // ========================================================================
+--- a/include/hub75_types.h
++++ b/include/hub75_types.h
+@@ -229,6 +229,27 @@
+ // These will emit compiler warnings when used, guiding users to new names
+ // ============================================================================
+ 
++/**
++ * @brief The CPU's draw buffer, for callers that write pixels themselves
++ *        (whm patch, 0.74.2-rc5). Valid until the next flip_buffer().
++ *
++ * Pixel (x, y) of a panel drawn without rotation, layout or scan remap:
++ * row = y < num_rows ? y : y - num_rows; its words, one per bit plane k,
++ * are base[row * row_words + k * plane_words + x]. Bits 0-2 hold the upper
++ * half's R G B (y < num_rows), bits 3-5 the lower half's; every other bit
++ * is the driver's (address, latch, output enable) and must be kept.
++ * spread[v] holds bit k of the gamma-corrected value of v at bit 4k.
++ */
++struct Hub75Direct {
++  uint16_t *base;
++  uint32_t row_words;
++  uint16_t plane_words;
++  uint16_t num_rows;
++  uint16_t width, height;
++  uint8_t planes;
++  const uint32_t *spread;
++};
++
+ using ScanPattern [[deprecated("Use Hub75ScanWiring instead")]] = Hub75ScanWiring;
+ using ShiftDriver [[deprecated("Use Hub75ShiftDriver instead")]] = Hub75ShiftDriver;
+ using PanelLayout [[deprecated("Use Hub75PanelLayout instead")]] = Hub75PanelLayout;
+--- a/src/core/hub75_driver.cpp
++++ b/src/core/hub75_driver.cpp
+@@ -133,11 +133,15 @@
+ }
+ 
+ HUB75_IRAM void Hub75Driver::set_pixel(uint16_t x, uint16_t y, uint8_t r, uint8_t g, uint8_t b) {
+-  // Single pixel is just a 1x1 draw_pixels call with RGB888 format
+-  uint8_t rgb[3] = {r, g, b};
+-  draw_pixels(x, y, 1, 1, rgb, Hub75PixelFormat::RGB888, Hub75ColorOrder::RGB, false);
++  // whm patch: the platform's own single-pixel path (its default is the
++  // 1x1 draw_pixels call this used to make)
++  if (dma_) {
++    dma_->set_pixel(x, y, r, g, b);
++  }
+ }
+ 
++bool Hub75Driver::direct(Hub75Direct *d) { return dma_ && dma_->direct(d); }
++
+ void Hub75Driver::clear() {
+   // Forward to platform DMA layer
+   if (dma_) {
+--- a/src/platforms/gdma/gdma_dma.cpp
++++ b/src/platforms/gdma/gdma_dma.cpp
+@@ -107,6 +107,7 @@
+   // Zero-copy architecture: DMA buffers ARE the display memory
+   // Note: For four-scan panels, dma_width_ is doubled and num_rows_ is halved
+   // to match the physical shift register layout
++  build_spread();  // whm patch: from the compile-time LUT; init() redoes it
+ }
+ 
+ GdmaDma::~GdmaDma() { GdmaDma::shutdown(); }
+@@ -237,6 +238,7 @@
+              lsbMsbTransitionBit_);
+   }
+ #endif
++  build_spread();  // whm patch: the LUT is final here
+ 
+   // Validate brightness OE configuration safety margins
+   if (!validate_brightness_config()) {
+@@ -694,6 +696,99 @@
+   }
+ }
+ 
++// ============================================================================
++// whm patch (0.74.2-rc5): fast paths for the configuration without rotation,
++// layout or scan remap and at most 8 bit planes - the words they write are
++// the words draw_pixels() and fill() write (proved by tools/hub75/ on the
++// host, against the driver as published)
++// ============================================================================
++
++// the single-pixel path moves R, G and B as one 3-bit group per half
++static_assert(G1_BIT == R1_BIT + 1 && B1_BIT == R1_BIT + 2 && G2_BIT == R2_BIT + 1 && B2_BIT == R2_BIT + 2,
++              "whm patch: R, G, B adjacent in each half");
++
++void GdmaDma::build_spread() {
++  for (int v = 0; v < 256; v++) {
++    uint32_t s = 0;
++    for (int k = 0; k < bit_depth_ && k < 8; k++) {
++      if (lut_[v] & (1u << k)) {
++        s |= 1u << (4 * k);
++      }
++    }
++    spread_[v] = s;
++  }
++}
++
++HUB75_IRAM inline bool GdmaDma::fast_ok() const {
++  return HUB75_BIT_DEPTH <= 8 && bit_depth_ == HUB75_BIT_DEPTH && rotation_ == Hub75Rotation::ROTATE_0 &&
++         !needs_layout_remap_ && !needs_scan_remap_ && virtual_height_ == 2 * num_rows_ &&
++         virtual_width_ == dma_width_ && row_buffers_[active_idx_] != nullptr;
++}
++
++// one run of a plane's words: keep the driver's bits, set the colour's
++__attribute__((always_inline)) static inline void fill_run(uint16_t *p, int n, uint16_t keep, uint16_t pat) {
++  if (n <= 0) {
++    return;
++  }
++  if (reinterpret_cast<uintptr_t>(p) & 2) {  // to a 32-bit boundary
++    *p = (uint16_t) ((*p & keep) | pat);
++    p++;
++    n--;
++  }
++  uint32_t *q = reinterpret_cast<uint32_t *>(p);
++  const uint32_t k2 = keep | ((uint32_t) keep << 16);
++  const uint32_t p2 = pat | ((uint32_t) pat << 16);
++  for (int i = n >> 1; i > 0; i--, q++) {
++    *q = (*q & k2) | p2;
++  }
++  if (n & 1) {
++    uint16_t *t = reinterpret_cast<uint16_t *>(q);
++    *t = (uint16_t) ((*t & keep) | pat);
++  }
++}
++
++HUB75_IRAM void GdmaDma::set_pixel(uint16_t x, uint16_t y, uint8_t r, uint8_t g, uint8_t b) {
++  if (!fast_ok()) [[unlikely]] {
++    PlatformDma::set_pixel(x, y, r, g, b);  // the 1x1 draw_pixels
++    return;
++  }
++  if (x >= virtual_width_ || y >= virtual_height_) [[unlikely]] {
++    return;
++  }
++  // bit k of each channel's corrected value, side by side in nibble k
++  const uint32_t c = spread_[r] | (spread_[g] << 1) | (spread_[b] << 2);
++  const bool lower = y >= num_rows_;
++  uint16_t *p = reinterpret_cast<uint16_t *>(row_buffers_[active_idx_][lower ? y - num_rows_ : y].data) + x;
++  const uint32_t sh = lower ? R2_BIT : R1_BIT;
++  const uint16_t keep = lower ? (uint16_t) ~RGB_LOWER_MASK : (uint16_t) ~RGB_UPPER_MASK;
++  const uint16_t pw = dma_width_;  // a local: the stores may not alias it
++#pragma GCC unroll 8
++  for (int k = 0; k < HUB75_BIT_DEPTH; k++) {
++    p[k * pw] = (uint16_t) ((p[k * pw] & keep) | (((c >> (4 * k)) & 7u) << sh));
++  }
++}
++
++bool GdmaDma::direct(Hub75Direct *d) {
++  if (!d || !fast_ok()) {
++    return false;
++  }
++  RowBitPlaneBuffer *rb = row_buffers_[active_idx_];
++  for (int row = 1; row < num_rows_; row++) {  // one allocation, rows in order
++    if (rb[row].data != rb[0].data + row * rb[0].buffer_size) {
++      return false;
++    }
++  }
++  d->base = reinterpret_cast<uint16_t *>(rb[0].data);
++  d->row_words = (uint32_t) (rb[0].buffer_size / 2);
++  d->plane_words = dma_width_;
++  d->num_rows = num_rows_;
++  d->width = virtual_width_;
++  d->height = virtual_height_;
++  d->planes = bit_depth_;
++  d->spread = spread_;
++  return true;
++}
++
+ HUB75_IRAM void GdmaDma::fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t r, uint8_t g, uint8_t b) {
+   // Always write to active buffer (CPU drawing buffer)
+   RowBitPlaneBuffer *target_buffers = row_buffers_[active_idx_];
+@@ -740,6 +835,29 @@
+   const size_t bit_plane_stride = dma_width_ * 2;
+   const bool identity_transform = (rotation_ == Hub75Rotation::ROTATE_0) && !needs_layout_remap_ && !needs_scan_remap_;
+ 
++  // whm patch (0.74.2-rc5): whole runs of words, row by row. A physical row
++  // holds the pixel at y = row (bits 0-2) and at y = row + num_rows_ (bits
++  // 3-5) in the same words, so a row the rect covers in both halves is one
++  // pass; the run is written 32 bits at a time. The words come out exactly
++  // as the per-pixel loop below leaves them.
++  if (identity_transform && fast_ok()) {
++    const int y0 = y, y1 = y + h;
++    for (int row = 0; row < num_rows_; row++) {
++      const bool up = row >= y0 && row < y1;
++      const bool lo = row + num_rows_ >= y0 && row + num_rows_ < y1;
++      if (!up && !lo) {
++        continue;
++      }
++      const uint16_t keep = (uint16_t) ~((up ? RGB_UPPER_MASK : 0) | (lo ? RGB_LOWER_MASK : 0));
++      uint8_t *row_ptr = target_buffers[row].data;
++      for (int bit = 0; bit < bit_depth_; bit++) {
++        const uint16_t pat = (uint16_t) ((up ? upper_patterns[bit] : 0) | (lo ? lower_patterns[bit] : 0));
++        fill_run(reinterpret_cast<uint16_t *>(row_ptr + bit * bit_plane_stride) + x, w, keep, pat);
++      }
++    }
++    return;
++  }
++
+   // Fill loop
+   for (uint16_t dy = 0; dy < h; dy++) {
+     for (uint16_t dx = 0; dx < w; dx++) {
+--- a/src/platforms/gdma/gdma_dma.h
++++ b/src/platforms/gdma/gdma_dma.h
+@@ -92,6 +92,16 @@
+   void fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t r, uint8_t g, uint8_t b) override;
+ 
+   /**
++   * @brief One pixel straight into the bit planes (whm patch)
++   */
++  void set_pixel(uint16_t x, uint16_t y, uint8_t r, uint8_t g, uint8_t b) override;
++
++  /**
++   * @brief The CPU's draw buffer for direct writes (whm patch)
++   */
++  bool direct(Hub75Direct *d) override;
++
++  /**
+    * @brief Swap front and back buffers (double buffer mode only)
+    */
+   void flip_buffer() override;
+@@ -130,6 +140,10 @@
+   // BCM timing calculation (calculates lsbMsbTransitionBit for OE control)
+   void calculate_bcm_timings();
+ 
++  // whm patch: spread_[v] = bit k of lut_[v] at bit 4k (bit depth <= 8)
++  void build_spread();
++  bool fast_ok() const;
++
+   gdma_channel_handle_t dma_chan_;
+   const uint8_t bit_depth_;         // Bit depth from config (6, 7, 8, 10, or 12)
+   uint8_t lsbMsbTransitionBit_;     // BCM optimization threshold (calculated at init)
+@@ -171,6 +185,8 @@
+   // Brightness control (implementation of base class interface)
+   uint8_t basis_brightness_;  // 1-255
+   float intensity_;           // 0.0-1.0
++
++  uint32_t spread_[256];  // whm patch: see build_spread()
+ };
+ 
+ }  // namespace hub75
+--- a/src/platforms/platform_dma.h
++++ b/src/platforms/platform_dma.h
+@@ -232,6 +232,22 @@
+   }
+ 
+   /**
++   * @brief Set one pixel (whm patch). Default: a 1x1 draw_pixels.
++   */
++  virtual void set_pixel(uint16_t x, uint16_t y, uint8_t r, uint8_t g, uint8_t b) {
++    const uint8_t rgb[3] = {r, g, b};
++    draw_pixels(x, y, 1, 1, rgb, Hub75PixelFormat::RGB888, Hub75ColorOrder::RGB, false);
++  }
++
++  /**
++   * @brief The CPU's draw buffer for direct writes (whm patch). Default: none.
++   */
++  virtual bool direct(Hub75Direct *d) {
++    (void) d;
++    return false;
++  }
++
++  /**
+    * @brief Clear all pixels to black
+    *
+    * In single-buffer mode: Clears the visible display immediately.

@@ -335,7 +335,10 @@ Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the
    ~60 fps with `naps` 120-180, `wake +` in the tens of us and `0 past`;
    no `task_wdt` lines on the console (core 1's idle task runs). Run
    `walk bench` once on the owner and once on a follower: the `[B]` line
-   (rc4) is what the draw is made of. Film the
+   (rc4) is what the draw is made of; rc5 adds `direct` (a pixel written
+   straight into the bit planes) - PASS (rc5): `fill` a few hundred us
+   (rc4: 2,671), `wk_px` and `direct` under 1 us (rc4: 2.3 us), `sky`
+   well under rc4's 7.3 ms. Film the
    bezel at 240 fps while he crosses it: his two halves change on the
    same camera frame (0.74.1: up to two frames apart).
 2. Inputs. `walk jump`, `walk l`, `walk r` from either panel. PASS: the

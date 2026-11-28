@@ -218,7 +218,7 @@ offset between TSF-elapsed and local-crystal-elapsed time in ppm.
 ## Layout
 
     main/whm_board.h      single source of truth for wiring
-    main/display_hal.*    C bridge over esphome/esp-hub75
+    main/display_hal.*    C bridge over the HUB75 driver (components/esp-hub75)
     main/patterns.c       validation patterns + pacing stats
     main/storage_test.c   SDMMC mount + throughput bench
     main/sensors_test.c   I2C scan, IMU, T/RH, RTC
