@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <limits.h>
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -2475,7 +2476,16 @@ static bool wk_wall_tm(int64_t t, struct tm *lt)
     if (utc < 1735689600LL) return false;     /* pre-2025: not a time */
     int tz = s_sky_tz_ui == INT16_MIN ? s_sky_own_ui : s_sky_tz_ui;
     time_t loc = (time_t)(utc + (int64_t)tz * 60);
-    gmtime_r(&loc, lt);
+    /* (rc5) a frame asks ~10 times for the same second: the last
+       answer, kept - the same struct gmtime_r would fill. The display
+       task's alone: the sim, the scene and the bench all run on it */
+    static time_t c_loc = (time_t)-1;
+    static struct tm c_tm;
+    if (loc != c_loc) {
+        gmtime_r(&loc, &c_tm);
+        c_loc = loc;
+    }
+    *lt = c_tm;
     return true;
 }
 
@@ -4165,43 +4175,57 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
                 uint8_t sunr = (uint8_t)(220 - dusk * 30.0f);
                 uint8_t sung = (uint8_t)(185 - dusk * 125.0f);
                 uint8_t sunb = (uint8_t)(70 - dusk * 62.0f);
-                for (int dy2 = -rr2; dy2 <= rr2; dy2++)
-                    for (int dx2 = -rr2; dx2 <= rr2; dx2++) {
+                /* (rc5) a sun on another panel's glass draws nothing
+                   here: the disc reaches rr2 from sxi and a ray rr2 + 6
+                   (L9 <= 1.1 * Lb <= 6.6) - skip the lot, the same
+                   pixels. On the glass, the disc's inside in runs - one
+                   rect a row - and what the rim reads of the time,
+                   once a frame: the same values every rim pixel took */
+                if (sxi + rr2 + 8 < 0 || sxi - rr2 - 8 >= (int)W)
+                    goto sun_done;
+                float tph = (float)t / 8.0e6f;
+                float brth = 0.86f + 0.14f * sinf((float)t / 9.0e6f);
+                for (int dy2 = -rr2; dy2 <= rr2; dy2++) {
+                    int py2 = sy + dy2;
+                    if (py2 >= WK_GROUND) continue;
+                    if (sw > 0.3f && ((py2 & 3) == 3) &&
+                        dy2 > -2) continue;   /* synth lines */
+                    int run0 = INT_MIN;       /* the inside, gathered */
+                    for (int dx2 = -rr2; dx2 <= rr2 + 1; dx2++) {
                         int q2 = dx2 * dx2 + dy2 * dy2;
-                        if (q2 > rr2 * rr2 + 1) continue;
-                        int py2 = sy + dy2;
-                        if (py2 >= WK_GROUND) continue;
-                        if (sw > 0.3f && ((py2 & 3) == 3) &&
-                            dy2 > -2) continue;   /* synth lines */
-                        if (q2 > (rr2 - 1) * (rr2 - 1)) {
-                            /* LIVING RIM: a soft hot-spot rotates
-                               (~8s/rev) over a breathing glow */
-                            float ang = atan2f((float)dy2,
-                                               (float)dx2);
-                            /* TWO-SIDED GLOW (owner): the single
-                               sharpened hot-spot becomes two
-                               SMOOTH counter-traveling lobes -
-                               brighter, wide, running around both
-                               sides and crossing like breath. */
-                            float g1 = 0.5f + 0.5f *
-                                cosf(ang - (float)t / 8.0e6f);
-                            float g2 = 0.5f + 0.5f *
-                                cosf(ang + (float)t / 8.0e6f);
-                            float brth = 0.86f + 0.14f *
-                                sinf((float)t / 9.0e6f);
-                            float lum = brth * (0.52f +
-                                0.42f * g1 + 0.42f * g2);
-                            if (lum > 1.30f) lum = 1.30f;
-                            wk_px(sxi + dx2, py2,
-                                  (uint8_t)(sunr * lum > 255 ? 255
-                                   : sunr * lum),
-                                  (uint8_t)(sung * lum > 255 ? 255
-                                   : sung * lum),
-                                  (uint8_t)(sunb * lum));
-                        } else {
-                            wk_px(sxi + dx2, py2, sunr, sung, sunb);
+                        bool on = dx2 <= rr2 && q2 <= rr2 * rr2 + 1;
+                        bool rim = on && q2 > (rr2 - 1) * (rr2 - 1);
+                        if (on && !rim) {
+                            if (run0 == INT_MIN) run0 = dx2;
+                            continue;
                         }
+                        if (run0 != INT_MIN) {
+                            wk_rect(sxi + run0, py2, dx2 - run0, 1,
+                                    sunr, sung, sunb);
+                            run0 = INT_MIN;
+                        }
+                        if (!rim) continue;
+                        /* LIVING RIM: a soft hot-spot rotates
+                           (~8s/rev) over a breathing glow */
+                        float ang = atan2f((float)dy2, (float)dx2);
+                        /* TWO-SIDED GLOW (owner): the single
+                           sharpened hot-spot becomes two
+                           SMOOTH counter-traveling lobes -
+                           brighter, wide, running around both
+                           sides and crossing like breath. */
+                        float g1 = 0.5f + 0.5f * cosf(ang - tph);
+                        float g2 = 0.5f + 0.5f * cosf(ang + tph);
+                        float lum = brth * (0.52f +
+                            0.42f * g1 + 0.42f * g2);
+                        if (lum > 1.30f) lum = 1.30f;
+                        wk_px(sxi + dx2, py2,
+                              (uint8_t)(sunr * lum > 255 ? 255
+                               : sunr * lum),
+                              (uint8_t)(sung * lum > 255 ? 255
+                               : sung * lum),
+                              (uint8_t)(sunb * lum));
                     }
+                }
                 {   /* THE CROWN v4 (owner's brief): the rays sway
                        TOGETHER - one global phase carries the
                        whole crown, and COUPLING FOLLOWS LENGTH:
@@ -4250,6 +4274,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
                         }
                     }
                 }
+            sun_done:;
             }
         }
     }
@@ -4264,6 +4289,9 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
             int bob = (int)(sinf((float)t / 4.0e6f +
                                  (float)(h2 & 15)) * 1.2f);
             int sx = (((int)(wx - base_cld)) % 640 + 640) % 640 - 60;
+            /* (rc5) a cloud spans sx..sx+23: off this glass, it draws
+               nothing - skip it, the same pixels */
+            if (sx + 24 <= 0 || sx >= (int)W) continue;
             int sy = 4 + (int)((h2 >> 10) % 12u) + bob;
             uint8_t cv = (uint8_t)(cf * 120.0f);
             uint8_t cr = cv + 45, cg = cv + 47, cb = cv + 55;
@@ -4497,11 +4525,10 @@ static void wk_tree_pine(int sx, int gy, float li, float sw,
         for (int y2 = 0; y2 < tierh; y2++) {
             int hw = maxw - (y2 * maxw) / tierh;
             if (hw < 1) hw = 1;
-            for (int dx2 = -hw; dx2 <= hw; dx2++)
-                wk_px(sx + dx2, ty0 - y2,
-                      (ti + y2) & 1 ? d1r : d0r,
-                      (ti + y2) & 1 ? d1g : d0g,
-                      (ti + y2) & 1 ? d1b : d0b);
+            wk_rect(sx - hw, ty0 - y2, 2 * hw + 1, 1,  /* a row (rc5) */
+                    (ti + y2) & 1 ? d1r : d0r,
+                    (ti + y2) & 1 ? d1g : d0g,
+                    (ti + y2) & 1 ? d1b : d0b);
         }
     }
     (void)total;
