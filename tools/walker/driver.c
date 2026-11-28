@@ -1032,6 +1032,65 @@ static int report(const scen_t *c, int seed, const res_t *r)
     return ok;
 }
 
+#if WK_V3
+/* THE GROUND HOLDS (0.74.2-rc5; the owner, 17:25: "he walked off a
+   platform into mid air ... and didn't fall"). Since P1 (v0.44.0) a
+   user-driven walker never asked what was under his feet. Two runs of
+   one panel's real sim, no network:
+   - the owner's bench replayed: window 13355, three panels wide, the
+     wall clock at its 17:16 start, One's four inputs at the steps it
+     sent them - 'walk jump' as he climbed a ladder, 'walk l', 'walk r',
+     'walk jump' (the replay matches all 120 of One's [W] samples);
+   - a driven walker for six hours (dusk into the night): every 2-8 s
+     left, right, stop, jump, or 'walk to' a point on the glass or just
+     off it.
+   rc4 (and rc3): the bench window 533 steps in WALK on nothing, the
+   longest run 275 (9 s); the driven six hours 276,603, one run 7.8 min.
+   PASS: he never walks on air - two steps in a row in WALK with nothing
+   under his feet (one step can happen on his own: a climb ends within
+   1 px of a platform's end, a landing in a gap's rim; the next step
+   walks him on or drops him) - and no 'walk to' bounces him back across
+   a gap it has just jumped. */
+typedef struct {
+    long windows, steps, inputs, user_steps;
+    long air, air_run;
+    long user_falls, lips, rim_stops, plat_jumps;
+    long bounces;
+} gnd_t;
+extern void u0_hx_ground_bench(gnd_t *);
+extern void u0_hx_ground_fuzz(int64_t, int, uint32_t, gnd_t *);
+static int ground_one(const char *what, const gnd_t *g)
+{
+    int pass = g->air_run <= 1 && g->bounces == 0;
+    printf("GROUND %s | %ld windows, %ld steps, %ld inputs (%ld steps "
+           "user-driven) | WALK on nothing %ld steps, longest run %ld | "
+           "fell off an edge %ld, long jumps at a gap's lip %ld, jumps "
+           "from a platform %ld, 'walk to' stopped at a gap's rim %ld, "
+           "bounced back %ld | %s\n", what, g->windows, g->steps,
+           g->inputs, g->user_steps, g->air, g->air_run, g->user_falls,
+           g->lips, g->plat_jumps, g->rim_stops, g->bounces,
+           pass ? "PASS" : "FAIL");
+    return pass;
+}
+static int ground_test(void)
+{
+    g_census = 1;                          /* one panel, no network */
+    g_t0 = g_now = 13355LL * 600 * 1000000LL;
+    /* window 13355 began 17:16:16.4 on the panels' clock (One's 'sync':
+       TSF 8013594.266 s at 17:26:10.705); TZ=UTC here, so the wall
+       clock is the local time */
+    g_wall0 = (DAY0 - 86400 + 17 * 3600 + 16 * 60 + 16) * 1000000LL +
+              400000;
+    u0_hx_setup(0, 3);
+    gnd_t g;
+    u0_hx_ground_bench(&g);
+    int ok = ground_one("the 17:24 bench, window 13355  ", &g);
+    u0_hx_ground_fuzz(13356, 36, 7u, &g);
+    ok &= ground_one("driven, 6 h from 17:26        ", &g);
+    return ok;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     double secs = argc > 1 ? atof(argv[1]) : 400.0;
@@ -1152,6 +1211,15 @@ int main(int argc, char **argv)
         waitpid(pid, &st, 0);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;
     }
+#if WK_V3
+    if (!only || !strcmp(only, "GROUND")) {
+        pid_t pid = fork();
+        if (pid == 0) { int k = ground_test(); fflush(stdout); _exit(k ? 0 : 1); }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;
+    }
+#endif
     for (unsigned i = 0; i < sizeof(sc) / sizeof(sc[0]); i++) {
         if (only && strncmp(sc[i].name, only, strlen(only)) != 0) continue;
         if (!only && sc[i].name[0] == 'X') continue;

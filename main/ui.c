@@ -1741,14 +1741,43 @@ static void wk_step(int64_t t, uint8_t n)
             if (s_wkc.vx) s_wk.x += (float)s_wk.dir * s_wk.spd;
             s_wk.phase++;
             int ufy = (int)lroundf(s_wk.y);
-            if (s_wkc.jump && ufy >= WK_GROUND - 0) {
-                s_wkc.jump = 0;
+            /* THE GROUND STILL HOLDS HIM (0.74.2-rc5; the owner, 17:25:
+               "he walked off a platform into mid air ... and didn't
+               fall"). Since P1 this branch moved him and never asked what
+               was under his feet: 'walk l' on a platform walked him off
+               its end and on along the air, 22 px up, for as long as USER
+               mode lasted (10 s after the last input). The user steers;
+               the world's rules hold, and no autonomy draw is taken:
+               - nothing under him: he falls, as off an edge on his own;
+               - at an open gap's lip (on the ground, moving): the long
+                 jump, as on his own - traversal guaranteed. 'walk to' a
+                 point inside the gap stops him at its rim instead, and a
+                 point short of the lip is reached first;
+               - 'walk jump' winds up wherever something holds him - on a
+                 platform too (it asked for ground level, and dropped a
+                 press on a platform as if he were in the air). */
+            bool held = wk_support(s_wk.x, ufy);
+            bool lip = s_wkc.vx && ufy >= WK_GROUND &&
+                       wk_in_open_gap(s_wk.x + (float)s_wk.dir * 2.0f);
+            if (lip && s_wkc.seek) {
+                if (wk_in_open_gap(s_wkc.seekx)) {
+                    s_wkc.seek = 0;          /* asked into the gap: he */
+                    s_wkc.vx = 0;            /* stands at its rim      */
+                    lip = false;
+                } else if ((s_wkc.seekx - s_wk.x) * (float)s_wk.dir <= 2.0f) {
+                    lip = false;             /* he arrives first */
+                }
+            }
+            if ((s_wkc.jump && held) || lip) {
                 s_wk.st = WK_CROUCH;     /* the CHARGED long jump -
                                             user gets the good one */
                 s_wk.timer = 8;
-            } else {
-                s_wkc.jump = 0;          /* airborne press: consumed */
+            } else if (!held) {
+                s_wk.st = WK_FALL;       /* off the edge */
+                s_wk.vy = 0;
             }
+            s_wkc.jump = 0;              /* a press with nothing under
+                                            him: consumed */
             break;
         }
         s_wk.x += (float)s_wk.dir * s_wk.spd;

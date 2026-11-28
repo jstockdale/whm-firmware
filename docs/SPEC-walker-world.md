@@ -108,6 +108,15 @@ GOCHAIR, SETUP, SIT, PACK (the camping quartet).
   heel-turn, stop holds ground, jump = the charged windup;
   autonomy draws SKIPPED while USER (identical on every replica
   because the input log is shared); 300-step shake-off.
+  0.74.2-rc5, the ground still holds him (until then USER mode
+  never asked what was under his feet: steered off a platform he
+  walked on along the air until it ran out): nothing under him ->
+  FALL, as off an edge on his own; on the ground, moving, at an
+  open gap's lip -> the charged long jump, as on his own ('walk to'
+  a point inside the gap stops him at its rim; a point short of
+  the lip is reached first); the jump winds up wherever something
+  holds him, a platform too (it needed ground level). A press
+  made while he is not walking waits for his next walking step.
 
 ## 5. Layers + draw order (pat_walker, painter's)
 

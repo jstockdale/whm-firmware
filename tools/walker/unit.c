@@ -152,3 +152,120 @@ void hx_census(int64_t tsf0, double hours, hx_census_t *o)
         t = nt;
     }
 }
+
+#if WK_V3
+/* THE GROUND HOLDS (0.74.2-rc5): ONE panel's real sim through whole
+   windows with user inputs fed at their steps, as the fleet's inputs
+   arrive - and every step that ends with him in WALK and nothing under
+   his feet counted. The owner's bench (17:24:46-17:25:01, window 13355,
+   three panels): 'walk jump' as he climbed a ladder, then 'walk l',
+   'walk r', 'walk jump' - USER mode walked him off a platform's end and
+   on along the air, 22 px up, until it ran out (since P1, v0.44.0). */
+typedef struct { uint32_t step; uint8_t act; float arg; } hx_gin_t;
+typedef struct {
+    long windows, steps, inputs, user_steps;
+    long air, air_run;              /* WALK with nothing under him: the
+                                       steps, and the longest run */
+    long user_falls, lips, rim_stops, plat_jumps;
+    long bounces;                   /* one 'walk to', a long jump back */
+} hx_ground_t;
+
+static void hx_g_window(int64_t a, const hx_gin_t *in, int nin,
+                        hx_ground_t *o)
+{
+    int64_t t = a * WK_ANCHOR_US + 1000;
+    hx_census_clock(t);
+    pat_walker(t);                          /* the window's respawn */
+    o->windows++;
+    uint32_t win = wk_last_counter(s_wk_anchor) + 1u;
+    int k = 0;
+    long run = 0;
+    int jd = 0;                     /* this 'walk to's last long jump */
+    while (s_wk_steps < win) {
+        /* an input reaches the log a few steps before its step, as one
+           from the wire does (the log holds 48: fed as they come) */
+        while (k < nin && in[k].step <= s_wk_steps + 3) {
+            whm_ui_walk_input_rx2(in[k].act, a, in[k].step, in[k].arg);
+            wk_inputs_drain();
+            o->inputs++;
+            k++;
+        }
+        int64_t ts = s_wk_anchor * WK_ANCHOR_US +
+                     (int64_t)(s_wk_steps + 1) * WK_TICK_US;
+        hx_census_clock(ts);
+        __typeof__(s_wk) pre = s_wk;
+        __typeof__(s_wkc) prec = s_wkc;
+        wk_advance_one(ts, s_w_n);
+        s_wk_steps++;
+        o->steps++;
+        bool user = pre.st == WK_WALK && prec.mode == 1 &&
+                    s_wk_steps - 1 < prec.until;
+        if (user) o->user_steps++;
+        if (user && s_wk.st == WK_FALL) o->user_falls++;
+        if (user && s_wk.st == WK_CROUCH && !prec.jump) o->lips++;
+        if (user && s_wk.st == WK_CROUCH && prec.jump &&
+            lroundf(pre.y) < WK_GROUND) o->plat_jumps++;
+        if (prec.seek && !s_wkc.seek && wk_in_open_gap(prec.seekx))
+            o->rim_stops++;
+        /* one 'walk to' crosses every gap on its way, each once: a long
+           jump back the way the last one went is a bounce */
+        if (!s_wkc.seek || s_wkc.mode != 1 || s_wkc.seekx != prec.seekx ||
+            !prec.seek)
+            jd = 0;
+        if (s_wkc.seek && s_wk.st == WK_CROUCH && pre.st != WK_CROUCH) {
+            if (jd && s_wk.dir != jd) o->bounces++;
+            jd = s_wk.dir;
+        }
+        if (s_wk.st == WK_WALK &&
+            !wk_support(s_wk.x, (int)lroundf(s_wk.y))) {
+            o->air++;
+            if (++run > o->air_run) o->air_run = run;
+        } else {
+            run = 0;
+        }
+    }
+}
+
+/* the owner's bench, replayed: One's four inputs at the steps it sent
+   them ('walk: jump @step 15459' ...), the window 3 panels wide */
+void hx_ground_bench(hx_ground_t *o)
+{
+    static const hx_gin_t in[] = {
+        { 15459, 4, 0.0f }, { 15612, 1, 0.0f },
+        { 15764, 2, 0.0f }, { 15916, 4, 0.0f },
+    };
+    memset(o, 0, sizeof(*o));
+    hx_g_window(13355, in, 4, o);
+}
+
+/* and a driven walker: every 2-8 s one of left, right, stop, jump, or
+   'walk to' a point of the glass (or just off it), for nwin windows */
+void hx_ground_fuzz(int64_t a0, int nwin, uint32_t seed, hx_ground_t *o)
+{
+    static hx_gin_t in[400];
+    memset(o, 0, sizeof(*o));
+    uint32_t r = seed * 2654435761u + 12345u;
+    for (int w = 0; w < nwin; w++) {
+        int64_t a = a0 + w;
+        int nin = 0;
+        uint32_t st = 30;
+        uint32_t last = (uint32_t)(WK_ANCHOR_US / WK_TICK_US) - 40u;
+        while (nin < 400) {
+            r = r * 1664525u + 1013904223u;
+            st += 60u + (r >> 8) % 180u;
+            if (st >= last) break;
+            r = r * 1664525u + 1013904223u;
+            uint8_t act = (uint8_t)(1u + (r >> 9) % 5u);   /* 1..5 */
+            float arg = 0.0f;
+            if (act == 5) {                 /* the absolute world's x */
+                r = r * 1664525u + 1013904223u;
+                double cam = (double)a * 600.0 + (double)st * 0.033;
+                arg = (float)(cam - 20.0 + (double)((r >> 8) % 232u));
+            }
+            in[nin].step = st; in[nin].act = act; in[nin].arg = arg;
+            nin++;
+        }
+        hx_g_window(a, in, nin, o);
+    }
+}
+#endif
