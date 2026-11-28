@@ -34,8 +34,10 @@ def rle_decode(b, w, h):
 
 
 class FakePanel:
-    def __init__(self, page=b"", port=0):
+    def __init__(self, page=b"", port=0, walk_page=b""):
         self.page = page
+        self.walk_page = walk_page  # (rc7) the firmware's /walk page
+        self.walks = []             # (rc7) (verb, token ok) per /walk/<verb>
         self.frames = []            # (w, h, pts, ok)
         self.uploads = {}
         self.puts = 0               # PUT requests seen (bodies sent)
@@ -87,6 +89,15 @@ class FakePanel:
                 u = urllib.parse.urlparse(self.path)
                 if u.path == "/live":
                     return self.reply(200, fp.page, "text/html")
+                if u.path == "/walk":
+                    return self.reply(200, fp.walk_page, "text/html")
+                if u.path.startswith("/walk/"):
+                    ok = self.tok_ok()
+                    with fp.lock:
+                        fp.walks.append((u.path[6:], ok))
+                    if not ok:
+                        return self.reply(401, "token required - run 'http token' on the panel")
+                    return self.reply(200, '{"ok":1}', "application/json")
                 if u.path == "/stats":
                     return self.reply(200, json.dumps(fp.stats()), "application/json")
                 if u.path == "/upload":

@@ -39,8 +39,10 @@ struct esp_http_client {
     int status, timeout, opened;
     try_t t;
     long body, off;
+    int eof;                          /* (rc7) read on to the end of the answer */
 };
 static int g_tmo_headers, g_tmo_read, g_asked_image, g_bad_url;
+static int g_unread;                  /* (rc7) closed with the whole body but not its end */
 static char g_last_url[200];
 
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c)
@@ -113,12 +115,16 @@ int64_t esp_http_client_fetch_headers(esp_http_client_handle_t h)
     }
 }
 int esp_http_client_get_status_code(esp_http_client_handle_t h) { return h->status; }
+static int g_tmo_end;                 /* (rc7) the timeout of the read that met the end */
 int esp_http_client_read(esp_http_client_handle_t h, char *b, int n)
 {
-    g_tmo_read = h->timeout;
     long end = h->body;
     if (h->t.kind == S_CUT || h->t.kind == S_RDERR) end = h->t.cut;
-    if (h->off >= end) return h->t.kind == S_RDERR ? -1 : 0;
+    if (h->off >= end) {
+        if (h->t.kind != S_RDERR) { h->eof = 1; g_tmo_end = h->timeout; }
+        return h->t.kind == S_RDERR ? -1 : 0;
+    }
+    g_tmo_read = h->timeout;          /* a read of the body */
     if (n > end - h->off) n = (int)(end - h->off);
     for (int i = 0; i < n; i++) {
         uint32_t at = (uint32_t)(h->off + i);
@@ -128,7 +134,14 @@ int esp_http_client_read(esp_http_client_handle_t h, char *b, int n)
     h->off += n;
     return n;
 }
-esp_err_t esp_http_client_cleanup(esp_http_client_handle_t h) { free(h); return ESP_OK; }
+esp_err_t esp_http_client_cleanup(esp_http_client_handle_t h)
+{
+    /* rc6 read exactly the image and closed: the chunked stream's end was
+       left in the socket and the close became a reset on the source */
+    if (h->opened && h->body > 4096 && h->off == h->body && !h->eof) g_unread++;
+    free(h);
+    return ESP_OK;
+}
 
 /* ---- the slot -------------------------------------------------------- */
 static esp_partition_t g_dst = { 0x320000, SLOT, "ota_1" };
@@ -222,7 +235,7 @@ static out_t run(const char *arg, const try_t *t, int n)
     g_ntry = n; g_try = 0;
     g_erases = g_aborts = g_ends = g_boots = g_open = 0;
     g_wr = 0; g_waited_ms = 0; g_nph = 0; g_why[0] = g_target[0] = g_new_ver[0] = 0;
-    g_tmo_headers = g_tmo_read = g_asked_image = g_bad_url = 0;
+    g_tmo_headers = g_tmo_read = g_asked_image = g_bad_url = g_unread = g_tmo_end = 0;
     g_result_now = g_result_before_reboot = 0;
     out_t o = { 0, 0 };
     if (setjmp(g_reboot)) { o.rebooted = 1; return o; }
@@ -244,7 +257,7 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
     g_slot = malloc(SLOT);
     out_t o;
-    printf("OTA CLIENT (rc6): main/ota.c against a scripted source\n");
+    printf("OTA CLIENT (rc6, rc7): main/ota.c against a scripted source\n");
 
     o = run("@one.local", (try_t[]){ { S_IMAGE } }, 1);
     CHECK(o.rebooted && g_erases == 1 && g_wr == (long)IMG && slot_is_image() && g_boots == 1 &&
@@ -259,11 +272,15 @@ int main(void)
     CHECK(g_tmo_headers == 180000 && g_tmo_read == 15000,
           "it waits up to 180 s for the first answer (%d ms), 15 s for each read (%d ms)",
           g_tmo_headers, g_tmo_read);
+    CHECK(!g_unread && g_tmo_end == 2000,
+          "it reads the answer to its end before it closes, 2 s at most (rc6 left the chunked "
+          "end unread: the source logged 'error in recv : 104' for every panel; %d unread)",
+          g_unread);
 
     o = run("one.local", (try_t[]){ { S_SLOT } }, 1);
-    CHECK(o.rebooted && g_wr == (long)SLOT && slot_is_image(),
-          "a source up to rc5 (the whole slot, no length): all %ld B taken, validated, rebooted",
-          g_wr);
+    CHECK(o.rebooted && g_wr == (long)SLOT && slot_is_image() && !g_unread,
+          "a source up to rc5 (the whole slot, no length): all %ld B taken, read to its end, "
+          "validated, rebooted", g_wr);
 
     o = run("one.local", (try_t[]){ { S_BUSY, 0, "5" }, { S_BUSY, 0, "7" }, { S_IMAGE } }, 3);
     CHECK(o.rebooted && g_erases == 1 && g_aborts == 0 && g_waited_ms == 12000 + 5000,

@@ -199,11 +199,14 @@ void app_main(void)
                  (unsigned)(hi.total_free_bytes / 1024),
                  (unsigned)(hi.largest_free_block / 1024));
     }
+    TaskHandle_t ui_task = NULL;
     xTaskCreatePinnedToCore(whm_ui_task, "whm_ui", 5120, NULL,
                             11 /* THE FLOOR (owner): render above every
                                   app task (mp3 6, dj 7, broker 9,
                                   chime 10); below wifi 23 so TSF
-                                  never starves */, NULL, 1);
+                                  never starves */, &ui_task, 1);
+    /* (rc7) its log lines never wait for the SSH tee's lock either */
+    whssh_log_nowait(ui_task);
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(5000));

@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <signal.h>
+#include <dirent.h>
 #include <arpa/inet.h>
 #include "sim.h"
 #if !HV_OLD          /* a tree that has the contract: it must be OURS */
@@ -1705,6 +1706,7 @@ static void s_fw_serve(void)
     g_fw_slot[0] = 0xE9;                     /* an image starts like one */
     hv_fw.b = g_fw_slot; hv_fw.size = FW_SLOT; hv_fw.image_len = FW_IMG;
     hv_send_us = 1000;
+    g_fw_client_ip = htonl(0xC0A80164u);     /* the pulling panel: .1.100 */
     sim_fw_rx_t a, b;
     /* the image will not map: the old way, on the server's task, still
        serves it (and the image alone when asked) */
@@ -1779,8 +1781,21 @@ static void s_fw_serve(void)
     }
     CHECK(again == 2, "the two that were told to wait get the image on their next try (%d)",
           again);
+    /* (rc7) the source names who it fed: the server's socket is IPv6, an
+       IPv4 panel ::ffff:a.b.c.d - rc6 logged every one of them as "?" */
+    const char *lg = sim_log(0);
+    int named = 0;
+    for (const char *q = lg; (q = strstr(q, "fw: served ")); q++) {
+        char ln[160];
+        size_t k = strcspn(q, "\n");
+        snprintf(ln, sizeof(ln), "%.*s ", (int)(k < 150 ? k : 150), q);
+        named += strstr(ln, ") to 192.168.1.100 ") != NULL;
+    }
+    CHECK(named == 8 && !strstr(lg, ") to ?"), "the source's log names the panel it fed "
+          "('fw: served ... to 192.168.1.100': %d of 8 lines, none 'to ?')", named);
     for (int i = 0; i < 5; i++) free(g_fwr[i].body);
     hv_send_us = 0;
+    g_fw_client_ip = 0;
 }
 
 /* SYNC MEDIA, PANEL TO PANEL (0.74.2-rc6; the owner, 19:20: "I hadn't
@@ -1841,8 +1856,29 @@ static void s_media_pull(void)
                      k_names[tgt]);
             CHECK(strstr(sim_log(cnd), want) != NULL, "the sender's console prints %s's "
                   "result line ('%s...')", k_names[tgt], want);
+            /* (rc7) One names who pulled each file (rc6: "to ?") */
+            char ipw[40];
+            uint32_t ip = ntohl(sim_ip(tgt));
+            snprintf(ipw, sizeof(ipw), ") to %u.%u.%u.%u in ", ip >> 24, (ip >> 16) & 255,
+                     (ip >> 8) & 255, ip & 255);
+            int sent = 0;
+            for (const char *q = sim_log(0); (q = strstr(q, "media: sent ")); q++) {
+                const char *e = strchr(q, '\n');
+                const char *w = strstr(q, ipw);
+                sent += w && (!e || w < e);
+            }
+            CHECK(sent == 5, "One's log names the panel that pulled each file ('media: sent "
+                  "... %s...': %d of 5)", ipw + 2, sent);
         }
     }
+    /* (rc7) a result line's number starts somewhere new each boot: rc6
+       counted from 1, so after a reboot the sender's duplicate filter took
+       the new answers for the old ones (on the bench: Three's 'sync media'
+       and Two's 'pattern walker' after the OTA) */
+    CHECK(g_fres_n[tgt] >= 1 && g_fres_seq0[tgt] > 8 &&
+          (!g_fres_n[con] || g_fres_seq0[con] != g_fres_seq0[tgt]),
+          "a panel's result lines are numbered from a new start each boot (%s's first: %u)",
+          k_names[tgt], (unsigned)g_fres_seq0[tgt]);
     /* every panel answers a line to all, a failed one with its code */
     sim_log_clear(cnd);
     sim_console(cnd, "fleet nosuchverb now");
@@ -1858,6 +1894,410 @@ static void s_media_pull(void)
     CHECK(heard == 2, "a line to every panel: both others answer, a failed line with its "
           "code (%d of 2; the harness's console fails an unknown verb with 1, the panel's "
           "with 127)", heard);
+}
+
+/* UNSIGNED FLEET LINES (0.74.2-rc7; B-2, interim). A 212-byte fleet line
+   carries no signature - one datagram from anywhere on the LAN. Until rc7
+   every verb ran from one: a 'sync media' from a host of its choosing, a
+   'secure strict off', a 'fleet ...' the panel then SIGNED and sent on.
+   Now only what shows, plays or reads runs unsigned; a signed line from a
+   panel's own console still runs anything. */
+static int mk_cmd(uint8_t *b, const char *from, const char *target, int64_t at,
+                  const char *line, uint32_t seq)
+{
+    memset(b, 0, 212);
+    memcpy(b, "WHML", 4);
+    b[4] = 2; b[5] = 3;
+    memcpy(b + 8, &seq, 4);
+    strncpy((char *)b + 12, from, 15);
+    strncpy((char *)b + 28, target, 15);
+    memcpy(b + 44, &at, 8);
+    strncpy((char *)b + 52, line, 159);
+    return 212;
+}
+static int media_files(int u)
+{
+    char d[700];
+    snprintf(d, sizeof(d), "%s/media", hv_sd_root(u));
+    DIR *dp = opendir(d);
+    int n = 0;
+    if (!dp) return 0;
+    for (struct dirent *e; (e = readdir(dp)); ) n += e->d_name[0] != '.';
+    closedir(dp);
+    return n;
+}
+static void s_unsigned(void)
+{
+    boot(3);
+    for (int i = 0; i < 3; i++) {             /* One holds three files */
+        char p[700];
+        snprintf(p, sizeof(p), "%s/media/u%d.whm", hv_sd_root(0), i);
+        FILE *fp = fopen(p, "wb");
+        for (int k = 0; fp && k < 3000; k++) fputc(k * 7 + i, fp);
+        if (fp) fclose(fp);
+    }
+    sim_run_for(500000);
+    uint32_t evil = htonl(0xC0A80163u);       /* 192.168.1.99, nobody's panel */
+    uint8_t b[212];
+    int base1 = media_files(1);
+    struct { const char *line; int run; const char *what; } c[] = {
+        { "pattern walker",          1, "'pattern walker' (it shows something) runs" },
+        { "sync media @one.local",   0, "'sync media @one.local' is refused - no file pulled" },
+        { "secure strict off",       0, "'secure strict off' is refused" },
+        { "fleet ota @evil.local force", 0, "'fleet ota ...' is refused - Two signs and sends nothing" },
+        { "Wifi join evil pass",     0, "'Wifi join ...' is refused (any case)" },
+        { "screen bootmode clock",   0, "'screen bootmode' (a setting) is refused" },
+        { "sync",                    1, "'sync' (it only reads) runs" },
+    };
+    uint32_t seq = 0x5eed0000u;
+    for (size_t k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        sim_log_clear(1);
+        mk_cmd(b, "Ghost", "Two", sim_tsf(1) + 300000, c[k].line, ++seq);
+        sim_inject(1, evil, b, 212);
+        sim_run_for(3000000);
+        const char *lg = sim_log(1);
+        char ex[200], rf[200];
+        snprintf(ex, sizeof(ex), "fleet: exec '%s'", c[k].line);
+        snprintf(rf, sizeof(rf), "fleet: REFUSED '%s' from Ghost", c[k].line);
+        bool ran = strstr(lg, ex) != NULL, refused = strstr(lg, rf) != NULL;
+        bool ok = c[k].run ? ran && !refused : !ran && refused;
+        if (k == 1) ok = ok && media_files(1) == base1;
+        if (k == 3) ok = ok && !strstr(lg, "fleet: tx ");
+        if (getenv("HV_DEBUG") || !ok) printf("    Two's log:\n%s\n", lg);
+        CHECK(ok, "an unsigned line: %s", c[k].what);
+    }
+    /* a refused line from a panel that can hear the answer: rc 77, and
+       'sync status' counts every refusal */
+    int snd = conductor() == 1 ? 0 : conductor();
+    sim_log_clear(snd);
+    mk_cmd(b, k_names[snd], "Two", sim_tsf(1) + 300000, "secure strict off", ++seq);
+    sim_inject(1, sim_ip(snd), b, 212);
+    sim_run_for(3000000);
+    char w77[200];
+    snprintf(w77, sizeof(w77), "[Two] secure strict off -> rc 77: refused - it came unsigned; "
+             "only show, play and read lines run unsigned");
+    if (getenv("HV_DEBUG") || !strstr(sim_log(snd), w77))
+        printf("    %s's log:\n%s\n", k_names[snd], sim_log(snd));
+    CHECK(strstr(sim_log(snd), w77) != NULL, "%s, the sender, hears it: '%s'", k_names[snd], w77);
+    sim_log_clear(1);
+    if (U[1].whm_sync_status_print) U[1].whm_sync_status_print();
+    CHECK(strstr(sim_log(1), "refused unsigned=6\n") != NULL, "'sync status' on Two counts "
+          "the six refusals ('refused unsigned=6')");
+    /* the same verb, signed: a panel's own console signs its fleet lines */
+    int cnd = conductor();
+    if (cnd == 1) cnd = 0;
+    sim_log_clear(1);
+    sim_console(cnd, "fleet @Two sync media @one.local");
+    sim_run_for(8000000);
+    CHECK(media_files(1) == base1 + 3 && strstr(sim_log(1), "fleet: exec 'sync media @one.local'"),
+          "a signed line from %s's console runs it: three files on Two (%d of 3)",
+          k_names[cnd], media_files(1) - base1);
+}
+
+/* THE WALKER API TAKES THE TOKEN (0.74.2-rc7). GET /walk/<verb> steered
+   the fleet's walker for anyone on the LAN; now it takes the write token,
+   as casts and uploads do - in the header or ?t=; the page carries it. */
+static void s_walk_token(void)
+{
+    boot(2);
+    char resp[256], tok[40] = "", uri[96];
+    CHECK(U[0].whm_sync_http_token && U[0].whm_sync_http_token(tok, sizeof(tok)) &&
+          strlen(tok) == 24, "the panel has a write token");
+    sim_http_auth("");
+    int a = sim_http(0, METHOD_GET, "/walk/jump", NULL, 0, 0, resp, sizeof(resp));
+    CHECK(a == 401 && strstr(resp, "token required"), "no token: 401, and it says why (%d '%.40s')",
+          a, resp);
+    sim_http_auth("Bearer 0123456789abcdef01234567");
+    a = sim_http(0, METHOD_GET, "/walk/left", NULL, 0, 0, resp, sizeof(resp));
+    CHECK(a == 401, "a wrong token: 401 (%d)", a);
+    sim_http_auth("auto");
+    a = sim_http(0, METHOD_GET, "/walk/jump", NULL, 0, 0, resp, sizeof(resp));
+    CHECK(a == 200 && strstr(resp, "\"ok\":1"), "the token in the header: the walker jumps "
+          "(%d '%s')", a, resp);
+    sim_http_auth("");
+    snprintf(uri, sizeof(uri), "/walk/stop?t=%s", tok);
+    a = sim_http(0, METHOD_GET, uri, NULL, 0, 0, resp, sizeof(resp));
+    CHECK(a == 200 && strstr(resp, "\"act\":3"), "the token in the query: 'stop' (%d '%s')", a, resp);
+    sim_http_auth("auto");
+    a = sim_http(0, METHOD_GET, "/walk/sideways", NULL, 0, 0, resp, sizeof(resp));
+    CHECK(a == 400, "with the token, a verb it doesn't know: 400 (%d)", a);
+    sim_http_auth("");
+    static char page[4096];
+    a = sim_http(0, METHOD_GET, "/walk", NULL, 0, 0, page, sizeof(page));
+    CHECK(a == 200 && strstr(page, "id=it") && strstr(page, "'Bearer '+tok") &&
+          strstr(page, "whm_tok"), "the page itself is open, and carries the token "
+          "(asked once, kept with /live's)");
+    sim_http_auth("auto");
+}
+
+/* THE ELECTION WAITS FOR THE NETWORK (0.74.2-rc7). On the rc6 bench One
+   (prio 200 since 'sync anchor') was flashed, booted, and 8 s later - its
+   Wi-Fi not up yet - made itself anchor and minted a fleet key; when it
+   joined it outranked the anchor it found, which threw its key away, and
+   the fleet logged BAD TAG for seconds. */
+static int count(const char *s, const char *w)
+{
+    int n = 0;
+    for (const char *q = s; (q = strstr(q, w)); q++) n++;
+    return n;
+}
+static void s_boot_net(void)
+{
+    hv_boot_prio[2] = 200;                    /* Three, as One on the bench */
+    hv_net_down_until[2] = HV_T0 + 25000000;  /* its Wi-Fi up 25 s late */
+    boot(3);
+    int a = conductor(), bad = 0;
+    for (int u = 0; u < 3; u++) bad += count(sim_log(u), "BAD TAG");
+    if (getenv("HV_DEBUG")) printf("    Three's log:\n%s\n", sim_log(2));
+    CHECK(!strstr(sim_log(2), "promoted to anchor") && !strstr(sim_log(2), "key minted"),
+          "a panel whose Wi-Fi is down at boot neither elects itself nor mints a key");
+    CHECK(a != 2 && strstr(sim_log(2), "fleet key received from"), "on the network it hears "
+          "the anchor there (%s) and takes the fleet's key", k_names[a]);
+    CHECK(bad == 0, "no BAD TAG anywhere (%d)", bad);
+    /* the bench's next step: 'sync anchor' on it - the anchor hands over
+       and nobody is left without the key (rc6 wiped it on the step-down) */
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    int tg = a == 2 ? 0 : 2;                  /* a member takes the anchor */
+    sim_console(tg, "sync anchor");
+    int nokey = 0;                            /* sampled every 50 ms */
+    for (int k = 0; k < 120; k++) {
+        sim_run_for(50000);
+        for (int u = 0; u < 3; u++) nokey += U[u].hv_sync_keyed && !U[u].hv_sync_keyed();
+    }
+    bad = 0;
+    for (int u = 0; u < 3; u++) bad += count(sim_log(u), "BAD TAG");
+    CHECK(conductor() == tg && !strstr(sim_log(tg), "key minted") &&
+          !strstr(sim_log(a), "discarded") && bad == 0 && nokey == 0,
+          "'sync anchor' on %s: %s hands over, keeping the fleet's key - no new key, no BAD "
+          "TAG (%d), every panel keyed throughout (%d samples without)", k_names[tg],
+          k_names[a], bad, nokey);
+}
+/* CROSSING CLAIMS: two panels on the network, no anchor, every broadcast
+   between them lost until BOTH have elected themselves - the claims cross.
+   One must step down before either mints (rc6 minted at once: two keys) */
+static int promoted2(void)
+{
+    return count(sim_log(0), "promoted to anchor") + count(sim_log(1), "promoted to anchor");
+}
+static bool both_promoted(void) { return promoted2() >= 2; }
+static void s_boot_cross(void)
+{
+    char d[600];
+    snprintf(d, sizeof(d), "%s/%d", getenv("HV_SD") ? getenv("HV_SD") : "/tmp/hv", (int)getpid());
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s", d);
+    if (system(cmd)) {}
+    sim_reset(2, d);
+    double lb = g_net.loss_b;
+    g_net.loss_b = 1.0;                       /* the AP passes no broadcast */
+    sim_boot_units();
+    bool crossed = sim_run_until(both_promoted, 20000000);
+    int64_t tx = g_now;
+    g_net.loss_b = lb;                        /* ... and now it does */
+    bool ok = sim_run_until(all_ready, 30000000);
+    int mint = 0, bad = 0, down = 0;
+    for (int u = 0; u < 2; u++) {
+        mint += count(sim_log(u), "key minted");
+        bad += count(sim_log(u), "BAD TAG");
+        down += count(sim_log(u), "stepping down");
+    }
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n    Two:\n%s\n", sim_log(0), sim_log(1));
+    CHECK(crossed && down >= 1 && mint == 1 && bad == 0 && ok,
+          "both elected themselves unheard (%s, healed at t+%.1f s); one stepped down (%d), one "
+          "key minted (%d), no BAD TAG (%d), one fleet (%s)", crossed ? "yes" : "NO",
+          (tx - HV_T0) / 1e6, down, mint, bad, ok ? "yes" : "NO");
+}
+/* two panels whose Wi-Fi comes up in the same instant, no anchor yet: one
+   key for the fleet, not two (a new anchor mints only once its claim has
+   stood 3 s - crossing claims step one down first) */
+static void s_boot_same(void)
+{
+    hv_net_down_until[0] = hv_net_down_until[1] = HV_T0 + 12000000;
+    g_net.dtim = 1;                           /* the house AP: DTIM 3 */
+    boot(2);
+    int mint = 0, prom = 0, bad = 0;
+    for (int u = 0; u < 2; u++) {
+        mint += count(sim_log(u), "key minted");
+        prom += count(sim_log(u), "promoted to anchor");
+        bad += count(sim_log(u), "BAD TAG");
+    }
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n    Two:\n%s\n", sim_log(0), sim_log(1));
+    CHECK(mint == 1 && bad == 0, "one key minted for the fleet (%d), no BAD TAG (%d); %d "
+          "panel%s promoted", mint, bad, prom, prom == 1 ? "" : "s");
+}
+
+/* THE SENDER (0.74.2-rc7; the owner, 20:51). The display task registers
+   (whm_sync_tx_here) and its packets - the walker's keyframes, params,
+   oracle rungs, WORLD, the dayclock, NYE, life edges - leave from whm_net_tx,
+   sealed and in order; a full ring drops the newest and counts it; any
+   other task sends itself. Here a driver task stands in for the display
+   task (this harness draws no walker: its UI loop is the media one). */
+static int g_snd_phase;
+static void snd_task(void *arg)
+{
+    (void)arg;
+    U[0].whm_sync_tx_here();                   /* "I am the display task" */
+    static uint8_t world[600];
+    for (int i = 0; i < 600; i++) world[i] = (uint8_t)(i * 7);
+    U[0].whm_sync_dayclock_send(200, 1234);
+    U[0].whm_sync_world_send(77, 0, 3, world, 600);
+    U[0].whm_sync_nye_send("PST8PDT", 2026, 123456789);
+    g_snd_phase = 1;
+    sim_sleep(500000);                         /* the sender runs; NYE's gaps */
+    for (uint32_t k = 1; k <= 11; k++)         /* eleven at once: 8 fit */
+        U[0].whm_sync_oracle_send(5, k, 0x1122334455667788ull, 9);
+    g_snd_phase = 2;
+    sim_sleep(500000);
+    g_snd_phase = 3;
+}
+static void snd_other(void *arg)
+{
+    (void)arg;
+    U[0].whm_sync_dayclock_send(100, 99);      /* not registered: itself */
+}
+static bool snd_done(void) { return g_snd_phase == 3; }
+static void s_sender(void)
+{
+    boot(2);
+    if (!U[0].whm_sync_tx_here || !U[0].whm_sync_tx_stats) {
+        CHECK(0, "this tree has no sender task (whm_sync_tx_here)");
+        return;
+    }
+    g_ntxrec = 0; g_txrec_on = 1;
+    sim_spawn("display", snd_task, NULL);
+    sim_run_until(snd_done, 5000000);
+    sim_spawn("other", snd_other, NULL);
+    sim_run_for(200000);
+    g_txrec_on = 0;
+    int by_snd[40] = { 0 }, by_disp[40] = { 0 }, other = 0, sealed_ok = 0, nsealed = 0;
+    uint32_t steps[16];
+    int ns = 0;
+    for (int i = 0; i < g_ntxrec; i++) {
+        txrec_t *r = &g_txrec[i];
+        if (r->u != 0 || r->type >= 40) continue;
+        if (strstr(r->task, "/whm_net_tx")) by_snd[r->type]++;
+        else if (strstr(r->task, "display")) by_disp[r->type]++;
+        else if (strstr(r->task, "other") && r->type == 17) other++;
+        if (strstr(r->task, "/whm_net_tx") && r->type == 16 && ns < 16) steps[ns++] = r->step;
+        if (strstr(r->task, "/whm_net_tx") && (r->type == 16 || r->type == 17)) {
+            /* sealed as the direct path seals: the same 16 bytes */
+            uint8_t b[64];
+            int un = r->n - 16;
+            if (un > 0 && un <= 48) {
+                memcpy(b, r->b, (size_t)un);
+                nsealed++;
+                sealed_ok += U[0].hv_sync_seal(b, un) == r->n && !memcmp(b, r->b, (size_t)r->n);
+            }
+        }
+    }
+    int disp_total = 0;
+    for (int t = 0; t < 40; t++) disp_total += by_disp[t];
+    CHECK(disp_total == 0 && by_snd[17] >= 1 && by_snd[18] >= 1 && by_snd[7] == 3,
+          "the registered task's packets leave from the sender, none from it (dayclock %d, "
+          "WORLD %d, NYE %d of 3; %d from the task itself)", by_snd[17], by_snd[18], by_snd[7],
+          disp_total);
+    bool order = ns == 8;
+    for (int i = 0; order && i < 8; i++) order = steps[i] == (uint32_t)(i + 1);
+    uint32_t sent = 0, drop = 0, worst = 0;
+    uint8_t q = 0;
+    U[0].whm_sync_tx_stats(&sent, &drop, &worst, &q);
+    CHECK(order && drop == 3 && q == 0, "eleven at once: the ring's 8 go out in order (steps 1-8: "
+          "%s), the 3 past it are dropped and counted (%u), none left (%u)", order ? "yes" : "NO",
+          (unsigned)drop, (unsigned)q);
+    CHECK(nsealed >= 9 && sealed_ok == nsealed, "sealed as the panel seals them itself "
+          "(%d of %d byte for byte)", sealed_ok, nsealed);
+    CHECK(other >= 1, "a task that did not register sends for itself (%d)", other);
+}
+
+/* A FULL QUEUE SAYS SO (0.74.2-rc7). A panel holds 4 fleet lines waiting
+   for their deadline; one more used to vanish - the console said nothing,
+   and its sender waited for a result line that never came. Now it is
+   DROPPED, said and counted on the panel, and its sender hears rc 75 at
+   once. */
+static void s_dropped(void)
+{
+    boot(2);
+    int cnd = conductor(), tgt = cnd == 0 ? 1 : 0;
+    static const char *const ln[5] = { "screen clock", "screen sysinfo",
+        "pattern walker", "screen timer", "pattern life" };
+    sim_log_clear(tgt);
+    sim_log_clear(cnd);
+    /* five lines from the conductor, due 2 s on, on the wire at once (a
+       console line takes the harness 120 ms - five would not fit in one
+       lead) */
+    uint8_t b[212];
+    uint32_t seq = 0xd7090000u;
+    int64_t due = sim_tsf(tgt) + 2000000;
+    for (int i = 0; i < 5; i++) {
+        mk_cmd(b, k_names[cnd], k_names[tgt], due, ln[i], ++seq);
+        sim_inject(tgt, sim_ip(cnd), b, 212);
+    }
+    sim_run_for(4000000);
+    const char *lt = sim_log(tgt), *lc = sim_log(cnd);
+    int dropped = -1, ndrop = 0, nexec = 0;
+    for (int i = 0; i < 5; i++) {
+        char d[120], e[120];
+        snprintf(d, sizeof(d), "fleet: DROPPED '%s' - 4 lines were already "
+                 "waiting to run here", ln[i]);
+        snprintf(e, sizeof(e), "fleet: exec '%s'", ln[i]);
+        if (strstr(lt, d)) { dropped = i; ndrop++; }
+        if (strstr(lt, e)) nexec++;
+    }
+    if (getenv("HV_DEBUG") || ndrop != 1)
+        printf("    %s's log:\n%s\n", k_names[tgt], lt);
+    CHECK(ndrop == 1 && dropped == 4 && nexec == 4, "five lines due together: four queued and "
+          "run, the fifth DROPPED and said so (%d dropped, %d run)", ndrop, nexec);
+    char want[200] = "-";
+    if (dropped >= 0)
+        snprintf(want, sizeof(want), "[%s] %s -> rc 75: dropped - 4 lines were already "
+                 "waiting here; it did not run", k_names[tgt], ln[dropped]);
+    if (getenv("HV_DEBUG") || !strstr(lc, want))
+        printf("    %s's log:\n%s\n", k_names[cnd], lc);
+    CHECK(dropped >= 0 && strstr(lc, want), "its sender hears it at once: '%s'", want);
+    /* (rc7) a result line carries what the line printed, not the panel's
+       own timestamp in front of it (rc6: '-> [16:00:09.007] walker: ...') */
+    char w2[96];
+    snprintf(w2, sizeof(w2), "[%s] pattern walker -> walker: ", k_names[tgt]);
+    CHECK(strstr(lc, w2) != NULL, "a result line carries no timestamp of the panel's: '%s...'",
+          w2);
+    sim_log_clear(tgt);
+    if (U[tgt].whm_sync_status_print) U[tgt].whm_sync_status_print();
+    CHECK(strstr(sim_log(tgt), "full=1 |") != NULL, "'sync status' counts it (full=1)");
+}
+
+/* WHAT 'status' SAYS (0.74.2-rc7). Its fleet line read each peer's version
+   cut to 7 characters - every 0.74.2 rc read "0.74.2-", and a panel on
+   another rc was never told apart - and a panel that took the anchor with
+   'sync anchor' said 'anchor -'. */
+static void s_status(void)
+{
+    boot(2);
+    uint8_t a[62];                            /* a third panel, on rc10 */
+    memset(a, 0, sizeof(a));
+    memcpy(a, "WHML", 4); a[4] = 1; a[5] = 1; a[6] = 2;
+    strcpy((char *)a + 10, "Four");
+    strcpy((char *)a + 26, "0.74.2-rc10");    /* 11 characters */
+    sim_inject(0, htonl(0xC0A80132u), a, sizeof(a));    /* 192.168.1.50 */
+    sim_run_for(50000);
+    char n16[16], f12[12], got[16] = "(not heard)";
+    uint32_t age = 0;
+    uint8_t role = 0;
+    for (int i = 0; U[0].whm_sync_peer_iter &&
+                    U[0].whm_sync_peer_iter(i, n16, f12, &age, &role); i++)
+        if (!strcmp(n16, "Four")) {
+            memcpy(got, f12, sizeof(f12));
+            got[sizeof(f12)] = 0;
+        }
+    CHECK(!strcmp(got, "0.74.2-rc10"), "a peer's version, whole: 'Four' on '%s'", got);
+    int u = conductor() == 0 ? 1 : 0;         /* a member takes the anchor */
+    sim_console(u, "sync anchor");
+    sim_run_for(5000000);
+    char mo[16] = "", ro[16] = "", an[16] = "";
+    uint8_t pr = 0;
+    if (U[u].whm_sync_status_brief) U[u].whm_sync_status_brief(mo, ro, &pr, an);
+    CHECK(U[u].hv_sync_role() == 1 && !strcmp(an, k_names[u]), "'sync anchor' on %s: it "
+          "conducts (%s) and its status names the anchor - itself ('anchor %s')",
+          k_names[u], ro, an);
 }
 
 /* ================================================== the scenario table */
@@ -1887,6 +2327,14 @@ static const scen_t k_scen[] = {
     { "lead-loss",   "e2e", s_lead_loss,  "a lost unicast copy at the adapted lead (0.74.2 review #8)" },
     { "fw-serve",    "e2e", s_fw_serve,   "the fleet's firmware: the image or the slot, three panels at once, busy past them (rc6)" },
     { "media-pull",  "e2e", s_media_pull, "sync media panel to panel; each fleet line's result line back to its sender (rc6)" },
+    { "unsigned",    "e2e", s_unsigned,   "an unsigned fleet line runs only what shows, plays or reads (rc7, B-2 interim)" },
+    { "walk-token",  "e2e", s_walk_token, "the walker API takes the write token (rc7)" },
+    { "boot-net",    "e2e", s_boot_net,   "a panel booting before its Wi-Fi elects no one, mints nothing (rc7)" },
+    { "boot-same",   "e2e", s_boot_same,  "two panels' Wi-Fi up in the same instant: one key (rc7)" },
+    { "boot-cross",  "e2e", s_boot_cross, "crossing claims: one steps down before either mints (rc7)" },
+    { "sender",      "e2e", s_sender,     "the display task's packets leave from a sender task (rc7)" },
+    { "dropped",     "e2e", s_dropped,    "a full fleet queue drops the line, says so, tells its sender (rc7)" },
+    { "status",      "e2e", s_status,     "'status': a peer's whole version; the anchor names itself (rc7)" },
     { "hostile",     "asan", s_hostile,   "crafted type-15 at the door (#1, #10, #14, H1-H5)" },
     { "races",       "asan", s_races,     "forced interleavings of #4 and #9" },
     { "parser",      "asan", s_parser,    ".whm header/size validation, fuzz (#17)" },

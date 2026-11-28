@@ -153,7 +153,7 @@ Coverage – which packets carry the SEAL (call sites):
 | 16   | oracle rung     | rx type-16      | judged only at its step, final rungs only (0.74.2) |
 | 17   | dayclock        | rx type-17      | latest wins (a minute of day, idempotent) |
 | 18   | WORLD (0.74.2)  | rx type-18      | compared with this panel's own world at its step (byte for byte); a different one is adopted only from the panel it holds as owner (or while it holds none), and not while this panel holds a newer input the owner hasn't applied yet (~2 s) |
-| 19   | fleet result (0.74.2-rc6) | rx type-19 | for this console only (`to`); 8-slot (from,seq) dedupe ring; printed, nothing else - the panel's last output line and return code for a fleet line this console sent |
+| 19   | fleet result (0.74.2-rc6) | rx type-19 | for this console only (`to`); 8-slot (from,seq) dedupe ring; printed, nothing else - the panel's last output line and return code for a fleet line this console sent. Since rc7: a panel numbers its result lines from a random start each boot (counting from 1, a rebooted panel's answers were taken for old ones by the ring); the text is what the line printed, without the panel's own `[hh:mm:ss.mmm]` stamp; rc 75 = dropped (4 lines were already waiting there), rc 77 = refused (it came unsigned, below), 127 = unknown verb |
 | 1v   | announce, verified copy (0.74.2) | rx `n == ANNV_LEN + 16` | its own tag construction (below); moves a name in the unicast peer table, nothing else |
 
 Deliberately outside the SEAL: type 3 (its own signed plane, below);
@@ -227,8 +227,24 @@ Command plane v3 (284 B; tx `sync.c:1915` sign / `:745-783` verify)
   local TSF, or more than 2 s older than the newest accepted, ⇒
   "REPLAY/EXPIRED … DROPPED". (0.74.1 required each nonce to be newer
   than the last; a unicast copy of line B can now overtake line A's
-  broadcast copies by up to a DTIM.) Legacy 212 B unsigned commands are
-  honored with a loud grace line ("signing enforced next release").
+  broadcast copies by up to a DTIM.) Legacy 212 B unsigned commands
+  (0.74.2-rc7, B-2 interim, until 0.76's approved pins): an unsigned
+  line runs only if it shows, plays or reads - its verb one of pattern,
+  walk, media, mp3, vol, brightness, life, text, clock, timer, stopwatch,
+  hud, chime, tone, oracle, help, status, sysinfo, mem, tsf, sensors,
+  audio, fw, screen (not `screen bootmode`), knock, red, redpill, take
+  (any arguments); or exactly one of wifi, wifi status, wifi scan, sd,
+  sd info, sd ls, ntp, ntp status, rtc, tz, name, ota status, secure,
+  keys, ssh, ssh keys, ble, pad, http, sync, sync status, sync discover,
+  sync help (first two words; case ignored). Anything else - ota, wifi
+  join, ssh addkey, sd format, secure strict, factory, `http token`,
+  `fleet` (which this panel would then sign and send on), and any verb
+  added later - is REFUSED: "fleet: REFUSED '<line>' from <name> - it
+  came unsigned ...", counted (`sync status`: `refused unsigned=`), and
+  a sender that is a panel hears rc 77. A panel's own console signs
+  every fleet line it sends, so nothing typed at a panel changes; the
+  watch's tunnel can carry only the unsigned form, so it keeps only
+  these verbs. Until rc7 every verb ran from one datagram.
 - Execution: `exec_at` TSF deadline – every unit runs the line at
   the same instant (this is why `fleet knock knock neo` opens every
   door on one beat).
@@ -237,11 +253,17 @@ Operational runbook
 1. Boot fleet → idents flow → `status` shows `pins N` rising.
 2. Anchor mints ("SEAL: fleet key minted"), wraps ride every 3rd
    tick → members log "fleet key received" → ident line reads
-   `seal keyed` fleet-wide.
+   `seal keyed` fleet-wide. Since 0.74.2-rc7 no panel elects itself
+   off the network (one never on it waits 60 s), a new anchor mints
+   only once its claim has stood 3 s (two claims that cross step one
+   down first: one key, not two), and a panel stepping down keeps
+   its key until the anchor's keywrap replaces it ("fleet key
+   updated") - rc6 wiped it, leaving that panel keyless until the
+   wrap came.
 3. Bench passes T-suite → `fleet secure strict on` flips
    enforcement everywhere at one deadline. Thereafter: unsealed
-   state packets drop loudly; unsigned commands remain grace-loud
-   until the next-release enforcement.
+   state packets drop loudly; unsigned commands run only what shows,
+   plays or reads (rc7, above) until the 0.76.0 enforcement.
 
 Known limitations (stated, not hidden)
 - Grace default is fail-open by design for bring-up; the downgrade

@@ -475,15 +475,21 @@ static void peer_key(httpd_req_t *r, uint8_t key[16])
     else if (ss.ss_family == AF_INET6)
         memcpy(key, &((struct sockaddr_in6 *)&ss)->sin6_addr, 16);
 }
-/* (rc6) who asked, for the source's own log lines: a.b.c.d (or "?") */
+/* (rc6) who asked, for the source's own log lines: a.b.c.d (or "?").
+   (rc7) The server's socket is IPv6 (esp_http_server listens on [::] when
+   lwIP has IPv6), so an IPv4 client comes back as ::ffff:a.b.c.d - rc6
+   looked for a bare IPv4 address only and logged every panel as "?" */
 static void peer_str(httpd_req_t *r, char *out, size_t n)
 {
+    static const uint8_t k_v4mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                            0xff, 0xff };
     uint8_t k[16];
     peer_key(r, k);
     bool v4 = true;
     for (int i = 4; i < 16; i++) v4 &= k[i] == 0;
-    if (v4 && (k[0] | k[1] | k[2] | k[3]))
-        snprintf(out, n, "%u.%u.%u.%u", k[0], k[1], k[2], k[3]);
+    const uint8_t *a = v4 ? k : !memcmp(k, k_v4mapped, 12) ? k + 12 : NULL;
+    if (a && (a[0] | a[1] | a[2] | a[3]))
+        snprintf(out, n, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
     else
         strlcpy(out, "?", n);
 }
@@ -786,6 +792,9 @@ static const char WALK_PAGE[] =
 "initial-scale=1'><title>WHM walk</title><body style='margin:0;"
 "background:#0b0f14;color:#cfe;font:16px monospace;text-align:"
 "center'><h3 style='color:#7fd'>WHM walker</h3>"
+"<div style='color:#8ab'>token <input id=it size=26 "
+"placeholder=\"'http token' on the panel\" style='font:14px monospace'>"
+"</div>"
 "<div id=g style='color:#8ab'>no gamepad - buttons work</div>"
 "<div id=lt style='color:#586'></div>"
 "<div style='display:grid;grid-template-columns:1fr 1fr 1fr;"
@@ -800,10 +809,23 @@ static const char WALK_PAGE[] =
 "#12202c;color:#7fd;border:1px solid #2a4;border-radius:10px}"
 "button:active{background:#2a4;color:#012}</style>"
 "<script>"
+/* (rc7) the walker API takes the fleet's write token, as casts and uploads
+   do: from #t=<token> in the link, or pasted here once (kept in this
+   browser, shared with /live) */
+"const $=i=>document.getElementById(i);let tok='';"
+"function rt(){const m=location.hash.match(/t=([0-9a-fA-F]{24})/);"
+"if(m){tok=m[1];history.replaceState(null,'',location.pathname)}"
+"else{try{tok=tok||localStorage.getItem('whm_tok')||''}catch(e){}}"
+"try{if(m)localStorage.setItem('whm_tok',tok)}catch(e){}$('it').value=tok}"
+"rt();window.addEventListener('hashchange',rt);"
+"$('it').onchange=()=>{tok=$('it').value.trim();"
+"try{localStorage.setItem('whm_tok',tok)}catch(e){}};"
 "async function go(v){const t0=performance.now();"
-"try{await fetch('/walk/'+v);"
-"document.getElementById('lt').textContent="
-"'rt '+Math.round(performance.now()-t0)+'ms'}catch(e){}}"
+"try{const r=await fetch('/walk/'+v,{headers:tok?{'Authorization':"
+"'Bearer '+tok}:{}});"
+"$('lt').textContent=r.ok?'rt '+Math.round(performance.now()-t0)+'ms':"
+"'REFUSED HTTP '+r.status+(r.status==401?' - paste the token above':'')"
+"}catch(e){$('lt').textContent='error: '+e}}"
 "let dir=0,b0=0,b9=0;"
 "function poll(){const p=(navigator.getGamepads&&"
 "navigator.getGamepads()[0]);"
@@ -826,7 +848,13 @@ static esp_err_t h_walk_page(httpd_req_t *r)
 
 static esp_err_t h_walk_api(httpd_req_t *r)
 {
-    const char *v = r->uri + 6;           /* past "/walk/" */
+    /* (rc7) driving the walker takes the write token, as casts and uploads
+       do: until rc7 anyone on the LAN could steer the fleet's walker */
+    if (!tok_ok(r))
+        return refuse(r, "401 Unauthorized", TOK_REFUSAL);
+    char v[16];                           /* past "/walk/", before "?" */
+    strlcpy(v, r->uri + 6, sizeof(v));
+    v[strcspn(v, "?")] = 0;
     uint8_t act = 255;
     if      (!strcmp(v, "auto"))  act = 0;
     else if (!strcmp(v, "left"))  act = 1;
@@ -1046,8 +1074,12 @@ static esp_err_t fw_serve_here(httpd_req_t *r, bool image)
     }
     free(buf);
     if (err == ESP_OK) httpd_resp_send_chunk(r, NULL, 0);
-    printf("fw: %s %lu KB here, the old way\n", err == ESP_OK ? "served"
-           : "send FAILED at", (unsigned long)(off / 1024));
+    char who[20];
+    peer_str(r, who, sizeof(who));
+    printf("fw: %s %lu KB (%s) to %s here, the old way\n",
+           err == ESP_OK ? "served" : "send FAILED at",
+           (unsigned long)(off / 1024),
+           total < run->size ? "the image" : "the whole slot", who);
     return ESP_OK;
 }
 

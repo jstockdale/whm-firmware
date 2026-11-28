@@ -26,6 +26,8 @@ void    hv_sleep(int u, int64_t us);      /* the running task waits */
 void    hv_crit(int u, int d);
 void   *hv_spawn(int u, const char *name, void (*fn)(void *), void *arg);
 void   *hv_cur_task(void);
+void    hv_notify(void *task);            /* (rc7) xTaskNotifyGive */
+uint32_t hv_notify_take(int clear, int forever);   /* (rc7) ulTaskNotifyTake */
 void    hv_log(int u, const char *s);
 void    hv_unexpected(int u, const char *sym);
 uint8_t *hv_back(int u);                  /* 64*64*3 back buffer */
@@ -37,6 +39,8 @@ const char *hv_sd_root(int u);
 void    hv_file_hook(int u, const char *op);
 uint32_t hv_rand(int u);
 extern int hv_mask_host;                 /* 1: every peer is off-subnet */
+int     hv_net_up(int u);                /* (rc7) Wi-Fi up: address, TSF, packets */
+extern int64_t hv_net_down_until[HV_UNITS];
 extern int hv_card_free_mb[HV_UNITS];    /* whm_storage_stats' free MB */
 extern int hv_in_draw[HV_UNITS];         /* UI task: frame wait .. flip */
 

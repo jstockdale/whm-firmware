@@ -187,6 +187,21 @@ static int ota_pull(const char *url, const esp_partition_t *dst,
             rc = PULL_CUT;
             break;
         }
+        /* (rc7) read the answer to its end: the chunked stream's last
+           chunk is still in the socket, and a close with it unread is a
+           TCP reset - the source logged "httpd_sock_err: error in recv :
+           104" for every rc6 panel. Anything past the length is ignored:
+           the image is validated next */
+        esp_http_client_set_timeout_ms(h, 2000);
+        int extra = 0;
+        for (int k = 0; k < 4; k++) {
+            int m = esp_http_client_read(h, buf, 4096);
+            if (m <= 0) break;
+            extra += m;
+        }
+        if (extra)
+            printf("ota: the source sent %d B past the %ld it said - "
+                   "ignored\n", extra, expect);
         printf("ota: %ld KB received, validating...\n", got / 1024);
         rc = PULL_OK;
     } while (0);

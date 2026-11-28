@@ -396,7 +396,9 @@ static void dj_server_task(void *arg)
     for (int i = 0; i < 3; i++) if (cl[i].fd >= 0) close(cl[i].fd);
     close(ls);
     free(blk);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);          /* (rc7) created WithCaps: a plain
+                                           vTaskDelete left its PSRAM stack
+                                           and TCB behind, every session */
 }
 
 static int64_t bf_due(int64_t now)
@@ -443,7 +445,7 @@ static void bf_client_task(void *arg)
         printf("mode B: connect to %s:%d failed\n", s_bf.host, DJ_PORT);
         s_bf.on = false;
         s_bf.cli_live = false;
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);      /* (rc7) WithCaps: frees its stack */
         return;
     }
     /* a DJ that goes silent ends the set: this task must never hang in
@@ -481,7 +483,7 @@ static void bf_client_task(void *arg)
     printf("mode B: stream from %s ended\n", s_bf.dj);
     s_bf.on = false;
     s_bf.cli_live = false;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);          /* (rc7) WithCaps: frees its stack */
 }
 
 static void bf_pump_task(void *arg)
@@ -572,7 +574,7 @@ static void bf_pump_task(void *arg)
         whm_audio_spk_close();            /* ours: opened above */
     }
     s_bf.pump_live = false;               /* bf_preempt waits on this */
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);          /* (rc7) WithCaps: frees its stack */
 }
 
 void whm_mp3_b_on_pkt(const char *from, uint32_t rate, uint8_t ch,

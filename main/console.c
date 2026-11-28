@@ -1269,7 +1269,8 @@ static int cmd_http(int argc, char **argv)
     bool st;
     bool kf = whm_sync_secure_status(&st);
     printf("http: port 80 - GET / /manifest /media/<f> /live /walk /fw\n"
-           "  writes need the token: POST /stream/frame, PUT /media/<f>\n"
+           "  writes need the token: POST /stream/frame, PUT /media/<f>,\n"
+           "  and (rc7) the walker's GET /walk/<verb>\n"
            "  (header 'Authorization: Bearer <token>', or ?t=<token>)\n"
            "token: %s\n"
            "  'http token' prints it; 'http token new' replaces a panel's "
@@ -1306,27 +1307,31 @@ static int cmd_status(int argc, char **argv)
     whm_sync_status_brief(mo, ro, &pr, an);
     printf("sync:   mode %s | role %s | prio %u | anchor %s\n",
            mo, ro, pr, an);
-    /* fleet fw breakdown from announce gossip */
-    char fws[4][8]; int cnt[4] = {0}, nfw = 0, npeer = 0;
-    char pn[16], pf[8]; uint32_t age; uint8_t prole;
+    /* fleet fw breakdown from announce gossip - (rc7) the whole version
+       the announce carries, 11 characters, compared with mine cut the same
+       way: at 8, every 0.74.2 rc read "0.74.2-" and "(!=me)" */
+    char fws[4][12]; int cnt[4] = {0}, nfw = 0, npeer = 0;
+    char pn[16], pf[12]; uint32_t age; uint8_t prole;
+    char mine[12];
+    strlcpy(mine, ad->version, sizeof(mine));
     for (int i = 0; whm_sync_peer_iter(i, pn, pf, &age, &prole);
          i++) {
         npeer++;
         int f = -1;
         for (int k = 0; k < nfw; k++)
-            if (strncmp(fws[k], pf, 8) == 0) f = k;
-        if (f < 0 && nfw < 4) { strlcpy(fws[nfw], pf, 8);
+            if (strcmp(fws[k], pf) == 0) f = k;
+        if (f < 0 && nfw < 4) { strlcpy(fws[nfw], pf, sizeof(fws[0]));
                                 f = nfw++; }
         if (f >= 0) cnt[f]++;
     }
     printf("fleet:  %d peer%s heard", npeer, npeer == 1 ? "" : "s");
     for (int k = 0; k < nfw; k++)
         printf(" | %s x%d%s", fws[k], cnt[k],
-               strncmp(fws[k], ad->version, 8) ? " (!=me)" : "");
+               strcmp(fws[k], mine) ? " (!=me)" : "");
     printf("\n");
     for (int i = 0; whm_sync_peer_iter(i, pn, pf, &age, &prole);
          i++)
-        printf("  peer: %-12s fw %-7s %-9s %lus ago\n", pn, pf,
+        printf("  peer: %-12s fw %-11s %-9s %lus ago\n", pn, pf,
                (prole & 0x80) ? "anchor" :
                (prole & 0x7F) == 1 ? "leader" :
                (prole & 0x7F) == 2 ? "member" : "off",

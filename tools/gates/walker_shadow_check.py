@@ -43,6 +43,7 @@ PURE_LOCAL_STATICS = {        # "func:name"
 PURE_EXTERN = {
     "fabsf", "floorf", "lroundf", "roundf", "sqrtf", "sinf", "cosf",
     "fmodf", "fminf", "fmaxf", "memset", "memcpy", "gmtime_r",
+    "fabs",              # 0.74.2-rc7: the glide's camera is a double
     # 0.74.2: no clock reads in the step any more (the sky clock is read
     # by wk_sky_prime() before the sim); esp_timer_get_time, gettimeofday
     # and localtime_r left this list - a clock read in the step is a leak

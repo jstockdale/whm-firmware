@@ -114,7 +114,7 @@ int       whm_sync_upeers(whm_sync_upeer_t *out, int max);  /* fresh ones */
 int       whm_sync_sendto_peers(const void *buf, int len);
 bool whm_sync_secure_status(bool *strict);
 void whm_sync_secure_strict(bool on);
-int whm_sync_peer_iter(int i, char n16[16], char f8[8],
+int whm_sync_peer_iter(int i, char n16[16], char f12[12],
                        uint32_t *age_ms, uint8_t *role);
 void whm_sync_brief(int *role, int *fresh, int *stale,
                     uint32_t *anchor_age_ms);
@@ -146,6 +146,12 @@ bool      whm_sync_exec_signed(void);
    that console now - for a line about to reboot this panel ('ota',
    'reboot'); a no-op anywhere else */
 void      whm_sync_fleet_result_now(int rc);
+/* (rc7) THE SENDER: the calling task's network sends (the walker's
+   keyframes, params, oracle, WORLD, dayclock, NYE, life edges) go to
+   whm_net_tx instead of blocking it - the display task registers */
+void      whm_sync_tx_here(void);
+void      whm_sync_tx_stats(uint32_t *sent, uint32_t *drop,
+                            uint32_t *worst_us, uint8_t *queued);
 bool      whm_sync_pop_due(char *out, size_t olen);
 void whm_sync_life_send(uint8_t idx, uint8_t side, uint32_t gen,
                         const uint8_t *col64);

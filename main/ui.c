@@ -1430,6 +1430,61 @@ static bool wk_world_sane(const wk_world_t *w)
 EXT_RAM_BSS_ATTR static wk_world_t s_wk_shadow_sv;   /* the shadow's saved
                                                      present (PSRAM) */
 
+/* THE GLIDE (0.74.2-rc7; the owner, 18:27: "the whole scene jerked and
+   reset like the cameras moved suddenly"). The curtain (rc6) takes him off
+   the glass before every turn, but the land and the sky still jumped
+   wherever this window's camera ended short of (or past) the next one's
+   start: the nightly show holds the world still for its own show - 47 px
+   short at the turn after it - New Year's 872.5 px, and a walk speed
+   other than 1.0 its difference over the window (0.5x: 300 px). Now, in a
+   window's last 3.5 s (the stage is empty: the curtain empties it at
+   least 4 s before any turn), the camera glides onto the next window's
+   start: each step closes an even share of what is left to close, so its
+   last step lands on it - 47 px at 13 px/s, New Year's at ~250 px/s, at
+   most 300 px/s (10 px a step: 1,060 px over the 3.5 s; a gap beyond
+   that, from a walk speed below -0.77, still jumps by the rest: at -2,
+   740 px). He is carried along: his x moves with the camera, so the glide
+   never brings him back into view. Exempt as the curtain is: a show, USER
+   mode. Pure f(step, the world, the sky clock), as the curtain is: the
+   camera and his x are both in the world. */
+#define WK_GLIDE_US  3500000LL
+#define WK_GLIDE_MAX 10.0
+static int64_t wk_end_ui(int64_t a);
+static double wk_cam_glide(uint32_t k)
+{
+    if (s_wk_anchor < 0 || s_wkc.mode == 1 || s_wks.kind || s_fw_hold)
+        return 0.0;
+    /* no window ends before its own 600 s: most steps stop here */
+    if ((int64_t)k * WK_TICK_US + WK_GLIDE_US + WK_TICK_US < WK_ANCHOR_US)
+        return 0.0;
+    /* the window's last step: its last counter (wk_last_counter), with
+       its end on the render task's sky copies, as the curtain reads it
+       (the sim reads only those). Step k's camera is added as counter k
+       runs (wk_advance_one), so the camera after the last counter is the
+       last this window shows - the first glide (rc7's first build) aimed
+       one step further, at a step no window runs, and New Year's turn
+       still jumped 8.3 px (caught by the curtain's land check) */
+    int64_t span_us = wk_end_ui(s_wk_anchor) - s_wk_anchor * WK_ANCHOR_US;
+    uint32_t last = (uint32_t)((span_us + WK_TICK_US - 1) / WK_TICK_US) - 2u;
+    uint32_t span = (uint32_t)(WK_GLIDE_US / WK_TICK_US);
+    if (k > last || k + span <= last) return 0.0;
+    /* where it lands: the camera had it run at 1.0 the whole window - the
+       next window's start, less the 33-66 ms from this last counter to
+       that window's first (sub-pixel; every turn has it: the camera keeps
+       its pace across the turn). What the steps after this one add, at
+       the scroll they will run at, comes off first */
+    double target = (double)last * WK_CAM_PX;
+    double ahead = 0.0;
+    for (uint32_t j = k + 1u; j <= last; j++)
+        ahead += (double)wk_scroll_at(j);
+    double e = (target - s_cam_acc - WK_CAM_PX * ahead) /
+               (double)(last - k + 1u);
+    if (fabs(e) < 1e-6) return 0.0;      /* on course (a 1.0 window: the
+                                            sum's rounding, ~1e-12) */
+    return e > WK_GLIDE_MAX ? WK_GLIDE_MAX :
+           e < -WK_GLIDE_MAX ? -WK_GLIDE_MAX : e;
+}
+
 static void wk_cam_sync(void)
 {
     /* ONE CAMERA, per-step and pure: advance only for steps this
@@ -1437,9 +1492,15 @@ static void wk_cam_sync(void)
        resets when the step counter does. Every replica adds the
        identical sum in the identical order - by construction. */
     if (s_wk_steps < s_cam_done) s_cam_done = 0;   /* window turned */
-    for (uint32_t s = s_cam_done; s < s_wk_steps; s++)
+    for (uint32_t s = s_cam_done; s < s_wk_steps; s++) {
         s_cam_acc += WK_CAM_PX *
                      (double)wk_scroll_at(s + 1);
+        double g = wk_cam_glide(s + 1);            /* (rc7) THE GLIDE */
+        if (g != 0.0) {
+            s_cam_acc += g;
+            s_wk.x += (float)g;                    /* he rides along */
+        }
+    }
     s_cam_done = s_wk_steps;
     s_wk_scroll = wk_scroll_at(s_wk_steps);
 }
@@ -8701,6 +8762,9 @@ void whm_ui_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    /* (rc7) and its network sends go to a sender task: a send that waits
+       in lwIP never holds a frame again either (whm_sync_tx_here) */
+    whm_sync_tx_here();
     /* this task's printf goes to a ring, printed by a low task: a console
        that isn't reading never holds a frame again (FS-5, whm_defer.h) */
     if (!whm_defer_stdout())

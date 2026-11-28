@@ -58,6 +58,7 @@ DECL_AS(whm_ui_pattern_set);
 DECL_AS(whm_ui_pattern_off);
 DECL_AS(whm_sync_fleet_send_to);
 DECL_AS(whm_media_sync);
+DECL_AS(whm_sync_anchor);           /* (rc7) the console's "sync anchor" */
 
 /* ---- clocks and tasks ---------------------------------------------- */
 int64_t F(whm_wifi_tsf_now)(void) { return hv_tsf(UNIT); }
@@ -172,6 +173,13 @@ CHECK(gptimer_get_raw_count);
 CHECK(gptimer_set_alarm_action);
 void F(vTaskDelete)(TaskHandle_t t) { (void)t; for (;;) hv_sleep(UNIT, 1000000000LL); }
 TaskHandle_t F(xTaskGetCurrentTaskHandle)(void) { return hv_cur_task(); }
+BaseType_t F(xTaskNotifyGive)(TaskHandle_t t) { hv_notify(t); return pdPASS; }
+uint32_t F(ulTaskNotifyTake)(BaseType_t clear, TickType_t wait)
+{
+    return hv_notify_take(clear != 0, wait != 0);    /* (rc7) the sender */
+}
+CHECK(xTaskNotifyGive);
+CHECK(ulTaskNotifyTake);
 BaseType_t F(xTaskCreate)(TaskFunction_t f, const char *n, uint32_t st,
                           void *a, UBaseType_t pr, TaskHandle_t *h)
 {
@@ -488,6 +496,7 @@ CHECK(whm_storage_stats);
 /* ---- Wi-Fi ----------------------------------------------------------- */
 esp_err_t F(whm_wifi_ip4)(uint32_t *ip, uint32_t *mask)
 {
+    if (!hv_net_up(UNIT)) return ESP_FAIL;   /* (rc7) no address yet */
     *ip = hv_ip(UNIT);
     *mask = htonl(0xFFFFFF00u);
     if (hv_mask_host)                 /* scenario knob: nobody on-subnet */ *mask = 0xFFFFFFFFu;
@@ -502,7 +511,7 @@ esp_err_t F(whm_wifi_ip_str)(char *o, size_t n)
     snprintf(o, n, "%u.%u.%u.%u", ip & 255, (ip >> 8) & 255, (ip >> 16) & 255, ip >> 24);
     return ESP_OK;
 }
-bool F(whm_wifi_connected)(void) { return true; }
+bool F(whm_wifi_connected)(void) { return hv_net_up(UNIT); }   /* (rc7) */
 bool F(whm_wifi_is_sta)(void) { return true; }
 const char *F(whm_wifi_ssid)(void) { return "Manor"; }
 int F(whm_wifi_rssi)(void) { return -50; }
@@ -564,10 +573,17 @@ ssize_t F(recvfrom)(int s, void *b, size_t n, int fl, struct sockaddr *a,
 }
 int F(getpeername)(int fd, struct sockaddr *a, socklen_t *al)
 {
-    struct sockaddr_in *f = (struct sockaddr_in *)a;
+    /* (rc7) as lwIP answers for esp_http_server's socket, which listens on
+       [::] (IPv6 on): an IPv4 client is ::ffff:a.b.c.d. Until rc7 this said
+       AF_INET, and the source's "fw: served ... to ?" passed here */
+    struct sockaddr_in6 *f = (struct sockaddr_in6 *)a;
+    if (*al < (socklen_t)sizeof(*f)) return -1;
     memset(f, 0, sizeof(*f));
-    f->sin_family = AF_INET;
-    f->sin_addr.s_addr = (uint32_t)fd;      /* the fd IS the client ip here */
+    f->sin6_family = AF_INET6;
+    f->sin6_addr.s6_addr[10] = 0xff;
+    f->sin6_addr.s6_addr[11] = 0xff;
+    uint32_t ip = (uint32_t)fd;             /* the fd IS the client ip here */
+    memcpy(&f->sin6_addr.s6_addr[12], &ip, 4);
     *al = sizeof(*f);
     return 0;
 }
@@ -880,6 +896,8 @@ static int run_line(const char *line)
     }
     if (!strcmp(argv[0], "sync") && argc > 2 && !strcmp(argv[1], "media"))
         return F(whm_media_sync)(argv[2]) == ESP_OK ? 0 : 1;
+    if (!strcmp(argv[0], "sync") && argc == 2 && !strcmp(argv[1], "anchor"))
+        return F(whm_sync_anchor)() == ESP_OK ? 0 : 1;      /* (rc7) */
     char m[240];
     snprintf(m, sizeof(m), "(harness console: '%s' not wired)\n", line);
     hv_log(UNIT, m);

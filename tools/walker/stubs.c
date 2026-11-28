@@ -1,5 +1,5 @@
 /* Per-panel stand-ins for everything main/ui.c's walker path calls outside
- * ui.c. Compiled once per panel (-DUNIT=0/1); every definition is named
+ * ui.c. Compiled once per panel (-DUNIT=0/1/2); every definition is named
  * u<UNIT>_<symbol>, matching the renamed references in that panel's copy
  * of ui.c. Signatures are checked against the firmware's own headers. */
 #include <stdarg.h>
@@ -241,6 +241,10 @@ CHECK(whm_settings_set_u32);
 /* ---- the fleet: what sync.c would put on the wire ------------------ */
 bool F(whm_sync_is_conductor)(void) { return hx_is_conductor(UNIT) != 0; }
 CHECK(whm_sync_is_conductor);
+void F(whm_sync_tx_here)(void) { }   /* (rc7) the sender: sends are stubbed here */
+#if HX_TXH                           /* (an older tree has no sender) */
+CHECK(whm_sync_tx_here);
+#endif
 uint32_t F(whm_sync_lead_ms)(void) { return 333; }
 CHECK(whm_sync_lead_ms);
 void F(whm_sync_lat_apply)(void) { }

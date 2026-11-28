@@ -61,7 +61,16 @@
     X(int, hv_ui_pat_idx, (const char *)) \
     X(int, hv_ui_scr_idx, (const char *)) \
     X(int, hv_ui_wkq_n, (void)) \
-    X(const char *, hv_http_live_page, (void))
+    X(const char *, hv_http_live_page, (void)) \
+    X(void, whm_sync_tx_here, (void)) /* (rc7) the sender */ \
+    X(void, whm_sync_tx_stats, (uint32_t *, uint32_t *, uint32_t *, uint8_t *)) \
+    X(int, whm_sync_dayclock_send, (uint8_t, uint16_t)) \
+    X(int, whm_sync_oracle_send, (uint8_t, uint32_t, uint64_t, uint16_t)) \
+    X(int, whm_sync_world_send, (int64_t, uint8_t, uint16_t, const void *, uint16_t)) \
+    X(int, whm_sync_nye_send, (const char *, uint16_t, int64_t)) \
+    X(void, whm_sync_status_print, (void)) /* (rc7) 'sync status' */ \
+    X(void, whm_sync_status_brief, (char *, char *, uint8_t *, char *)) \
+    X(int, whm_sync_peer_iter, (int, char *, char *, uint32_t *, uint8_t *))
 
 typedef struct {
 #define HV_FIELD(ret, name, args) ret (*name) args;
@@ -115,6 +124,17 @@ typedef struct {
     int64_t t_ask, t_first, t_last, t_done;
 } sim_fw_rx_t;
 int  sim_http_fw(int u, const char *uri, const char *want, sim_fw_rx_t *o);
+extern uint32_t g_fw_client_ip;     /* (rc7) sim_http_fw's client address */
+extern uint32_t g_fres_seq0[HV_UNITS]; /* (rc7) the first result line's number */
+extern int g_fres_n[HV_UNITS];      /* (rc7) result lines sent, per panel */
+/* (rc7) every datagram a panel sends while g_txrec_on: its type, length,
+   the task that sent it, and (an oracle rung) its step */
+typedef struct { int u; uint8_t type; int n; uint32_t step; char task[24];
+                 uint8_t b[64]; } txrec_t;
+extern txrec_t g_txrec[4096];
+extern int g_ntxrec, g_txrec_on;
+extern uint8_t hv_boot_prio[HV_UNITS]; /* (rc7) election prio set before boot */
+#define HV_T0 (7960187LL * 1000000LL)  /* the sim's first instant (T0_TSF) */
 void sim_fake_server(const char *host, const char *path, const uint8_t *b,
                      size_t n);
 void sim_set_hook(void (*fn)(int u, const char *op));

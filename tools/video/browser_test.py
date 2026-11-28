@@ -48,10 +48,11 @@ def check(cond, msg):
         fails += 1
 
 
-def live_page(src):
-    """k_live_page exactly as the firmware compiles it."""
+def live_page(src, name="k_live_page"):
+    """k_live_page (or another page constant) exactly as the firmware
+    compiles it."""
     c = open(os.path.join(src, "http_svc.c")).read()
-    i = c.index("static const char k_live_page[] =")
+    i = c.index("static const char %s[] =" % name)
     j, q = i, False                  # the declaration ends at the first ';'
     while True:                      # outside a string literal
         ch = c[j]
@@ -70,7 +71,7 @@ def live_page(src):
         open(f, "w").write('#include "whm_media.h"\n' + pre + c[i:j] + "\n")
         out = subprocess.run(["cc", "-E", "-P", "-I", src, "-I", os.path.join(HERE, "stubinc"), f],
                              capture_output=True, text=True, check=True).stdout
-    body = out[out.index("k_live_page[] =") + len("k_live_page[] ="):]
+    body = out[out.index("%s[] =" % name) + len("%s[] =" % name):]
     parts = re.findall(r'"((?:[^"\\]|\\.)*)"', body)
     return "".join(bytes(p, "utf-8").decode("unicode_escape") for p in parts).encode()
 
@@ -90,7 +91,7 @@ def free_port():
 
 
 page = live_page(SRC)
-fp = FakePanel(page)
+fp = FakePanel(page, walk_page=live_page(SRC, "WALK_PAGE"))
 tmp = tempfile.mkdtemp()
 clip = os.path.join(tmp, "clip.webm")
 subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25",
@@ -151,6 +152,42 @@ try:
         pg.click("#bx")
         pg.close()
         check(not errs, "no page errors (%s)" % errs[:2])
+        # ---- W (rc7): the /walk page carries the write token - a fresh
+        # browser (no token kept), then '#t=<token>', a reload, and /live's
+        # field after it (one origin, one kept token)
+        ctx = b.new_context()
+        pg = ctx.new_page()
+        errs = []
+        pg.on("pageerror", lambda e: errs.append(str(e)))
+        pg.goto("http://one.local:%d/walk" % fp.port)
+        w0 = len(fp.walks)
+        pg.click("text=jump")
+        time.sleep(0.6)
+        lt = txt(pg, "#lt")
+        check(fp.walks[w0:] == [("jump", False)] and "REFUSED HTTP 401" in lt and "token" in lt,
+              "/walk with no token: the press is refused, and the page says so and what to do: %r"
+              % lt[:70])
+        pg.goto("http://one.local:%d/walk#t=%s" % (fp.port, fp.token))
+        tv = pg.evaluate("(document.getElementById('it')||{}).value")
+        url = pg.evaluate("location.href")
+        w0 = len(fp.walks)
+        pg.click("text=jump")
+        time.sleep(0.6)
+        lt = txt(pg, "#lt")
+        check(tv == fp.token and "#" not in url and fp.walks[w0:] == [("jump", True)] and
+              lt.startswith("rt "), "'#t=<token>' fills the field, leaves the address bar, and "
+              "the press goes with the token (%r)" % lt[:40])
+        pg.goto("http://one.local:%d/walk" % fp.port)
+        w0 = len(fp.walks)
+        pg.click("text=right")
+        time.sleep(0.6)
+        check(fp.walks[w0:] == [("right", True)], "after a reload the press still carries it "
+              "(localStorage)")
+        pg.goto("http://one.local:%d/live" % fp.port)
+        tv = pg.evaluate("document.getElementById('it').value")
+        check(tv == fp.token, "/live finds the same token (one kept per panel)")
+        check(not errs, "no /walk page errors (%s)" % errs[:2])
+        ctx.close()
         # ---- 2: 'whmcast.py --serve' on localhost - a secure context
         port = free_port()
         srv = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",

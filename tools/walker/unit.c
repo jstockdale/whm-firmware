@@ -1,8 +1,9 @@
 /* ONE PANEL for the walker harness: the REAL firmware source, unmodified,
  * compiled for the host against tools/walker/stubinc, plus accessors.
  * run_walker_harness.sh compiles this once and renames every global
- * symbol it defines or references (libc excepted) to u0_/u1_: two panels
- * in one process, each with its own statics and its own stubs/clock. */
+ * symbol it defines or references (libc excepted) to u0_/u1_/u2_: three
+ * panels in one process (a run uses two or three), each with its own
+ * statics and its own stubs/clock. */
 #include "ui.c"
 #include "hx.h"
 
@@ -284,6 +285,11 @@ typedef struct {
     uint32_t win, exit_step, first_on, last_on;
     int held, exit_seen;
     uint8_t st_exit, st_end;
+    /* (rc7) the land at the turn: the absolute camera after the window's
+       last step, and the next window's origin - where it starts; and the
+       land a camera at an even 1.0 px/s has there (the 33-66 ms from the
+       last counter to the next window's first: 0.04-0.07 px) */
+    double cam_last, org_next, land_nat;
 } hx_cur_t;
 static int hx_on_stage(void)
 {
@@ -333,6 +339,21 @@ void hx_cur_run(uint32_t to, hx_cur_t *o)
         }
     }
     o->st_end = s_wk.st;
+    o->cam_last = wk_cam_abs();
+    int64_t an = wk_window_of(o->t_end);
+    o->org_next = (double)llround((double)an * ((double)WK_ANCHOR_US / 1e6) *
+                                  (double)WK_CAM_SPD);
+    o->land_nat = o->org_next - (double)s_org_abs -
+                  (double)(o->win - 1u) * WK_CAM_PX;
+}
+/* (rc7) the walk speed in force from this window on: as an input at its
+   step 0 would set it (act 6), and a turn carries it on */
+void hx_cur_speed(float v)
+{
+    s_spd_user = v;
+    s_scr_from = s_scr_to = v;
+    s_scr_step = 0;
+    s_wk_scroll = v;
 }
 /* the frame at t on strip idx - with him, or with him nowhere (away: his
    pose, his props and his ripple gone for this one frame; called in a

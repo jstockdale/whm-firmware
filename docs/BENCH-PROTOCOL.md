@@ -93,7 +93,11 @@ min-ever unchanged vs T2.
 
 ## T8 - web control + Gamepad lane + ack + latency (R2, ~10 min)
 1. Phone/laptop on Manor -> http://192.168.1.175/walk
-   PASS: dark page, five thumb buttons.
+   PASS: dark page, five thumb buttons, and (0.74.2-rc7) a token field:
+   the buttons take the write token (`http token` on a panel's console,
+   or `ssh <panel> http token`). Paste it once - the page keeps it - or
+   open http://192.168.1.175/walk#t=<token>. Without it a button reads
+   'REFUSED HTTP 401 - paste the token above'.
 2. Tap left/right/stop/jump/auto -> walker obeys FLEET-WIDE;
    'rt Nms' shows round-trip (expect < 30 ms LAN).
 3. ACK RIPPLE: every applied input (button, console `walk`,
@@ -103,8 +107,10 @@ min-ever unchanged vs T2.
    -> reopen /walk -> page names the pad. Stick left/right ->
    walker; Cross -> jump; Options -> auto. THE PS5 PAD DRIVES
    THE FLEET - no bridge, browser does the Classic radio.
-5. API sanity: curl http://<ip>/walk/jump -> {"ok":1,...};
-   curl /walk/sideways -> 400 "verb?".
+5. API sanity (rc7: the token in the header, or ?t=<token>):
+   curl -H "Authorization: Bearer $TOK" http://<ip>/walk/jump
+   -> {"ok":1,...}; the same for /walk/sideways -> 400 "verb?";
+   curl http://<ip>/walk/jump (no token) -> 401, "token required".
 6. Law check: burst ~10 inputs, then on USB: `walk lat`
    PASS: median <= 25 ms (measured send -> TRUE apply frame).
 7. `mem` - min-ever unmoved vs T2 baseline.

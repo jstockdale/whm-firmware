@@ -137,6 +137,35 @@ GOCHAIR, SETUP, SIT, PACK (the camping quartet).
   the first turn at least 30 s after the show (it ended at the first
   turn after it), so the curtain always has its time after the
   hand-back.
+- THE GLIDE (0.74.2-rc7): the camera adds WK_CAM_PX x scroll a step
+  (0.033 px at 1.0) from 0 at each window's start, and the next window
+  starts at its own origin, 600 px on per window. Wherever a window's
+  camera would end elsewhere - a show holds it still (the nightly:
+  47 px short at the turn after it; New Year's: 872.5 px), or a walk
+  speed other than 1.0 (its difference over the window: 300 px at 0.5)
+  - the land and the sky jumped at the turn. Now, in the window's last
+  3.5 s (106 steps; the curtain has the stage empty by then - at least
+  4.2 s in every curtain case), step k adds
+  e = (target - cam(k) - PX * sum(scroll(j), j = k+1 .. last)) /
+      (last - k + 1),
+  where last = the window's last counter, ceil(span / tick) - 2 (step
+  k's camera is added as counter k runs, so the camera after the last
+  counter is the last one the window shows), and target = last * PX
+  (the camera had it run at 1.0 all window: the next window's start,
+  less the 33-66 ms from that counter to the next window's first). |e|
+  is at most 10 px a step (300 px/s, 1,060 px over the 3.5 s); a gap
+  beyond that - a walk speed below -0.77 - still jumps by the rest (at
+  -2: 739.82 px). Corrections under 1e-6 px are skipped (a 1.0 window:
+  the sum's rounding). His x moves with the camera, so his place on the
+  glass never changes and the glide never brings him into view. Exempt
+  as the curtain is: a show, the fireworks' chair hold, USER mode. Pure
+  f(step, the world, the sky clock): the window's end is read as the
+  curtain reads it (wk_end_ui, the render task's sky copies), and the
+  camera and his x are both in the world. The walker harness's CURTAIN
+  proves it: at every turn the land is within 0.01 px of an even
+  camera's (0.04-0.07 px), at speeds 1.0, 1.5, 0.5, 0 and -0.5, across
+  the nightly and New Year's; at -2 it jumps exactly the predicted
+  739.82 px; rc6 misses every one of those by 47-1,060 px.
 
 ## 5. Layers + draw order (pat_walker, painter's)
 

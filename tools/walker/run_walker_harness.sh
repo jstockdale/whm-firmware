@@ -1,7 +1,8 @@
 #!/bin/sh
 # WALKER TWO-PANEL HARNESS (0.74.0 release gate) - see driver.c.
-# Builds two panels from the REAL main/ui.c (unmodified) for the host and
-# runs them side by side on one TSF timeline over a simulated Wi-Fi.
+# Builds three panels from the REAL main/ui.c (unmodified) for the host and
+# runs two (or three: THREE-*, rc7) side by side on one TSF timeline over a
+# simulated Wi-Fi.
 #   usage (repo root): sh tools/walker/run_walker_harness.sh [srcdir] [secs]
 #   srcdir: the firmware's main/ (default main) - point it at an older
 #           tree to watch an older walker fall out of step.
@@ -24,6 +25,8 @@ FS5=0                   # 0.74.2: the flip at the line (FS-5)
 grep -q "^static void ui_line_wait(int64_t tf)" "$SRC/ui.c" && FS5=1
 DXA=0                   # 0.74.2-rc5: the direct write (display_hal.h)
 grep -q "^bool     whm_display_direct(void);" "$SRC/display_hal.h" && DXA=1
+TXH=0                   # 0.74.2-rc7: the sender (sync.h)
+grep -q "whm_sync_tx_here(void);" "$SRC/sync.h" && TXH=1
 CF="-std=gnu11 -O1 -w -fno-builtin -fno-stack-protector -fno-common \
     -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
 INC="-I tools/walker -I tools/walker/stubinc -I $SRC"
@@ -56,15 +59,15 @@ for l in nm:
         undef.append(s)
     elif len(p) == 3 and p[1] in "TDBRCGSV":
         ren.append(p[2])
-for u in (0, 1):
+for u in (0, 1, 2):
     with open("%s/map%d" % (out, u), "w") as f:
         for s in ren:
             f.write("%s u%d_%s\n" % (s, u, s))
 open(out + "/undef", "w").write("\n".join(undef) + "\n")
 PY
-for U in 0 1; do
+for U in 0 1 2; do
     objcopy --redefine-syms="$OUT/map$U" "$OUT/unit.o" "$OUT/unit$U.o" &&
-    cc $CF $INC -DUNIT=$U -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -DHX_DXA=$DXA -c tools/walker/stubs.c \
+    cc $CF $INC -DUNIT=$U -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -DHX_DXA=$DXA -DHX_TXH=$TXH -c tools/walker/stubs.c \
         -o "$OUT/stubs$U.o" || { echo "stub build failed"; exit 2; }
     # everything else the panel references: a loud zero (the driver
     # reports any that the walker path actually calls)
@@ -87,7 +90,8 @@ done
 cc $CF -I tools/walker -DCAM_V2=$CAM_V2 -DWK_V3=$WK_V3 -DHX_FS5=$FS5 -c tools/walker/driver.c \
     -o "$OUT/driver.o" &&
 cc -o "$OUT/walker" "$OUT/driver.o" "$OUT/unit0.o" "$OUT/unit1.o" \
-    "$OUT/stubs0.o" "$OUT/stubs1.o" "$OUT/gen0.o" "$OUT/gen1.o" -lm ||
+    "$OUT/unit2.o" "$OUT/stubs0.o" "$OUT/stubs1.o" "$OUT/stubs2.o" \
+    "$OUT/gen0.o" "$OUT/gen1.o" "$OUT/gen2.o" -lm ||
     { echo "harness link failed"; exit 2; }
 if [ "$WK_V3" = 1 ]; then API="world v3: windowed inputs, WORLD, rollback"
 else API="camera belt v$((CAM_V2 + 1))"; fi

@@ -58,6 +58,12 @@ int64_t hv_send_us;                  /* rc6: one chunk's time on the link */
 static char g_auth[96] = "auto";
 void sim_http_auth(const char *a) { snprintf(g_auth, sizeof(g_auth), "%s", a ? a : ""); }
 int hv_unit_down[HV_UNITS];          /* 1: unplugged - nothing in or out */
+/* (rc7) a panel whose Wi-Fi is not up yet: until this sim time nothing in
+   or out, no address, no TSF - as a panel booting before the router lets
+   it associate */
+int64_t hv_net_down_until[HV_UNITS];
+int hv_net_up(int u) { return !hv_unit_down[u] && g_now >= hv_net_down_until[u]; }
+uint8_t hv_boot_prio[HV_UNITS];      /* (rc7) a panel's election prio at boot */
 shown_log_t g_shown[HV_UNITS];
 t15_t *g_t15;
 int g_nt15;
@@ -84,6 +90,8 @@ typedef struct task {
     int st;                        /* 0 runnable at wake, 1 blocked, 2 dead */
     uint64_t ord;
     int crit;
+    uint32_t notif;                /* (rc7) its notification count */
+    int nwait;                     /* (rc7) blocked in hv_notify_take */
 } task_t;
 #define NT_MAX 64
 #define STK (1 << 20)
@@ -158,6 +166,25 @@ static void wake(task_t *t)
 {
     if (t && t->st == 1) { t->st = 0; t->wake = g_now; t->ord = ++g_ord; }
 }
+/* (rc7) task notifications (the firmware's sender task waits on one): a
+   give counts and wakes a task blocked taking; a take returns the count,
+   cleared or decremented, waiting forever or not at all */
+void hv_notify(void *t)
+{
+    task_t *k = t;
+    if (!k) return;
+    k->notif++;
+    if (k->nwait) wake(k);
+}
+uint32_t hv_notify_take(int clear, int forever)
+{
+    task_t *c = g_cur;
+    if (!c) return 0;
+    while (!c->notif && forever) { c->nwait = 1; block(); c->nwait = 0; }
+    uint32_t v = c->notif;
+    if (v) c->notif = clear ? 0 : v - 1;
+    return v;
+}
 void hv_crit(int u, int d)
 {
     (void)u;
@@ -217,6 +244,29 @@ static void push_dg(int to, uint32_t src, const void *b, int n, int64_t at)
     hpush(d);
 }
 static int64_t air(int n, int mbps, int ovh) { return ovh + ((int64_t)(n + 40) * 8) / mbps; }
+/* (rc7) the result lines each panel sends (type 19): how many, and the
+   number the first one carried */
+uint32_t g_fres_seq0[HV_UNITS];
+int g_fres_n[HV_UNITS];
+uint32_t g_fw_client_ip;
+txrec_t g_txrec[4096];
+int g_ntxrec, g_txrec_on;
+static void taprec(int u, const uint8_t *b, size_t n)
+{
+    if (!g_txrec_on || g_ntxrec >= 4096 || n < 6) return;
+    txrec_t *r = &g_txrec[g_ntxrec++];
+    r->u = u; r->type = b[5]; r->n = (int)n; r->step = 0;
+    if (b[5] == 16 && n >= 12) memcpy(&r->step, b + 8, 4);
+    memcpy(r->b, b, n < 64 ? n : 64);
+    snprintf(r->task, sizeof(r->task), "%s", sim_cur_name());
+}
+static void tap19(int u, const uint8_t *b, size_t n)
+{
+    if (n < 12 || b[5] != 19 || u < 0 || u >= HV_UNITS) return;
+    uint32_t seq;
+    memcpy(&seq, b + 8, 4);
+    if (!g_fres_n[u]++) g_fres_seq0[u] = seq;
+}
 static void tap15(const uint8_t *b, size_t n)
 {
     if (n < 52 || b[5] != 15 || b[6] != 3) return;
@@ -232,7 +282,7 @@ int hv_sendto(int u, const void *b, size_t n, uint32_t ip, uint16_t port)
 {
     g_ns.sent++;
     const uint8_t *p = b;
-    if (port != 7777 || n < 6 || hv_unit_down[u]) return (int)n;
+    if (port != 7777 || n < 6 || !hv_net_up(u)) return (int)n;
     if (ip == htonl(INADDR_LOOPBACK)) { push_dg(u, ip, b, (int)n, g_now); return (int)n; }
     int q = 0;
     for (int i = 0; i < 8; i++) if (g_txq[u][i] > g_now) q++;
@@ -242,6 +292,8 @@ int hv_sendto(int u, const void *b, size_t n, uint32_t ip, uint16_t port)
     for (int i = 0; i < 8; i++) if (g_txq[u][i] <= g_now) { g_txq[u][i] = g_txfree[u]; break; }
     int64_t done = g_txfree[u];
     if (p[5] == 15) { g_ns.t15++; tap15(p, n); }
+    if (p[5] == 19) tap19(u, p, n);
+    taprec(u, p, n);
     int64_t extra_cmd = 0;
     if (ip == 0xFFFFFFFFu) {
         g_ns.bcast++;
@@ -281,7 +333,7 @@ static void net_deliver(void)
 {
     dg_t *d = hpop();
     int u = d->to;
-    if (u < 0 || u >= g_nunits || hv_unit_down[u]) { free(d); return; }
+    if (u < 0 || u >= g_nunits || !hv_net_up(u)) { free(d); return; }
     if (g_mbn[u] == MBOX) { g_ns.mbox_drop++; free(d); return; }
     g_mbox[u][(g_mbh[u] + g_mbn[u]++) % MBOX] = d;
     g_ns.delivered++;
@@ -318,6 +370,7 @@ int64_t hv_tsf(int u)
     if (g_net.tsf_drop_len && u == g_net.tsf_drop_u && g_now >= g_net.tsf_drop_at &&
         g_now < g_net.tsf_drop_at + g_net.tsf_drop_len)
         return 0;                       /* that panel's link is down */
+    if (g_now < hv_net_down_until[u]) return 0;   /* (rc7) not associated yet */
     return sim_tsf(u);
 }
 int64_t hv_uptime(int u) { return g_now - g_boot + 1000000 + (int64_t)u * 1234; }
@@ -502,6 +555,7 @@ int sim_http_fw(int u, const char *uri, const char *want, sim_fw_rx_t *o)
     r->unit = u; r->method = 1;
     strlcpy(r->uri, uri, sizeof(r->uri));
     if (want) strlcpy(r->want, want, sizeof(r->want));
+    r->client_ip = g_fw_client_ip;      /* (rc7) the source logs who it fed */
     r->waiter = g_cur;
     o->t_ask = g_now;
     if (g_hqn[u] == 32) die("http queue full");
@@ -535,8 +589,8 @@ void sim_fake_server(const char *host, const char *path, const uint8_t *b, size_
 }
 int hv_http_fetch(int u, const char *url, const char *range, hv_req_t *out)
 {
-    (void)u;
     memset(out, 0, sizeof(*out));
+    out->client_ip = hv_ip(u);          /* (rc7) who asks: the server logs it */
     const char *h = strstr(url, "://");
     h = h ? h + 3 : url;
     const char *sl = strchr(h, '/');
@@ -632,6 +686,7 @@ void sim_boot_units(void)
         U[u].whm_settings_set_u8("sync_mode", 2);         /* elections */
         U[u].whm_settings_set_u8("wand_idx", (uint8_t)u);
         U[u].whm_settings_set_u8("wand_n", (uint8_t)g_nunits);
+        if (hv_boot_prio[u]) U[u].whm_settings_set_u8("sync_prio", hv_boot_prio[u]);
         U[u].whm_id_init();
         U[u].whm_ui_screen_set("home");
         U[u].whm_http_start();

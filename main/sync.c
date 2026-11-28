@@ -30,6 +30,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <ctype.h>
 #include <time.h>
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
@@ -61,6 +62,8 @@ static void fleet_exec_task(void *arg);   /* defined with the queue */
 static TaskHandle_t s_fexec_task;           /* whm_sync_exec_ctx() */
 static uint32_t s_ctr_cmd_rx, s_ctr_cmd_exec, s_ctr_drop_size,
                 s_ctr_drop_dup, s_ctr_drop_self, s_ctr_drop_ver,
+                s_ctr_drop_full,         /* (rc7) the queue was full */
+                s_ctr_refused,           /* (rc7) unsigned, not allowed */
                 s_ctr_rx_ann, s_ctr_rx_life, s_ctr_rx_play;
 static uint32_t s_ctr_rx_cmd_alias(void) { return s_ctr_cmd_rx; }
 
@@ -145,6 +148,11 @@ typedef struct __attribute__((packed)) {
     char line[48];          /* the line, as far as it fits */
     char out[160];          /* the last line it printed */
 } whm_fres_t;
+/* (rc7) rc of a line that never ran: the panel's queue was full
+   (EX_TEMPFAIL - try again) */
+#define WHM_FRES_DROPPED 75
+/* (rc7) rc of an unsigned line this panel would not run (EX_NOPERM) */
+#define WHM_FRES_REFUSED 77
 typedef struct __attribute__((packed)) {
     char magic[4];
     uint8_t ver;            /* 2 */
@@ -457,6 +465,14 @@ static sync_mode_t s_smode = SM_OFF;
 static uint8_t s_prio = 100;
 static char s_anchor_name[16] = "";      /* current winner we follow */
 static int64_t s_promote_at = 0;         /* jittered election deadline */
+/* (rc7) THE ELECTION WAITS FOR THE NETWORK: was this panel ever on it, and
+   when did it last become conductor (its claim must stand before it mints) */
+static bool s_net_seen;
+static int64_t s_cond_since;
+#define ELECT_NET_WAIT_US 60000000LL   /* never on the network: elect anyway */
+#define CLAIM_HOLD_US      3000000LL   /* a claim heard by all before a key:
+                                          three announces, so one lost on the
+                                          air still leaves two */
 static whm_sync_role_t s_role = WHM_SYNC_OFF;
 bool whm_sync_is_conductor(void)
 {
@@ -558,10 +574,13 @@ void whm_sync_status_brief(char *mode16, char *role16,
                     s_role == WHM_SYNC_MEMBER ? "member" : "off",
             16);
     *prio = s_prio;
-    strlcpy(anchor16, s_anchor_name[0] ? s_anchor_name : "-", 16);
+    /* (rc7) the conductor names itself, as 'sync' does: 'sync anchor'
+       clears the name it heard, and status said 'anchor -' */
+    if (s_role == WHM_SYNC_CONDUCTOR) my_name(anchor16, 16);
+    else strlcpy(anchor16, s_anchor_name[0] ? s_anchor_name : "-", 16);
 }
 
-int whm_sync_peer_iter(int i, char n16[16], char f8[8],
+int whm_sync_peer_iter(int i, char n16[16], char f12[12],
                        uint32_t *age_ms, uint8_t *role)
 {
     int64_t now2 = esp_timer_get_time();
@@ -571,7 +590,9 @@ int whm_sync_peer_iter(int i, char n16[16], char f8[8],
         if (now2 - s_peers[k].last_us > 30000000LL) continue;
         if (seen++ == i) {
             strlcpy(n16, s_peers[k].name, 16);
-            strlcpy(f8, s_peers[k].fw, 8);
+            /* (rc7) the whole version the announce carries (11): 8 cut
+               "0.74.2-rc6" to "0.74.2-" and status called it different */
+            strlcpy(f12, s_peers[k].fw, 12);
             *age_ms = (uint32_t)((now2 - s_peers[k].last_us)
                                  / 1000);
             *role = s_peers[k].role;
@@ -755,8 +776,12 @@ static void announce_task(void *arg)
         .sin_addr.s_addr = htonl(INADDR_BROADCAST),
     };
     uint32_t tick = 0;
+    whm_sync_role_t was = WHM_SYNC_OFF;
     for (;;) {
         election_tick();
+        if (s_role == WHM_SYNC_CONDUCTOR && was != WHM_SYNC_CONDUCTOR)
+            s_cond_since = esp_timer_get_time();   /* (rc7) the claim's start */
+        was = s_role;
         bool due = (s_role == WHM_SYNC_CONDUCTOR) || (tick % 5 == 0);
         if (s_role != WHM_SYNC_OFF && s_sock >= 0 && due) {
             whm_ann_t p;
@@ -788,14 +813,21 @@ static void announce_task(void *arg)
                        (struct sockaddr *)&dst, sizeof(dst));
             }
             if (s_role == WHM_SYNC_CONDUCTOR) {
-                if (!s_kf_have) {
+                /* (rc7) a new anchor mints only once its claim has stood
+                   CLAIM_HOLD_US (3 s - three announces; a rival hears one
+                   and steps down within its next 1 s election tick): two
+                   panels that elected in the same second step one down
+                   before either mints, instead of splitting the fleet
+                   between two keys */
+                if (!s_kf_have &&
+                    esp_timer_get_time() - s_cond_since >= CLAIM_HOLD_US) {
                     esp_fill_random(s_kf, 32);
                     s_kf_have = true;
                     whm_lts(); printf("SEAL: fleet key minted (anchor)\n");
                 }
                 if (tick % 3 == 1) {      /* wraps ride along */
                     for (int pi = 0; ; pi++) {
-                        char pn[16]; char pf[8]; uint32_t ag;
+                        char pn[16]; char pf[12]; uint32_t ag;
                         uint8_t prole2;
                         if (!whm_sync_peer_iter(pi, pn, pf, &ag,
                                                 &prole2)) break;
@@ -1192,6 +1224,114 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(whm_wld_t) == 20, "world wire header");
 #define WHM_WORLD_MAX 1024
 
+/* THE SENDER (0.74.2-rc7; the owner, 20:51: "get the network sends off the
+   display task"). On the rc6 bench the walker's owner flipped 1-2 frames a
+   second late, 2-4 ms each, and only while it owned him: its keyframes went
+   out from the display task, and that stage ('tx': seal and sendto) took up
+   to 8.4 ms whenever lwIP or the Wi-Fi TX buffers made a send wait. A task
+   that registers (whm_sync_tx_here - the display task) now builds its
+   packet as before - every stamp in it is its own decision's time, which
+   the walker's ownership arbitration compares - and copies it into a slot;
+   whm_net_tx (core 0, beside Wi-Fi) seals it and sends it, unicast to
+   every peer and/or broadcast, in order. The ring holds 8; full, the
+   newest is dropped and counted (the keyframes come 30 a second). Any
+   other task sends itself, as before. */
+#define TXQ_N   8
+#define TXQ_MAX ((int)(sizeof(whm_wld_t) + WHM_WORLD_MAX))  /* WORLD, 1044 */
+typedef struct {
+    uint16_t n;                /* bytes, unsealed */
+    uint8_t fan;               /* 1: each peer by unicast, then 'bcast'
+                                  broadcasts (send_fast); 0: 'bcast'
+                                  broadcasts */
+    uint8_t bcast;
+    uint8_t seal, tap;         /* seal it first; mirror it to the tap */
+    uint8_t rep, gap_ms;       /* sent rep times, gap_ms apart (NYE) */
+    uint8_t b[TXQ_MAX + 16];   /* + the seal's tag */
+} txq_t;
+EXT_RAM_BSS_ATTR static txq_t s_txq[TXQ_N];        /* PSRAM, 8.4 KB */
+static uint8_t s_txq_t, s_txq_n;    /* the oldest queued; how many */
+static portMUX_TYPE s_txq_mux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_txq_task, s_txq_user;
+static uint32_t s_txq_sent, s_txq_drop, s_txq_worst_us;
+enum { TXQ_SELF, TXQ_TAKEN, TXQ_DROPPED };
+static void send_fast(const uint8_t *b, int n, int bcast);
+static bool tx_once(const void *b, int n, uint32_t ip);
+
+void whm_sync_tx_here(void)
+{
+    s_txq_user = xTaskGetCurrentTaskHandle();
+}
+
+/* the registered task's packet into the ring (TXQ_TAKEN, or TXQ_DROPPED:
+   full); any other task, or no sender yet: TXQ_SELF - send it yourself */
+static int txq_put(const void *b, int n, uint8_t fan, uint8_t bcast,
+                   uint8_t seal, uint8_t tap, uint8_t rep, uint8_t gap_ms)
+{
+    if (!s_txq_task || !s_txq_user || n <= 0 || n > TXQ_MAX ||
+        xTaskGetCurrentTaskHandle() != s_txq_user)
+        return TXQ_SELF;
+    portENTER_CRITICAL(&s_txq_mux);
+    int at = s_txq_n < TXQ_N ? (s_txq_t + s_txq_n) % TXQ_N : -1;
+    portEXIT_CRITICAL(&s_txq_mux);
+    if (at < 0) {
+        s_txq_drop++;
+        return TXQ_DROPPED;
+    }
+    txq_t *q = &s_txq[at];             /* not queued yet: the sender's */
+    memcpy(q->b, b, (size_t)n);        /* never reads it until counted */
+    q->n = (uint16_t)n;
+    q->fan = fan; q->bcast = bcast; q->seal = seal; q->tap = tap;
+    q->rep = rep ? rep : 1; q->gap_ms = gap_ms;
+    portENTER_CRITICAL(&s_txq_mux);
+    s_txq_n++;
+    portEXIT_CRITICAL(&s_txq_mux);
+    xTaskNotifyGive(s_txq_task);
+    return TXQ_TAKEN;
+}
+
+static void net_tx_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (;;) {
+            portENTER_CRITICAL(&s_txq_mux);
+            int k = s_txq_n ? s_txq_t : -1;
+            portEXIT_CRITICAL(&s_txq_mux);
+            if (k < 0) break;
+            txq_t *q = &s_txq[k];
+            int64_t t0 = esp_timer_get_time();
+            int len = q->n;
+            if (q->seal) len = seal_tx(q->b, len);
+            for (int r = 0; r < q->rep; r++) {
+                if (r && q->gap_ms) vTaskDelay(pdMS_TO_TICKS(q->gap_ms));
+                if (q->fan)
+                    send_fast(q->b, len, q->bcast);
+                else
+                    for (int i = 0; i < q->bcast; i++)
+                        tx_once(q->b, len, htonl(INADDR_BROADCAST));
+                if (q->tap) sync_tap(q->b, q->n);
+            }
+            uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+            if (us > s_txq_worst_us) s_txq_worst_us = us;
+            s_txq_sent++;
+            portENTER_CRITICAL(&s_txq_mux);
+            s_txq_t = (uint8_t)((s_txq_t + 1) % TXQ_N);
+            s_txq_n--;
+            portEXIT_CRITICAL(&s_txq_mux);
+        }
+    }
+}
+
+void whm_sync_tx_stats(uint32_t *sent, uint32_t *drop, uint32_t *worst_us,
+                       uint8_t *queued)
+{
+    if (sent) *sent = s_txq_sent;
+    if (drop) *drop = s_txq_drop;
+    if (worst_us) *worst_us = s_txq_worst_us;
+    if (queued) *queued = s_txq_n;
+}
+
 esp_err_t whm_sync_world_send(int64_t anchor, uint8_t owner, uint16_t n_in,
                               const void *w, uint16_t len)
 {
@@ -1204,6 +1344,8 @@ esp_err_t whm_sync_world_send(int64_t anchor, uint8_t owner, uint16_t n_in,
                     .n_in = n_in, .len = len };
     memcpy(sb, &h, sizeof(h));
     memcpy(sb + sizeof(h), w, len);
+    int q = txq_put(sb, (int)(sizeof(h) + len), 1, 1, 1, 0, 1, 0);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     int sl = seal_tx(sb, (int)(sizeof(h) + len));
     send_fast(sb, sl, 1);                  /* the fast path (0.74.2) */
     return ESP_OK;
@@ -1216,6 +1358,8 @@ esp_err_t whm_sync_oracle_send(uint8_t a8, uint32_t step,
     whm_org_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                     .type = 16, .a8 = a8, .rsv = 0,
                     .step = step, .h = h, .hs = hs, .rsv2 = 0 };
+    int q = txq_put(&k, (int)sizeof(k), 0, 1, 1, 0, 1, 0);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     struct sockaddr_in dst = { 0 };
     dst.sin_family = AF_INET;
     dst.sin_port = htons(7777);
@@ -1436,8 +1580,8 @@ static void recv_task(void *arg)
                 if (nn2 > rt[ri].max) rt[ri].max = nn2;
                 owd_nonce = nn2;       /* the first copy: its one-way delay */
             } else {
-                whm_lts(); printf("fleet: UNSIGNED cmd honored (legacy grace "
-                       "- signing enforced next release)\n");
+                whm_lts(); printf("fleet: UNSIGNED cmd - only show, play "
+                       "and read lines run unsigned (0.74.2-rc7)\n");
             }
             whm_cmd_t c;
             memcpy(&c, rbuf, sizeof(c));
@@ -1933,10 +2077,18 @@ static bool best_live_claim(uint8_t *prio, char *name, size_t nlen)
     return have;
 }
 
+/* on the network: a station with an address (or this panel's own AP) */
+static bool net_up(void)
+{
+    return !whm_wifi_is_sta() || whm_wifi_connected();
+}
+
 static void election_tick(void)
 {
     if (s_smode != SM_AUTO) return;
     int64_t now = esp_timer_get_time();
+    bool net = net_up();
+    if (net) s_net_seen = true;
     char me[16];
     my_name(me, sizeof(me));
     uint8_t bp;
@@ -1956,16 +2108,20 @@ static void election_tick(void)
             mdns_role_update();
             ESP_LOGI(TAG, "stepping down: '%s' (prio %u) outranks me",
                      bn, (unsigned)bp);
-            if (s_kf_have) {          /* ONE KEY TO BIND THEM: a lonely
-                   boot election let us mint before hearing the real
-                   anchor - two keys split the fleet (field log: every
-                   beacon BAD TAG, servo railed -150 on pure formula).
-                   Step-down = defer: wipe the self-mint and take the
-                   anchor's keywrap (rebroadcast every 3s heals us). */
-                s_kf_have = false;
-                crypto_wipe(s_kf, 32);
-                whm_lts(); printf("SEAL: self-minted key discarded - awaiting "
-                       "anchor's keywrap\n");
+            /* ONE KEY TO BIND THEM: a lonely boot election let a panel
+               mint before hearing the real anchor - two keys split the
+               fleet (field log: every beacon BAD TAG, servo railed -150 on
+               pure formula). Until rc7 the step-down wiped the key and
+               waited for the anchor's keywrap (every 3 s) - a gap of up to
+               3 s with no key even when it held the fleet's own, as after
+               'sync anchor' on another panel. (rc7) The election now waits
+               for the network and a new anchor mints only once its claim
+               has stood (CLAIM_HOLD_US), so a stepping-down panel keeps
+               the key it has: the anchor's wrap replaces it if it differs
+               (the wrap from the anchor always wins, compared first). */
+            if (s_kf_have) {
+                whm_lts(); printf("SEAL: stepping down - keeping the fleet key "
+                       "until %s's keywrap (it replaces it if different)\n", bn);
             }
         }
         return;
@@ -1985,6 +2141,19 @@ static void election_tick(void)
     }
     /* no live anchor */
     if (s_prio == 0) return;               /* follower-only */
+    /* (rc7) THE ELECTION WAITS FOR THE NETWORK. A panel that booted before
+       its Wi-Fi was up heard no one, made itself anchor and minted a fleet
+       key, then outranked the anchor it found (the rc6 bench: One, 8 s
+       after a flash, before Wi-Fi - then seconds of BAD TAG). The count-
+       down runs only on the network, so a panel listens there 3-6 s first.
+       Off it, a panel that has been on it waits (a router reboot elects no
+       one); one never on it elects after 60 s, as a panel on its own. */
+    if (!net && (s_net_seen || now < ELECT_NET_WAIT_US)) {
+        if (s_promote_at)
+            ESP_LOGI(TAG, "election held: not on the network");
+        s_promote_at = 0;
+        return;
+    }
     if (!s_promote_at) {
         uint32_t h = 5381;
         for (const char *p = me; *p; p++) h = h * 33 + (uint8_t)*p;
@@ -2088,6 +2257,16 @@ esp_err_t whm_sync_init(void)
     /* RAM AUDIT w1: PSRAM stack - UDP announce, no flash ops */
     xTaskCreateWithCaps(announce_task, "whm_sync_tx", 4096, NULL, 5,
                         NULL, MALLOC_CAP_SPIRAM);
+    /* (rc7) THE SENDER: the display task's packets go out from here - core
+       0 beside Wi-Fi, above the app tasks there (rx 8), below tcpip (18)
+       and Wi-Fi (23). PSRAM stack: it seals and sends, no flash op */
+    if (xTaskCreatePinnedToCoreWithCaps(net_tx_task, "whm_net_tx", 4096,
+                                        NULL, 12, &s_txq_task, 0,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_txq_task = NULL;
+        printf("sync: sender task FAILED to start - the display task "
+               "sends for itself\n");
+    }
 
     if (s_smode == SM_SOFTAP && s_role == WHM_SYNC_CONDUCTOR) {
         whm_wifi_softap(NULL, NULL);       /* resume conducting the AP */
@@ -2325,12 +2504,15 @@ void whm_sync_defer_line_ex(const char *line, int64_t at,
     defer_line(line, at, origin, bcast, true);  /* this unit's own line */
 }
 
+static void fres_send_text(const char *to, const char *line, int rc,
+                           const char *out);
 /* sig: the line came Ed25519-signed, or from this unit (0.74.1) */
 static void defer_line(const char *line, int64_t at, const char *origin,
                        bool bcast, bool sig)
 {
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) now = esp_timer_get_time();
+    bool queued = false;
     portENTER_CRITICAL(&s_fq_mux);
     if (s_fq_n < FQ_N) {
         strlcpy(s_fq[s_fq_n].line, line, sizeof(s_fq[0].line));
@@ -2340,8 +2522,26 @@ static void defer_line(const char *line, int64_t at, const char *origin,
         s_fq[s_fq_n].bcast = bcast;
         s_fq[s_fq_n].sig = sig;
         s_fq_n++;
+        queued = true;
     }
     portEXIT_CRITICAL(&s_fq_mux);
+    if (!queued) {
+        /* (rc7) FULL: the line is dropped - say so (it used to print
+           'queued'), and a line from another panel tells its sender, who
+           would otherwise wait for a result line that never comes */
+        s_ctr_drop_full++;
+        whm_lts(); printf("fleet: DROPPED '%s' - %d lines were already "
+                          "waiting to run here\n", line, FQ_N);
+        char me[17] = "";
+        my_name(me, sizeof(me));
+        if (origin && origin[0] && strncmp(origin, me, 16)) {
+            char why[80];
+            snprintf(why, sizeof(why), "dropped - %d lines were already "
+                     "waiting here; it did not run", FQ_N);
+            fres_send_text(origin, line, WHM_FRES_DROPPED, why);
+        }
+        return;
+    }
     {
         int rem = (int)((at - now) / 1000);
         if (rem >= 0) {
@@ -2392,6 +2592,14 @@ typedef struct { FILE *out; char cur[160]; size_t cn; char last[160];
 static fres_cap_t *s_fres_cap;          /* the line running now (exec task) */
 static char s_fres_line[160];
 static uint32_t s_fres_seq;
+/* (rc7) the length of a log line's own time stamp, '[hh:mm:ss.mmm] '
+   (whm_lts), at the start of s[0..n) - 0 if it has none: it is not part of
+   the answer, the sender stamps its own */
+static size_t lts_len(const char *s, size_t n)
+{
+    return n > 15 && s[0] == '[' && s[3] == ':' && s[6] == ':' &&
+           s[9] == '.' && s[13] == ']' && s[14] == ' ' ? 15 : 0;
+}
 static ssize_t fres_write(void *ck, const char *b, size_t n)
 {
     fres_cap_t *c = ck;
@@ -2405,9 +2613,13 @@ static ssize_t fres_write(void *ck, const char *b, size_t n)
         }
         if (ch == 0x1b) { c->esc = true; continue; }
         if (ch == '\n' || ch == '\r') {
-            size_t e = c->cn;
+            size_t e = c->cn, s0;
             while (e && c->cur[e - 1] == ' ') e--;
-            if (e) { memcpy(c->last, c->cur, e); c->last[e] = 0; }
+            s0 = lts_len(c->cur, e);
+            if (e > s0) {
+                memcpy(c->last, c->cur + s0, e - s0);
+                c->last[e - s0] = 0;
+            }
             c->cn = 0;
         } else if (ch >= 0x20 && ch < 0x7f && c->cn < sizeof(c->cur) - 1) {
             c->cur[c->cn++] = (char)ch;
@@ -2415,8 +2627,8 @@ static ssize_t fres_write(void *ck, const char *b, size_t n)
     }
     return (ssize_t)n;
 }
-static void fres_send(const fres_cap_t *c, const char *to, const char *line,
-                      int rc)
+static void fres_send_text(const char *to, const char *line, int rc,
+                           const char *out)
 {
     uint8_t b[sizeof(whm_fres_t) + 16];
     whm_fres_t r;
@@ -2425,23 +2637,34 @@ static void fres_send(const fres_cap_t *c, const char *to, const char *line,
     r.ver = 2;
     r.type = 19;
     r.rc = (int16_t)(rc < -32768 ? -32768 : rc > 32767 ? 32767 : rc);
+    /* (rc7) the count starts at a random value each boot: rc6 started at
+       0, so the first answers after a reboot reused numbers the sender's
+       duplicate filter still held - the bench lost Three's 'sync media'
+       and Two's 'pattern walker' answers that way */
+    if (!s_fres_seq) s_fres_seq = esp_random();
     r.seq = ++s_fres_seq;
     my_name(r.from, sizeof(r.from));
     strlcpy(r.to, to, sizeof(r.to));
     strlcpy(r.line, line, sizeof(r.line));
-    char tmp[160];
-    const char *o = c->last;
-    if (c->cn) {                  /* an unfinished last line is the last */
-        memcpy(tmp, c->cur, c->cn);
-        tmp[c->cn] = 0;
-        o = tmp;
-    }
-    strlcpy(r.out, o[0] ? o : "(printed nothing)", sizeof(r.out));
+    strlcpy(r.out, out && out[0] ? out : "(printed nothing)", sizeof(r.out));
     memcpy(b, &r, sizeof(r));
     int n = seal_tx(b, (int)sizeof(r));
     uint32_t ip = upeer_ip_named(to);
     if (ip) tx_once(b, n, ip);
     else tx_once(b, n, htonl(INADDR_BROADCAST));
+}
+static void fres_send(const fres_cap_t *c, const char *to, const char *line,
+                      int rc)
+{
+    char tmp[160];
+    const char *o = c->last;
+    if (c->cn) {                  /* an unfinished last line is the last */
+        size_t s0 = lts_len(c->cur, c->cn);
+        memcpy(tmp, c->cur + s0, c->cn - s0);
+        tmp[c->cn - s0] = 0;
+        o = tmp;
+    }
+    fres_send_text(to, line, rc, o);
 }
 /* a line that is about to reboot this panel sends its result first (the
    rest of what it prints is lost with it); no-op outside a fleet line */
@@ -2454,6 +2677,41 @@ void whm_sync_fleet_result_now(int rc)
     fres_send(c, s_exec_origin, s_fres_line, rc);
 }
 
+/* WHAT AN UNSIGNED FLEET LINE MAY RUN (0.74.2-rc7; B-2, until 0.76's
+   approved pins). A 212-byte fleet line carries no signature - one UDP
+   datagram from any host on the LAN is one (and the watch's tunnel can
+   carry only this form). Until rc7 every verb ran from it: ota, wifi
+   join, ssh addkey, sd format, secure strict off, factory - and 'fleet',
+   which this panel would then SIGN and send on. Now an unsigned line runs
+   only what changes what is shown or played, or only reads; anything
+   else, and any verb added later, needs a signed line. A panel's own
+   console signs every fleet line it sends, so the bench is unchanged. */
+static bool fleet_unsigned_ok(const char *line)
+{
+    static const char *const any[] = {     /* with any arguments */
+        "pattern", "walk", "media", "mp3", "vol", "brightness", "life",
+        "text", "clock", "timer", "stopwatch", "hud", "chime", "tone",
+        "oracle", "help", "status", "sysinfo", "mem", "tsf", "sensors",
+        "audio", "fw", "screen",
+        "knock", "red", "redpill", "take" };   /* the walker's door */
+    static const char *const ro[] = {      /* exactly: verb [first word] */
+        "wifi", "wifi status", "wifi scan", "sd", "sd info", "sd ls", "ntp",
+        "ntp status", "rtc", "tz", "name", "ota status", "secure", "keys",
+        "ssh", "ssh keys", "ble", "pad", "http", "sync", "sync status",
+        "sync discover", "sync help" };
+    char w0[16] = "", w1[16] = "", vv[40];
+    if (sscanf(line, " %15s %15s", w0, w1) < 1) return true;   /* empty */
+    for (char *p = w0; *p; p++) *p = (char)tolower((unsigned char)*p);
+    for (char *p = w1; *p; p++) *p = (char)tolower((unsigned char)*p);
+    for (size_t i = 0; i < sizeof(any) / sizeof(any[0]); i++)
+        if (!strcmp(w0, any[i]))           /* a setting, not a show: */
+            return strcmp(w0, "screen") || strcmp(w1, "bootmode");
+    snprintf(vv, sizeof(vv), w1[0] ? "%s %s" : "%s", w0, w1);
+    for (size_t i = 0; i < sizeof(ro) / sizeof(ro[0]); i++)
+        if (!strcmp(vv, ro[i])) return true;
+    return false;
+}
+
 static void fleet_exec_task(void *arg)
 {
     (void)arg;
@@ -2464,10 +2722,21 @@ static void fleet_exec_task(void *arg)
                        &s_exec_at)) {
             int64_t nw = whm_wifi_tsf_now();
             if (nw <= 0) nw = esp_timer_get_time();
-            s_ctr_cmd_exec++;
-            whm_lts(); printf("fleet: exec '%s' (%+dms vs deadline)\n", fl,
-                   (int)((nw - s_fq_last_at) / 1000));
-            int frc = 0;
+            /* (rc7) B-2, interim: an unsigned line that would do more than
+               show, play or read is not run (fleet_unsigned_ok) */
+            bool refused = !s_exec_sig && !fleet_unsigned_ok(fl);
+            if (refused) {
+                s_ctr_refused++;
+                whm_lts(); printf("fleet: REFUSED '%s' from %s - it came "
+                       "unsigned, and an unsigned line may only change what "
+                       "is shown or played, or read\n", fl,
+                       s_exec_origin[0] ? s_exec_origin : "?");
+            } else {
+                s_ctr_cmd_exec++;
+                whm_lts(); printf("fleet: exec '%s' (%+dms vs deadline)\n",
+                       fl, (int)((nw - s_fq_last_at) / 1000));
+            }
+            int frc = refused ? WHM_FRES_REFUSED : 0;
             /* a line from another panel: its answer is captured (rc6) */
             char me[17] = "";
             my_name(me, sizeof(me));
@@ -2491,7 +2760,7 @@ static void fleet_exec_task(void *arg)
             }
             s_exec_on = true;
             esp_err_t er = ESP_OK;
-            if (!whm_ui_egg_line(fl))       /* fleet knock: both
+            if (!refused && !whm_ui_egg_line(fl))   /* fleet knock: both
                                                panels take the door
                                                at the same deadline */
                 er = esp_console_run(fl, &frc);
@@ -2501,7 +2770,12 @@ static void fleet_exec_task(void *arg)
                 stdout = old;
                 s_fres_cap = NULL;
                 fclose(tee);
-                if (er == ESP_ERR_NOT_FOUND) {
+                if (refused) {
+                    snprintf(cap.last, sizeof(cap.last), "refused - it came "
+                             "unsigned; only show, play and read lines run "
+                             "unsigned");
+                    cap.cn = 0;
+                } else if (er == ESP_ERR_NOT_FOUND) {
                     snprintf(cap.last, sizeof(cap.last),
                              "unknown command '%.100s'", fl);
                     cap.cn = 0;
@@ -2719,6 +2993,8 @@ esp_err_t whm_sync_mx_send(uint8_t mode)
     whm_mx_t k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                    .type = 33, .mode = mode, .seq = ++mseq };
     my_name(k.from, sizeof(k.from));
+    int q = txq_put(&k, (int)sizeof(k), 1, 2, 1, 0, 1, 0);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     /* every surface starts its own t0 ON RECEIPT: the fast path keeps
        the receipts together (DTIM held them up to ~307 ms apart) */
     uint8_t sb9[sizeof(k) + 16];
@@ -2740,6 +3016,8 @@ esp_err_t whm_sync_walk_input_send(uint8_t act, int64_t anchor,
                              .seq = ++s_wki_seq, .arg = arg },
                       .anchor = anchor };
     my_name(k3.k.from, sizeof(k3.k.from));
+    int q = txq_put(&k3, (int)sizeof(k3), 1, 1, 1, 1, 1, 0);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     uint8_t sb9[sizeof(k3) + 16];
     memcpy(sb9, &k3, sizeof(k3));
     int sl9 = seal_tx(sb9, (int)sizeof(k3));
@@ -2775,6 +3053,8 @@ esp_err_t whm_sync_wkparams_send(int64_t anchor, uint32_t cam_step,
         whm_ui_scroll_q8(&sn, &st2);
         k.rsv2 = (uint16_t)sn | ((uint16_t)st2 << 8);
     }
+    int q = txq_put(&k, (int)sizeof(k), 0, 1, 1, 1, 1, 0);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     struct sockaddr_in dst = { 0 };
     dst.sin_family = AF_INET;
     dst.sin_port = htons(7777);
@@ -2808,6 +3088,8 @@ esp_err_t whm_sync_dayclock_send(uint8_t f_q8, uint16_t minod)
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
     whm_wkday_t d = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                       .type = 17, .f_q8 = f_q8, .minod = minod };
+    int q = txq_put(&d, (int)sizeof(d), 0, 1, 1, 1, 1, 0);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     struct sockaddr_in dst = { 0 };
     dst.sin_family = AF_INET;
     dst.sin_port = htons(7777);
@@ -2850,10 +3132,15 @@ esp_err_t whm_sync_wkb_send(uint8_t owner, float x, int8_t y,
        broadcast net once in 30 (rc1 on the owner's AP: 866 of 1540
        broadcast keyframes arrived after their step) */
     static uint8_t kn;
+    uint8_t bc = (kn++ % 30) == 0 ? 1 : 0;
+    /* (rc7) the display task's keyframe goes to the sender: w.tsf above
+       stays the owner's decision time, which ownership compares */
+    int q = txq_put(&w, (int)sizeof(w), 1, bc, 1, 0, 1, 0);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     uint8_t sb9[sizeof(w) + 16];
     memcpy(sb9, &w, sizeof(w));
     int sl9 = seal_tx(sb9, (int)sizeof(w));
-    send_fast(sb9, sl9, (kn++ % 30) == 0 ? 1 : 0);
+    send_fast(sb9, sl9, bc);
     return ESP_OK;
 }
 
@@ -2897,6 +3184,10 @@ esp_err_t whm_sync_nye_send(const char *tz, uint16_t year,
     my_name(y.from, sizeof(y.from));
     strlcpy(y.tz, tz ? tz : "", sizeof(y.tz));
     y.start_tsf = start_tsf;
+    /* (rc7) from the display task: the three copies' 80 ms of waits
+       between them are the sender's now, not the frame's */
+    int q = txq_put(&y, (int)sizeof(y), 0, 1, 0, 1, 3, 40);
+    if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     struct sockaddr_in dst = {
         .sin_family = AF_INET,
         .sin_port = htons(WHM_SYNC_PORT),
@@ -3088,6 +3379,7 @@ void whm_sync_life_send(uint8_t idx, uint8_t side, uint32_t gen,
     e.side = side;
     e.gen = gen;
     memcpy(e.cells, col64, 64);
+    if (txq_put(&e, (int)sizeof(e), 0, 1, 0, 0, 1, 0) != TXQ_SELF) return;
     struct sockaddr_in dst = {
         .sin_family = AF_INET,
         .sin_port = htons(WHM_SYNC_PORT),
@@ -3192,8 +3484,14 @@ void whm_sync_status_print(void)
     printf("rx:     ann=%u life=%u cmd=%u play=%u\n",
            (unsigned)s_ctr_rx_ann, (unsigned)s_ctr_rx_life,
            (unsigned)s_ctr_rx_cmd_alias(), (unsigned)s_ctr_rx_play);
-    whm_lts(); printf("fleet:  exec=%u q=%u | drop: ver=%u size=%u dup=%u self=%u\n",
+    printf("sender: %u sent for the display task, %u dropped (ring full), "
+           "worst %u.%u ms, %u queued\n", (unsigned)s_txq_sent,
+           (unsigned)s_txq_drop, (unsigned)(s_txq_worst_us / 1000),
+           (unsigned)(s_txq_worst_us % 1000 / 100), (unsigned)s_txq_n);
+    whm_lts(); printf("fleet:  exec=%u q=%u | drop: ver=%u size=%u dup=%u self=%u "
+                      "full=%u | refused unsigned=%u\n",
            (unsigned)s_ctr_cmd_exec, (unsigned)s_fq_n,
            (unsigned)s_ctr_drop_ver, (unsigned)s_ctr_drop_size,
-           (unsigned)s_ctr_drop_dup, (unsigned)s_ctr_drop_self);
+           (unsigned)s_ctr_drop_dup, (unsigned)s_ctr_drop_self,
+           (unsigned)s_ctr_drop_full, (unsigned)s_ctr_refused);
 }

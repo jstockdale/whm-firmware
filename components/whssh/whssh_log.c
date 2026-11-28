@@ -9,6 +9,7 @@
 #include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -21,6 +22,16 @@ static unsigned s_dropped;
 static volatile bool s_active;
 static SemaphoreHandle_t s_lock;
 static vprintf_like_t s_orig;
+/* (0.74.2-rc7, the 0.74.1 review's #17) the display task's log lines never
+   wait here: a line it logged while another task held the lock waited up
+   to 20 ms - a frame missed its line. It now skips the SSH copy (counted
+   as dropped, as a full ring's line is); the USB feed below keeps it. */
+static TaskHandle_t s_nowait;
+
+void whssh_log_nowait(void *task)
+{
+    s_nowait = (TaskHandle_t)task;
+}
 
 /* THE CHIME CONVICTION (owner's boot log): a vprintf hook taxes
  * EVERY logging task's stack - the 160 B line buffer hoisted into
@@ -36,7 +47,9 @@ static int tee_active_path(const char *fmt, va_list ap)
 {
     va_list ap2;
     va_copy(ap2, ap);
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+    TickType_t wait = s_nowait && xTaskGetCurrentTaskHandle() == s_nowait
+                      ? 0 : pdMS_TO_TICKS(20);
+    if (xSemaphoreTake(s_lock, wait) == pdTRUE) {
         vsnprintf(s_fmt, sizeof s_fmt, fmt, ap2);
         int nxt = (s_head + 1) % WL_N;
         if (nxt == s_tail) {                 /* full: drop oldest */

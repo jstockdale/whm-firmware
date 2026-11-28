@@ -39,6 +39,9 @@ TASKS = [
     ("dq_task",         "main/whm_defer.c",  r'xTaskCreateWithCaps\(dq_task,\s*"whm_cout",\s*(\w+)'),
     # rc6: the fleet's firmware, one stream task per pulling panel
     ("fw_stream_task",  "main/http_svc.c",   r'xTaskCreatePinnedToCoreWithCaps\(fw_stream_task,\s*"fw_tx",\s*(\w+)'),
+    # rc7: the sender - the display task's packets, sealed and sent here
+    ("net_tx_task",     "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(net_tx_task,\s*"whm_net_tx",\s*(\w+)'),
+    ("announce_task",   "main/sync.c",       r'xTaskCreateWithCaps\(announce_task,\s*"whm_sync_tx",\s*(\w+)'),
 ]
 # the httpd task: IDF's server loop up to the handler call (httpd_uri calls
 # uri->handler), then each handler http_svc.c registers

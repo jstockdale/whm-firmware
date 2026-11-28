@@ -15,3 +15,7 @@ BaseType_t xTaskCreateWithCaps(TaskFunction_t f, const char *n, uint32_t st, voi
 BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t f, const char *n, uint32_t st,
                                void *a, UBaseType_t pr, TaskHandle_t *h, BaseType_t core, uint32_t caps);
 void vTaskDeleteWithCaps(TaskHandle_t t);
+/* (rc7) the sender task's doorbell; in FreeRTOS these are macros over the
+   generic notify calls, here plain functions */
+BaseType_t xTaskNotifyGive(TaskHandle_t t);
+uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t wait);

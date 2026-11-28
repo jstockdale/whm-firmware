@@ -17,3 +17,7 @@ void whssh_log_hook_init(void);
 void whssh_log_set_active(bool on);
 bool whssh_log_take(char *out, size_t cap);
 unsigned whssh_log_dropped_take(void);
+/* (0.74.2-rc7) a task whose log lines never wait for the tee's lock - the
+   display task: busy, its line skips the SSH copy (counted as dropped);
+   the USB feed keeps it. Every other task still waits up to 20 ms. */
+void whssh_log_nowait(void *task);

@@ -1,13 +1,15 @@
-/* WALKER TWO-PANEL HARNESS (0.74.0 release gate).
+/* WALKER TWO-PANEL HARNESS (0.74.0 release gate; three panels: rc7).
  *
- * Two panels, each the REAL main/ui.c (tools/walker/unit.c, renamed to
- * u0_/u1_ by run_walker_harness.sh), on one shared TSF timeline. Both
+ * Two panels - or three (the THREE-* scenarios, 0.74.2-rc7: the middle
+ * panel takes him from each side and hands him to each) - each the REAL
+ * main/ui.c (tools/walker/unit.c, renamed to u0_/u1_/u2_ by
+ * run_walker_harness.sh), on one shared TSF timeline. All
  * render the 60 fps grid like the firmware's ui_frame_wait_div; every
  * packet the walker sends (keyframes 9, camera 10, inputs 11, oracle 16)
  * crosses a simulated Wi-Fi - plain LAN, or an AP that holds broadcasts
  * until the next DTIM beacon (a phone in power save on the same network:
- * 0..307 ms), with or without loss - and lands in the other panel's real
- * rx handler.
+ * 0..307 ms), with or without loss - and lands in every other panel's
+ * real rx handler (each its own copy, its own delay and its own loss).
  *
  * The question it answers is the owner's: "do our pixels stay drawn in
  * sync across units?" After every grid line both panels have drawn, it
@@ -20,7 +22,8 @@
  * Nth grid line the process forks and, in the child, panel A draws strip
  * 1 from ITS OWN state at the same grid line: that image must equal what
  * panel B actually drew, pixel for pixel - and B drawing strip 0 must
- * equal A's. Any per-panel state the picture depends on (its own clocks,
+ * equal A's (three panels: every panel draws each other panel's strip).
+ * Any per-panel state the picture depends on (its own clocks,
  * its own wall time, its own caches) shows up as a pixel difference.
  *
  * First, FRAMEWAIT: the real ui_frame_wait_div (every screen's frame
@@ -42,7 +45,9 @@
 #include <unistd.h>
 #include "hx.h"
 
-/* the two panels (renamed copies of the same firmware) */
+#define NU 3     /* panels built (run_walker_harness.sh): u0_, u1_, u2_ */
+
+/* the panels (renamed copies of the same firmware) */
 #define DECL(U)                                                              \
     void u##U##_hx_setup(int idx, int n);                                    \
     void u##U##_hx_frame(int64_t t);                                         \
@@ -63,7 +68,9 @@
     void u##U##_whm_ui_sky_offset(int64_t) __attribute__((weak));            \
     void u##U##_whm_ui_sky_tz(int) __attribute__((weak));                    \
     void u##U##_hx_render_as(int idx, int64_t t);                            \
-    void u##U##_whm_ui_walk_speed(float v);
+    void u##U##_whm_ui_walk_speed(float v);                                  \
+    void u##U##_whm_ui_mx_net(uint8_t) __attribute__((weak));                \
+    void u##U##_whm_ui_walk_seen(void) __attribute__((weak));
 #if WK_V3            /* 0.74.2: windowed inputs, the WORLD packet */
 #define DECL_IN(U)                                                           \
     void u##U##_whm_ui_walk_input_rx2(uint8_t, int64_t, uint32_t, float);    \
@@ -76,22 +83,74 @@
 #endif
 DECL(0)
 DECL(1)
+DECL(2)
 #if CAM_V2
 void u0_whm_ui_cam_set(int64_t, uint32_t, float);
 void u1_whm_ui_cam_set(int64_t, uint32_t, float);
+void u2_whm_ui_cam_set(int64_t, uint32_t, float);
 #else
 void u0_whm_ui_cam_set(float);
 void u1_whm_ui_cam_set(float);
+void u2_whm_ui_cam_set(float);
 #endif
+
+/* (rc7) each panel's copy, by unit - the run loop and the network call a
+   panel through this, for two panels or three */
+typedef struct {
+    void (*setup)(int, int);
+    void (*frame)(int64_t);
+    void (*state)(hx_state_t *);
+    void (*wkb_rx)(uint8_t, float, int8_t, uint8_t, int8_t, uint16_t,
+                   uint32_t, int64_t, float, float, float, float, int8_t,
+                   uint8_t, uint8_t, uint8_t);
+    void (*walk_input_rx)(uint8_t, uint32_t, float);
+    void (*oracle_rx)(uint32_t, uint8_t, uint64_t, uint16_t);
+    uint32_t (*walk_step)(void);
+    int (*pattern_set)(const char *);
+    void (*nye_join)(const char *, const char *, int, int64_t);
+    void (*sky_offset)(int64_t);            /* weak: NULL in an old tree */
+    void (*sky_tz)(int);                    /* weak */
+    void (*render_as)(int, int64_t);
+    void (*walk_speed)(float);
+    void (*mx_net)(uint8_t);                /* weak */
+    void (*walk_seen)(void);                /* weak */
+#if CAM_V2
+    void (*cam_set)(int64_t, uint32_t, float);
+#else
+    void (*cam_set)(float);
+#endif
+#if WK_V3
+    void (*walk_input_rx2)(uint8_t, int64_t, uint32_t, float);
+    uint32_t (*walk_send)(uint8_t, float);
+    void (*world_rx)(int64_t, uint8_t, uint16_t, const void *, uint16_t);
+#else
+    int (*walk_input_send)(uint8_t, uint32_t, float);
+#endif
+} ufn_t;
+#if WK_V3
+#define UFN_IN(U) u##U##_whm_ui_walk_input_rx2, u##U##_whm_ui_walk_send,       \
+                  u##U##_whm_ui_world_rx
+#else
+#define UFN_IN(U) u##U##_whm_sync_walk_input_send
+#endif
+#define UFN(U) { u##U##_hx_setup, u##U##_hx_frame, u##U##_hx_state,           \
+    u##U##_whm_ui_wkb_rx, u##U##_whm_ui_walk_input_rx,                        \
+    u##U##_whm_ui_oracle_rx, u##U##_whm_ui_walk_step,                         \
+    u##U##_whm_ui_pattern_set, u##U##_whm_ui_nye_join,                        \
+    u##U##_whm_ui_sky_offset, u##U##_whm_ui_sky_tz, u##U##_hx_render_as,      \
+    u##U##_whm_ui_walk_speed, u##U##_whm_ui_mx_net, u##U##_whm_ui_walk_seen,  \
+    u##U##_whm_ui_cam_set, UFN_IN(U) }
+static const ufn_t UF[NU] = { UFN(0), UFN(1), UFN(2) };
 
 /* ---- the world clock ------------------------------------------------ */
 static int64_t g_now;           /* true time, on the TSF timeline (us) */
 static int64_t g_t0;
-static int64_t g_tsf_off[2] = { 2, -3 };      /* TSF read error per unit */
-static int64_t g_up0[2] = { 41000000, 977000000 };   /* boot offsets */
+static int64_t g_tsf_off[NU] = { 2, -3, 1 };  /* TSF read error per unit */
+static int64_t g_up0[NU] = { 41000000, 977000000, 512000000 };  /* boots */
 #define DAY0 1795824000LL               /* 2026-11-28 00:00 UTC (TZ=UTC) */
 static int64_t g_wall0 = (DAY0 + 9 * 3600 + 40 * 60) * 1000000LL;
-static int64_t g_wall_off[2];            /* each panel's own SNTP error */
+static int64_t g_wall_off[NU];           /* each panel's own SNTP error */
+static int g_n = 2;                      /* panels in this run (rc7: 2-3) */
 static int g_unit = -1;          /* the panel currently executing */
 
 /* the frame-wait test (FS-3) scripts the TSF: 0 = shared, 1 = link down
@@ -153,10 +212,10 @@ int64_t hx_uptime(int u) { return g_now - g_t0 + g_up0[u]; }
 int64_t hx_wall_us(int u) { return g_wall0 + (g_now - g_t0) + g_wall_off[u]; }
 int hx_is_conductor(int u) { return u == 0; }
 /* a fleet line running on a unit's fleet_exec task (the speed scenario) */
-static int64_t g_exec_dl[2];
-static int g_exec_every[2];
-int64_t hx_exec_deadline(int u) { return u >= 0 && u < 2 ? g_exec_dl[u] : 0; }
-int hx_exec_every(int u) { return u >= 0 && u < 2 ? g_exec_every[u] : 0; }
+static int64_t g_exec_dl[NU];
+static int g_exec_every[NU];
+int64_t hx_exec_deadline(int u) { return u >= 0 && u < NU ? g_exec_dl[u] : 0; }
+int hx_exec_every(int u) { return u >= 0 && u < NU ? g_exec_every[u] : 0; }
 static int g_census;                   /* census mode: no network at all */
 void hx_census_clock(int64_t t) { g_now = t; }
 
@@ -164,7 +223,8 @@ void hx_census_clock(int64_t t) { g_now = t; }
 static struct {
     long snap, odiv, camsnap, storm, handoff, seize, adopt, reentry,
          unexpected, lines;
-} g_c[2];
+} g_c[NU];
+static long g_ho[NU][NU];      /* (rc7) hand-offs: [the owner][to strip] */
 static int g_verbose;
 static int g_seen_print;          /* HX_SEEN: print the panels' walk stats */
 static char g_unexp[256];
@@ -185,7 +245,12 @@ void hx_log(int u, const char *l)
     if (strstr(l, "ORACLE DIVERGENCE")) g_c[u].odiv++;
     if (strstr(l, "CAM SNAP")) g_c[u].camsnap++;
     if (strstr(l, "snap storm")) g_c[u].storm++;
-    if (strstr(l, "handoff ->")) g_c[u].handoff++;
+    if (strstr(l, "handoff ->")) {
+        g_c[u].handoff++;
+        const char *to = strstr(l, "handoff -> strip ");
+        int ns = to ? atoi(to + 17) : -1;
+        if (ns >= 0 && ns < NU) g_ho[u][ns]++;
+    }
     if (strstr(l, "seizing")) g_c[u].seize++;
     if (strstr(l, "adopted - I own")) g_c[u].adopt++;
     if (strstr(l, "re-entry")) g_c[u].reentry++;
@@ -206,8 +271,8 @@ void hx_unexpected(int u, const char *sym)
 }
 
 /* ---- the glass: one framebuffer per panel --------------------------- */
-static uint8_t g_fb[2][64][64][3];        /* being drawn                 */
-static uint8_t g_fb_real[2][64][64][3];   /* what each panel last showed */
+static uint8_t g_fb[NU][64][64][3];       /* being drawn                 */
+static uint8_t g_fb_real[NU][64][64][3];  /* what each panel last showed */
 #define SEN_R 253
 #define SEN_G 3
 #define SEN_B 251                          /* no walker colour is this    */
@@ -221,7 +286,7 @@ static uint8_t g_fb_real[2][64][64][3];   /* what each panel last showed */
    fills, the sentinel) goes into them as well, in order with the direct
    writes, and after each frame the glass is read back out of them. */
 static int g_direct;
-static uint16_t g_planes[2][32 * 8 * 64];
+static uint16_t g_planes[NU][32 * 8 * 64];
 static uint32_t g_spread[256];
 int hx_direct_on(void) { return g_direct; }
 uint16_t *hx_direct_buf(int u) { return g_planes[u]; }
@@ -313,7 +378,7 @@ static int fb_diff(const uint8_t a[64][64][3], const uint8_t b[64][64][3],
 /* ---- the network ---------------------------------------------------- */
 typedef struct {
     int64_t at;
-    int to, type;
+    int from, to, type;
     union { hx_kf_t kf; hx_cam_t cam; hx_in_t in; hx_or_t orc; hx_nye_t nye;
             hx_wld_t wld; } p;
 } pkt_t;
@@ -330,11 +395,12 @@ static double rnd(void)
     return (double)(g_rng >> 11) / 9007199254740992.0;
 }
 
-static void net_enqueue(int u, int type, const void *p, int len, int64_t at)
+static void net_enqueue(int u, int v, int type, const void *p, int len,
+                        int64_t at)
 {
     if (g_qn >= QN) { fprintf(stderr, "queue full\n"); exit(2); }
     pkt_t *k = &g_q[g_qn++];
-    k->at = at; k->to = 1 - u; k->type = type;
+    k->at = at; k->from = u; k->to = v; k->type = type;
     memcpy(&k->p, p, (size_t)len);
 }
 static int64_t at_lan(int64_t sent) { return sent + 1000 + (int64_t)(rnd() * 3000.0); }
@@ -353,78 +419,81 @@ static int64_t at_dtim(int64_t sent)         /* the AP holds it for the DTIM */
    30; the camera mark (10), the oracle (16) and the NYE beacon by
    broadcast as before. Loss (4): 10% of broadcasts, 1% of unicasts (MAC
    retries make unicast loss rare). tools/gates checks sync.c keeps
-   exactly these types on the fast path. */
+   exactly these types on the fast path. Three panels (rc7): every other
+   panel gets its own copy - its own delay, its own loss - in unit order
+   (with two, the one copy draws the same numbers it always drew). */
 static int g_kf_n;
 void hx_net_send(int u, int type, const void *p, int len)
 {
     int64_t sent = g_now + 1500;          /* end of the sender's render */
     if (g_census) return;
     g_sent++;
-    if (g_net >= 3) {
-        bool fast = type == 11 || type == 18 || type == 9;
-        int bc = type == 9 ? ((g_kf_n++ % 30) == 0) : (fast ? 1 : 1);
-        if (fast) {
-            if (g_net == 4 && rnd() < 0.01) g_lost++;
-            else net_enqueue(u, type, p, len, at_lan(sent));
+    const bool fast = type == 11 || type == 18 || type == 9;
+    int bc = 1;                           /* broadcast copies */
+    if (g_net >= 3 && type == 9) bc = (g_kf_n++ % 30) == 0;
+    for (int v = 0; v < g_n; v++) {
+        if (v == u) continue;
+        if (g_net >= 3) {
+            if (fast) {
+                if (g_net == 4 && rnd() < 0.01) g_lost++;
+                else net_enqueue(u, v, type, p, len, at_lan(sent));
+            }
+            for (int i = 0; i < bc; i++) {
+                if (g_net == 4 && rnd() < 0.10) { g_lost++; continue; }
+                net_enqueue(u, v, type, p, len, at_dtim(sent));
+            }
+            continue;
         }
-        for (int i = 0; i < bc; i++) {
-            if (g_net == 4 && rnd() < 0.10) { g_lost++; continue; }
-            net_enqueue(u, type, p, len, at_dtim(sent));
-        }
-        return;
+        if (g_net == 2 && rnd() < 0.10) { g_lost++; continue; }
+        net_enqueue(u, v, type, p, len,
+                    g_net == 0 ? at_lan(sent) : at_dtim(sent));
     }
-    if (g_net == 2 && rnd() < 0.10) { g_lost++; return; }
-    net_enqueue(u, type, p, len, g_net == 0 ? at_lan(sent) : at_dtim(sent));
 }
 
 static void deliver(const pkt_t *k)
 {
+    const ufn_t *f = &UF[k->to];
     g_now = k->at;
     g_unit = k->to;
     switch (k->type) {
     case 9: {
         const hx_kf_t *w = &k->p.kf;
-        (k->to ? u1_whm_ui_wkb_rx : u0_whm_ui_wkb_rx)(
-            w->owner, w->x, w->y, w->st, w->dir, w->timer, w->step, w->tsf,
-            w->tgt, w->vx, w->vy, w->spd, w->sdir, w->phase, w->turn_cd,
-            w->fresh);
+        f->wkb_rx(w->owner, w->x, w->y, w->st, w->dir, w->timer, w->step,
+                  w->tsf, w->tgt, w->vx, w->vy, w->spd, w->sdir, w->phase,
+                  w->turn_cd, w->fresh);
         break;
     }
     case 10:
 #if CAM_V2
-        (k->to ? u1_whm_ui_cam_set : u0_whm_ui_cam_set)(
-            k->p.cam.anchor, k->p.cam.step, k->p.cam.cam);
+        f->cam_set(k->p.cam.anchor, k->p.cam.step, k->p.cam.cam);
 #else
-        (k->to ? u1_whm_ui_cam_set : u0_whm_ui_cam_set)(k->p.cam.cam);
+        f->cam_set(k->p.cam.cam);
 #endif
         break;
     case 11:
 #if WK_V3
         if (k->p.in.anchor >= 0) {
-            (k->to ? u1_whm_ui_walk_input_rx2 : u0_whm_ui_walk_input_rx2)(
-                k->p.in.act, k->p.in.anchor, k->p.in.exec_step, k->p.in.arg);
+            f->walk_input_rx2(k->p.in.act, k->p.in.anchor, k->p.in.exec_step,
+                              k->p.in.arg);
             break;
         }
 #endif
-        (k->to ? u1_whm_ui_walk_input_rx : u0_whm_ui_walk_input_rx)(
-            k->p.in.act, k->p.in.exec_step, k->p.in.arg);
+        f->walk_input_rx(k->p.in.act, k->p.in.exec_step, k->p.in.arg);
         break;
 #if WK_V3
     case 18:
-        (k->to ? u1_whm_ui_world_rx : u0_whm_ui_world_rx)(
-            k->p.wld.anchor, k->p.wld.owner, k->p.wld.n_in, k->p.wld.w,
-            k->p.wld.len);
+        f->world_rx(k->p.wld.anchor, k->p.wld.owner, k->p.wld.n_in,
+                    k->p.wld.w, k->p.wld.len);
         break;
 #endif
     case 16:
-        (k->to ? u1_whm_ui_oracle_rx : u0_whm_ui_oracle_rx)(
-            k->p.orc.step, k->p.orc.a8, k->p.orc.h, k->p.orc.hs);
+        f->oracle_rx(k->p.orc.step, k->p.orc.a8, k->p.orc.h, k->p.orc.hs);
         break;
-    case 7:                                   /* sync.c names the sender */
-        (k->to ? u1_whm_ui_nye_join : u0_whm_ui_nye_join)(
-            k->to ? "A" : "B", k->p.nye.tz, (int)k->p.nye.year,
-            k->p.nye.start_tsf);
+    case 7: {                                 /* sync.c names the sender */
+        const char nm[2] = { (char)('A' + k->from), 0 };
+        f->nye_join(nm, k->p.nye.tz, (int)k->p.nye.year, k->p.nye.start_tsf);
         break;
+    }
     }
     g_unit = -1;
 }
@@ -447,18 +516,20 @@ typedef struct {
     double cam_max;
     long first_bad_frame;
     uint32_t or_ok;            /* the judge's (B's) oracle agreements */
-    uint32_t rb[2], rs[2], wok, wdef, wstale;   /* 0.74.2: rollbacks,
-                                  resyncs (both), B's WORLD verdicts */
+    uint32_t rb[NU], rs[NU], wok, wdef, wstale;   /* 0.74.2: rollbacks,
+                                  resyncs (each), B's WORLD verdicts */
+    uint32_t or_q[NU], wok_q[NU], wdef_q[NU], wstale_q[NU];  /* (rc7) each */
     /* the glass */
     long pix_frames, pix_bad, pix_bad_outside, pix_max, unpainted_max;
     double pix_first_s;        /* elapsed s of the first differing image */
     int pix_fx, pix_fy;
     uint8_t pix_a[3], pix_b[3];
+    int pix_who, pix_as;       /* (rc7) the panel that drew it, as whom */
     double unp_first_s;
     int unp_fx, unp_fy, unp_unit;
-    long ride_in[2], base_in[2];   /* 0.74.2: entries into the ride and
+    long ride_in[NU], base_in[NU]; /* 0.74.2: entries into the ride and
                                       the door, per panel, as drawn */
-    int pst[2];
+    int pst[NU];
 } res_t;
 
 static int same_pose(const hx_state_t *a, const hx_state_t *b)
@@ -530,8 +601,22 @@ static const input_t k_in_egg[] = {           /* 6: the owner's asks (0.74.2) */
     { 201.0, 0, 9, 0 },    /* ...and from A a second later (one ride) */
     { -1, 0, 0, 0 },
 };
+static const input_t k_in_three[] = {         /* 7: three consoles (rc7) */
+    { 40.0, 2, 4, 0 },     /* walk jump, from C */
+    { 75.0, 1, 2, 0 },     /* walk right, from B (the middle) */
+    { 95.0, 2, 0, 0 },     /* walk auto, from C */
+    { 130.0, 0, 5, 9999 }, /* walk to <x> (cam + 100), from A */
+    { 170.0, 2, 1, 0 },    /* walk left on C ... */
+    { 170.05, 0, 2, 0 },   /* ... walk right on A, 50 ms later (R2, by three) */
+    { 170.08, 1, 1, 0 },   /* ... and left again on B */
+    { 200.0, 1, 0, 0 },    /* walk auto, from B */
+    { 230.0, 2, 6, 1.5f }, /* walk speed 1.5, from C */
+    { 270.0, 1, 6, 1.0f }, /* back to 1.0, from B */
+    { -1, 0, 0, 0 },
+};
 static const input_t *const k_scripts[] = {
     NULL, k_in_field, k_in_race, k_in_fw, k_in_speed, k_in_back, k_in_egg,
+    k_in_three,
 };
 static int g_input_lead = 1;   /* steps ahead an input is stamped (HX_LEAD) */
 
@@ -550,6 +635,8 @@ typedef struct {
     int pix_every;         /* cross-render the glass every N frames    */
     double secs;           /* run length (0: the command line's)       */
     int strict;            /* 1: no frame after an input may differ    */
+    int n;                 /* (rc7) panels: 0 = 2, or 3 (C on all along) */
+    int64_t woff2;         /* (rc7) C's own wall-clock error (us)      */
 } scen_t;
 
 static int b_showing(const scen_t *c, double el)
@@ -562,10 +649,15 @@ static int b_showing(const scen_t *c, double el)
 
 /* THE CROSS-RENDER: in a forked child, A draws strip 1 from A's state
    (at A's own wake time) and B draws strip 0 from B's - each must equal
-   what the OTHER panel actually put on its glass at this grid line */
-typedef struct { int diff[2], fx[2], fy[2]; uint8_t a[2][3], b[2][3]; } xr_t;
+   what the OTHER panel actually put on its glass at this grid line. Three
+   panels (rc7): child k has each panel u draw strip u + k (mod 3), so
+   every panel draws each other strip, and draws once per child (a second
+   draw in one child would start from the first one's side effects) */
+typedef struct { int diff[NU], fx[NU], fy[NU], as[NU];
+                 uint8_t a[NU][3], b[NU][3]; } xr_t;
 
-static xr_t cross_render(int64_t G, const int64_t fat[2])
+static xr_t cross_render(int64_t G, const int64_t fat[NU], const int on[NU],
+                         int k)
 {
     xr_t x;
     memset(&x, 0, sizeof(x));
@@ -576,11 +668,13 @@ static xr_t cross_render(int64_t G, const int64_t fat[2])
     if (pid < 0) { perror("fork"); exit(2); }
     if (pid == 0) {
         close(pfd[0]);
-        for (int u = 0; u < 2; u++) {
-            int other = 1 - u;
+        for (int u = 0; u < g_n; u++) {
+            int other = (u + k) % g_n;
+            x.as[u] = other;
+            if (!on[u] || !on[other]) continue;
             fb_sentinel(u);
             g_now = fat[u]; g_unit = u;
-            if (u == 0) u0_hx_render_as(1, G); else u1_hx_render_as(0, G);
+            UF[u].render_as(other, G);
             if (g_direct) pl_settle(u);
             x.diff[u] = fb_diff(g_fb[u], g_fb_real[other], &x.fx[u], &x.fy[u]);
             if (x.diff[u]) {
@@ -606,9 +700,11 @@ static xr_t cross_render(int64_t G, const int64_t fat[2])
 static res_t run(const scen_t *c, double secs, uint64_t seed)
 {
     res_t r = { 0 };
+    const int n = c->n ? c->n : 2;           /* (rc7) two panels or three */
+    g_n = n;
     r.first_bad_frame = -1;
     r.pix_first_s = r.unp_first_s = -1;
-    r.pst[0] = r.pst[1] = -1;
+    for (int q = 0; q < NU; q++) r.pst[q] = -1;
     int64_t bad_since = -1;
     g_net = c->net;
     g_rng = seed * 0x9E3779B97F4A7C15ull + 1;
@@ -617,60 +713,67 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
     g_wall0 = (DAY0 + (int64_t)c->wall_sod) * 1000000LL;
     g_wall_off[0] = c->woff0;
     g_wall_off[1] = c->woff1;
-    u0_hx_setup(0, 2);
-    u1_hx_setup(1, 2);
-    if (getenv("HX_NO_SKY") == NULL &&   /* both have heard A's announce */
-        u0_whm_ui_sky_offset && u1_whm_ui_sky_offset &&
-        u0_whm_ui_sky_tz && u1_whm_ui_sky_tz) {
+    g_wall_off[2] = c->woff2;
+    for (int u = 0; u < n; u++) UF[u].setup(u, n);
+    int sky = getenv("HX_NO_SKY") == NULL;   /* all have heard A's announce */
+    for (int u = 0; u < n; u++)
+        if (!UF[u].sky_offset || !UF[u].sky_tz) sky = 0;
+    if (sky) {
         int64_t off = hx_wall_us(0) - hx_tsf(0);
-        g_unit = 0; u0_whm_ui_sky_offset(off); u0_whm_ui_sky_tz(0);
-        g_unit = 1; u1_whm_ui_sky_offset(off); u1_whm_ui_sky_tz(0);
+        for (int u = 0; u < n; u++) {
+            g_unit = u; UF[u].sky_offset(off); UF[u].sky_tz(0);
+        }
         g_unit = -1;
     }
     const int64_t per = 16667;
     int64_t G = ((c->tsf0 / per) + 1) * per;
     int64_t end = c->tsf0 + (int64_t)(secs * 1e6);
     int ni = 0;
-    int was_on = 0;
+    int was_on[NU] = { 0 };
     /* the 'fleet walk speed' line: each panel's fleet_exec task wakes
        for the deadline on its own schedule (0-10 ms after it) */
-    int64_t spd_at[2] = { -1, -1 }, spd_dl = 0;
+    int64_t spd_at[NU] = { -1, -1, -1 }, spd_dl = 0;
     if (c->speed_at > 0) {
         int64_t dl = c->tsf0 + (int64_t)(c->speed_at * 1e6) + 333000;
         spd_dl = dl;
         spd_at[0] = dl + 1200;
         spd_at[1] = dl + 7900;
+        if (n > 2) spd_at[2] = dl + 4400;
     }
-    hx_state_t s[2];
+    hx_state_t s[NU];
     memset(s, 0, sizeof(s));
     long fno = 0;
     while (G < end) {
         double el = (G - c->tsf0) / 1e6;
-        int on[2] = { 1, b_showing(c, el) };
-        if (on[1] && !was_on) {               /* B (re)enters the walker */
-            g_now = G - 2000; g_unit = 1;
-            u1_whm_ui_pattern_set("walker");
-            g_unit = -1;
+        int on[NU] = { 1, b_showing(c, el), n > 2 };   /* C: all along */
+        for (int u = 1; u < n; u++) {
+            if (on[u] && !was_on[u]) {        /* B (C) (re)enters the walker */
+                g_now = G - 2000; g_unit = u;
+                UF[u].pattern_set("walker");
+                g_unit = -1;
+            }
+            was_on[u] = on[u];
         }
-        was_on = on[1];
-        /* this grid line: both panels wake within ~0.1-0.3 ms of it */
-        int64_t fat[2] = { G + 100 + (int64_t)(rnd() * 200.0),
-                           G + 100 + (int64_t)(rnd() * 200.0) };
-        int done[2] = { !on[0], !on[1] };
+        /* this grid line: every panel wakes within ~0.1-0.3 ms of it */
+        int64_t fat[NU] = { 0 };
+        for (int u = 0; u < n; u++) fat[u] = G + 100 + (int64_t)(rnd() * 200.0);
+        int done[NU];
+        for (int u = 0; u < NU; u++) done[u] = u >= n || !on[u];
         for (;;) {
             int b = next_pkt();
-            int u = !done[0] && (done[1] || fat[0] <= fat[1]) ? 0 : 1;
-            if (done[0] && done[1]) u = -1;
+            int u = -1;                       /* the next to wake (ties: A) */
+            for (int v = 0; v < n; v++)
+                if (!done[v] && (u < 0 || fat[v] < fat[u])) u = v;
             int64_t next_ev = u >= 0 ? fat[u] : G + per;
             /* a console line due before the next event runs first */
             int su = -1;
-            for (int q = 0; q < 2; q++)
+            for (int q = 0; q < n; q++)
                 if (spd_at[q] >= 0 && spd_at[q] < next_ev &&
                     (su < 0 || spd_at[q] < spd_at[su])) su = q;
             if (su >= 0 && (b < 0 || spd_at[su] <= g_q[b].at)) {
                 g_now = spd_at[su]; g_unit = su;
                 g_exec_dl[su] = spd_dl; g_exec_every[su] = 1;   /* the line */
-                (su ? u1_whm_ui_walk_speed : u0_whm_ui_walk_speed)(c->speed_to);
+                UF[su].walk_speed(c->speed_to);
                 g_exec_dl[su] = 0; g_exec_every[su] = 0;
                 g_unit = -1;
                 spd_at[su] = -1;
@@ -686,8 +789,8 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
             g_now = fat[u];
             g_unit = u;
             fb_sentinel(u);
-            if (u == 0) { u0_hx_frame(G); u0_hx_state(&s[0]); }
-            else        { u1_hx_frame(G); u1_hx_state(&s[1]); }
+            UF[u].frame(G);
+            UF[u].state(&s[u]);
             g_unit = -1;
             if (g_direct) pl_settle(u);   /* the glass out of the planes */
             if (s[u].st != r.pst[u]) {            /* the egg's states */
@@ -719,17 +822,14 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
             float arg = in->act == 5 ? (float)((double)s[u].org + s[u].cam +
                                                100.0) : in->arg;
 #if WK_V3
-            (u ? u1_whm_ui_walk_send : u0_whm_ui_walk_send)(
-                (uint8_t)in->act, arg);
+            UF[u].walk_send((uint8_t)in->act, arg);
 #else
-            uint32_t ex = (u ? u1_whm_ui_walk_step() : u0_whm_ui_walk_step())
-                          + (uint32_t)g_input_lead;
-            (u ? u1_whm_sync_walk_input_send : u0_whm_sync_walk_input_send)(
-                (uint8_t)in->act, ex, arg);
+            uint32_t ex = UF[u].walk_step() + (uint32_t)g_input_lead;
+            UF[u].walk_input_send((uint8_t)in->act, ex, arg);
 #endif
             g_unit = -1;
         }
-        {   /* HX_DUMP=t1,t2,...: both panels' glass, side by side (PPM) */
+        {   /* HX_DUMP=t1,t2,...: the panels' glass, side by side (PPM) */
             static const char *dump;
             static double next_dump = -1;
             static int ndump;
@@ -742,12 +842,12 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
                 snprintf(fn, sizeof(fn), "hx_dump_%02d_%.1fs.ppm", ndump++, el);
                 FILE *f = fopen(fn, "wb");
                 if (f) {
-                    fprintf(f, "P6 129 64 255\n");
-                    for (int y = 0; y < 64; y++) {
-                        fwrite(g_fb_real[0][y], 3, 64, f);
-                        fputc(40, f); fputc(40, f); fputc(40, f);   /* bezel */
-                        fwrite(g_fb_real[1][y], 3, 64, f);
-                    }
+                    fprintf(f, "P6 %d 64 255\n", 65 * n - 1);
+                    for (int y = 0; y < 64; y++)
+                        for (int u = 0; u < n; u++) {
+                            if (u) { fputc(40, f); fputc(40, f); fputc(40, f); }
+                            fwrite(g_fb_real[u][y], 3, 64, f);   /* ^ bezel */
+                        }
                     fclose(f);
                 }
                 const char *c2 = strchr(dump, ',');
@@ -755,7 +855,7 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
                 next_dump = *dump ? atof(dump) : -1;
             }
         }
-        {   /* HX_FBHASH=file: both panels' glass, hashed (FNV-1a 64), one
+        {   /* HX_FBHASH=file: the panels' glass, hashed (FNV-1a 64), one
                line a frame. A rendering change that must not change a
                pixel proves it by matching the old tree's lines, frame for
                frame (0.74.2-rc4: the scene's rects). HX_MX=s: the Matrix
@@ -769,15 +869,19 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
                 if (getenv("HX_MX")) mx_at = atof(getenv("HX_MX"));
             }
             if (mx_at >= 0 && el >= mx_at) {
-                extern void u0_whm_ui_mx_net(uint8_t), u1_whm_ui_mx_net(uint8_t);
-                g_unit = 0; u0_whm_ui_mx_net(1);
-                g_unit = 1; u1_whm_ui_mx_net(1);
+                for (int u = 0; u < n; u++) {
+                    if (!UF[u].mx_net) {
+                        fprintf(stderr, "HX_MX: no whm_ui_mx_net here\n");
+                        exit(2);
+                    }
+                    g_unit = u; UF[u].mx_net(1);
+                }
                 g_unit = -1;
                 mx_at = -1;
             }
             if (fh) {
-                uint64_t hh[2];
-                for (int u = 0; u < 2; u++) {
+                uint64_t hh[NU];
+                for (int u = 0; u < n; u++) {
                     uint64_t x = 1469598103934665603ULL;
                     const uint8_t *b = &g_fb_real[u][0][0][0];
                     for (size_t i = 0; i < sizeof(g_fb_real[u]); i++) {
@@ -786,21 +890,33 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
                     }
                     hh[u] = x;
                 }
-                fprintf(fh, "%s %.4f %016llx %016llx\n", c->name, el,
+                fprintf(fh, "%s %.4f %016llx %016llx", c->name, el,
                         (unsigned long long)hh[0], (unsigned long long)hh[1]);
+                if (n > 2) fprintf(fh, " %016llx", (unsigned long long)hh[2]);
+                fputc('\n', fh);
                 fflush(fh);                   /* the child ends in _exit */
             }
         }
         G += per;
-        if (!on[1]) continue;                 /* nothing to compare */
+        /* the panels on the walker, each against the first of them: equal
+           to it, all equal (two panels: B against A, as ever) */
+        int ref = -1, non = 0;
+        for (int u = 0; u < n; u++)
+            if (on[u]) { if (ref < 0) ref = u; non++; }
+        if (non < 2) continue;                /* nothing to compare */
         r.frames++;
         fno++;
-        double dc = fabs(s[0].cam - s[1].cam);
-        if (dc > r.cam_max) r.cam_max = dc;
-        int bad = 0;
-        if (s[0].icam != s[1].icam) { r.cam_bad++; bad = 1; }
-        if (!same_pose(&s[0], &s[1])) { r.pose_bad++; bad = 1; }
-        if (!same_drawn(&s[0], &s[1])) { r.drawn_bad++; bad = 1; }
+        int cb = 0, pb = 0, db = 0;
+        for (int v = ref + 1; v < n; v++) {
+            if (!on[v]) continue;
+            double dc = fabs(s[ref].cam - s[v].cam);
+            if (dc > r.cam_max) r.cam_max = dc;
+            if (s[ref].icam != s[v].icam) cb = 1;
+            if (!same_pose(&s[ref], &s[v])) pb = 1;
+            if (!same_drawn(&s[ref], &s[v])) db = 1;
+        }
+        int bad = cb || pb || db;
+        r.cam_bad += cb; r.pose_bad += pb; r.drawn_bad += db;
         int healing = !c->strict && G - per - g_last_input <= INPUT_HEAL_US;
         if (bad && !healing) r.bad_outside++;
         if (bad && bad_since < 0) bad_since = G;
@@ -811,7 +927,7 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
         }
         if (bad && getenv("HX_TRACE")) {
             printf("  out of step @%.3fs:\n", el);
-            for (int q = 0; q < 2; q++)
+            for (int q = 0; q < n; q++)
                 printf("    %c{cam=%.3f x=%.3f y=%.3f vx=%.3f vy=%.3f "
                        "tgt=%.2f spd=%.2f st=%d dir=%d sd=%d ph=%d tm=%d "
                        "cd=%d fr=%d steps=%u own=%d}\n", 'A' + q, s[q].cam,
@@ -822,36 +938,52 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
         if (bad && r.first_bad_frame < 0) r.first_bad_frame = r.frames;
         /* the glass, cross-rendered */
         if (c->pix_every > 0 && fno % c->pix_every == 0) {
-            xr_t x = cross_render(G - per, fat);
+            xr_t xs[NU];
+            int d = 0, fq = -1, fk = 0;
+            for (int k = 1; k < n; k++) {
+                xs[k] = cross_render(G - per, fat, on, k);
+                for (int q = 0; q < n; q++) {
+                    if (xs[k].diff[q] > d) d = xs[k].diff[q];
+                    if (xs[k].diff[q] && fq < 0) { fq = q; fk = k; }
+                }
+            }
             r.pix_frames++;
-            int d = x.diff[0] > x.diff[1] ? x.diff[0] : x.diff[1];
             if (d) {
                 r.pix_bad++;
                 if (!healing) r.pix_bad_outside++;
                 if (d > r.pix_max) r.pix_max = d;
                 if (r.pix_first_s < 0) {
-                    int q = x.diff[0] ? 0 : 1;
-                    r.pix_first_s = el; r.pix_fx = x.fx[q];
-                    r.pix_fy = x.fy[q];
-                    memcpy(r.pix_a, x.a[q], 3); memcpy(r.pix_b, x.b[q], 3);
+                    const xr_t *x = &xs[fk];
+                    r.pix_first_s = el; r.pix_fx = x->fx[fq];
+                    r.pix_fy = x->fy[fq];
+                    memcpy(r.pix_a, x->a[fq], 3); memcpy(r.pix_b, x->b[fq], 3);
+                    r.pix_who = fq; r.pix_as = x->as[fq];
                 }
-                if (getenv("HX_PTRACE"))
-                    printf("  glass @%.3fs: %d px differ (A-as-B %d at %d,%d"
-                           "; B-as-A %d at %d,%d)\n", el, d, x.diff[0],
-                           x.fx[0], x.fy[0], x.diff[1], x.fx[1], x.fy[1]);
+                if (getenv("HX_PTRACE")) {
+                    printf("  glass @%.3fs: %d px differ (", el, d);
+                    for (int k = 1; k < n; k++)
+                        for (int q = 0; q < n; q++)
+                            printf("%s%c-as-%c %d at %d,%d",
+                                   k == 1 && q == 0 ? "" : "; ", 'A' + q,
+                                   'A' + xs[k].as[q], xs[k].diff[q],
+                                   xs[k].fx[q], xs[k].fy[q]);
+                    printf(")\n");
+                }
             }
         }
     }
     r.or_ok = s[1].or_ok;
-    for (int q = 0; q < 2; q++) { r.rb[q] = s[q].rollbacks; r.rs[q] = s[q].resyncs; }
+    for (int q = 0; q < n; q++) {
+        r.rb[q] = s[q].rollbacks; r.rs[q] = s[q].resyncs;
+        r.or_q[q] = s[q].or_ok; r.wok_q[q] = s[q].wld_ok;
+        r.wdef_q[q] = s[q].wld_defer; r.wstale_q[q] = s[q].wld_stale;
+    }
     r.wok = s[1].wld_ok; r.wdef = s[1].wld_defer; r.wstale = s[1].wld_stale;
     if (bad_since >= 0) r.bad_outside++;     /* still out at the end */
-    if (getenv("HX_SEEN")) {                 /* 'walk stats' of both panels */
-        extern void u0_whm_ui_walk_seen(void) __attribute__((weak)),
-                    u1_whm_ui_walk_seen(void) __attribute__((weak));
+    if (getenv("HX_SEEN")) {                 /* 'walk stats' of each panel */
         g_seen_print = 1;
-        if (u0_whm_ui_walk_seen) { g_unit = 0; u0_whm_ui_walk_seen(); }
-        if (u1_whm_ui_walk_seen) { g_unit = 1; u1_whm_ui_walk_seen(); }
+        for (int u = 0; u < n; u++)
+            if (UF[u].walk_seen) { g_unit = u; UF[u].walk_seen(); }
         g_seen_print = 0;
     }
     return r;
@@ -1038,10 +1170,14 @@ static int flip_line_test(void)
 
 static int report(const scen_t *c, int seed, const res_t *r)
 {
-    long snaps = g_c[0].snap + g_c[1].snap;
-    long odiv = g_c[0].odiv + g_c[1].odiv;
-    long cs = g_c[0].camsnap + g_c[1].camsnap;
-    long hand = g_c[0].handoff + g_c[1].handoff;
+    const int n = c->n ? c->n : 2;
+    long snaps = 0, odiv = 0, cs = 0, hand = 0, storms = 0, seize = 0,
+         unexp = 0;
+    for (int q = 0; q < n; q++) {
+        snaps += g_c[q].snap; odiv += g_c[q].odiv; cs += g_c[q].camsnap;
+        hand += g_c[q].handoff; storms += g_c[q].storm;
+        seize += g_c[q].seize; unexp += g_c[q].unexpected;
+    }
     /* LOCKSTEP: every frame both panels drew is drawn identically - an
        input's heal window excepted; no SNAP outside one; no oracle
        divergence and no camera snap, ever; the walker really crossed
@@ -1055,33 +1191,62 @@ static int report(const scen_t *c, int seed, const res_t *r)
        200 s from B and again from A - one ride) and the door (60 s): both
        panels must DRAW each - lockstep alone passed on a tree that ignored
        the asks */
-    int egg = c->inputs != 6 ||
-              (r->ride_in[0] >= 2 && r->ride_in[1] >= 2 &&
-               r->base_in[0] >= 1 && r->base_in[1] >= 1);
-    int ok = lock && pix && egg && g_snap_outside == 0 && odiv == 0 &&
-             cs == 0 && hand > 0 && r->or_ok > 0 &&
-             g_c[0].unexpected + g_c[1].unexpected == 0;
+    int egg = 1;
+    if (c->inputs == 6)
+        for (int q = 0; q < n; q++)
+            if (r->ride_in[q] < 2 || r->base_in[q] < 1) egg = 0;
+    /* THREE PANELS (rc7): the walker crossed both bezels, both ways - the
+       middle panel took him from each side and handed him to each - and
+       every panel but A judged the owner's oracle */
+    int three = 1;
+    if (n > 2) {
+        three = g_ho[0][1] && g_ho[1][2] && g_ho[2][1] && g_ho[1][0];
+        for (int q = 1; q < n; q++)
+            if (!r->or_q[q]) three = 0;
+    }
+    int ok = lock && pix && egg && three && g_snap_outside == 0 &&
+             odiv == 0 && cs == 0 && hand > 0 && r->or_ok > 0 && unexp == 0;
     printf("%s seed %d | frames %ld | out of step %ld (camera %ld, pose %ld; "
            "outside an input's heal %ld, longest %.2f s) | cam max %.3f px | "
            "SNAP %ld ORACLE-DIV %ld CAM-SNAP %ld storms %ld | handoffs %ld "
            "seize %ld | oracle ok %u | glass %ld/%ld differ (max %ld px)",
            c->name, seed, r->frames, r->drawn_bad, r->cam_bad, r->pose_bad,
            r->bad_outside, r->heal_max, r->cam_max, snaps, odiv, cs,
-           g_c[0].storm + g_c[1].storm, hand, g_c[0].seize + g_c[1].seize,
-           r->or_ok, r->pix_bad, r->pix_frames, r->pix_max);
+           storms, hand, seize, r->or_ok, r->pix_bad, r->pix_frames,
+           r->pix_max);
 #if WK_V3
-    printf(" | rollback %u/%u resync %u/%u WORLD ok %u defer %u stale %u",
-           r->rb[0], r->rb[1], r->rs[0], r->rs[1], r->wok, r->wdef,
-           r->wstale);
+    if (n > 2)
+        printf(" | rollback %u/%u/%u resync %u/%u/%u WORLD ok %u/%u defer "
+               "%u/%u stale %u/%u", r->rb[0], r->rb[1], r->rb[2], r->rs[0],
+               r->rs[1], r->rs[2], r->wok_q[1], r->wok_q[2], r->wdef_q[1],
+               r->wdef_q[2], r->wstale_q[1], r->wstale_q[2]);
+    else
+        printf(" | rollback %u/%u resync %u/%u WORLD ok %u defer %u stale %u",
+               r->rb[0], r->rb[1], r->rs[0], r->rs[1], r->wok, r->wdef,
+               r->wstale);
 #endif
-    if (r->pix_first_s >= 0)
+    if (r->pix_first_s >= 0) {
         printf(" first @%.2fs (%d,%d) %u/%u/%u vs %u/%u/%u", r->pix_first_s,
                r->pix_fx, r->pix_fy, r->pix_a[0], r->pix_a[1], r->pix_a[2],
                r->pix_b[0], r->pix_b[1], r->pix_b[2]);
-    if (c->inputs == 6)
-        printf(" | rides %ld/%ld doors %ld/%ld%s", r->ride_in[0],
-               r->ride_in[1], r->base_in[0], r->base_in[1],
-               egg ? "" : " (ASKS NOT TAKEN)");
+        if (n > 2) printf(" (%c as %c)", 'A' + r->pix_who, 'A' + r->pix_as);
+    }
+    if (n > 2)
+        printf(" | 3 panels: hand-offs A>B %ld B>C %ld C>B %ld B>A %ld "
+               "A>C %ld C>A %ld, oracle ok B %u C %u%s", g_ho[0][1],
+               g_ho[1][2], g_ho[2][1], g_ho[1][0], g_ho[0][2], g_ho[2][0],
+               r->or_q[1], r->or_q[2], three ? "" : " (NOT ACROSS BOTH BEZELS"
+               " BOTH WAYS, OR A PANEL NEVER JUDGED)");
+    if (c->inputs == 6) {
+        if (n > 2)
+            printf(" | rides %ld/%ld/%ld doors %ld/%ld/%ld%s", r->ride_in[0],
+                   r->ride_in[1], r->ride_in[2], r->base_in[0], r->base_in[1],
+                   r->base_in[2], egg ? "" : " (ASKS NOT TAKEN)");
+        else
+            printf(" | rides %ld/%ld doors %ld/%ld%s", r->ride_in[0],
+                   r->ride_in[1], r->base_in[0], r->base_in[1],
+                   egg ? "" : " (ASKS NOT TAKEN)");
+    }
     printf(" | unpainted %ld", r->unpainted_max);
     if (r->unp_first_s >= 0)
         printf(" (first @%.2fs %c at %d,%d)", r->unp_first_s,
@@ -1221,9 +1386,11 @@ typedef struct {
     uint32_t win, exit_step, first_on, last_on;
     int held, exit_seen;
     uint8_t st_exit, st_end;
+    double cam_last, org_next, land_nat;     /* (rc7) the land at the turn */
 } hcur_t;
 extern void u0_hx_cur_open(int64_t, hcur_t *);
 extern void u0_hx_cur_run(uint32_t, hcur_t *);
+extern void u0_hx_cur_speed(float);
 extern void u0_hx_render_strip(int, int64_t, int);
 static int his_px(int n, int64_t t)   /* his pixels on the glass at t */
 {
@@ -1260,7 +1427,19 @@ static int his_px(int n, int64_t t)   /* his pixels on the glass at t */
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { fprintf(stderr, "curtain render failed\n"); exit(2); }
     return tot;
 }
-typedef struct { const char *what; int n; int64_t a0; int64_t wall0_s; int nwin; } ccase_t;
+typedef struct { const char *what; int n; int64_t a0; int64_t wall0_s; int nwin;
+                 int spd_set; float spd; } ccase_t;
+/* (rc7) THE GLIDE's promise, past the land an even camera has at a turn
+   (0.04-0.07 px): none - it lands on the next window's start - unless the
+   gap is beyond the 1,060 px it closes (106 steps at 10 px: a walk speed
+   below -0.77); then it is short by exactly the rest, which jumps */
+static double land_want(const ccase_t *c, const hcur_t *o)
+{
+    if (!c->spd_set || o->held) return 0.0;
+    double d = (1.0 - (double)c->spd) * (double)(o->win - 1u) * 0.033;
+    const double cap = 106 * 10.0;
+    return fabs(d) <= cap ? 0.0 : d - (d > 0 ? cap : -cap);
+}
 static int curtain_one(const ccase_t *c)
 {
     g_census = 1;
@@ -1271,15 +1450,31 @@ static int curtain_one(const ccase_t *c)
     long empty_sum = 0, empty_min = LONG_MAX, empty_max = 0, in_max = 0;
     int worst_end_px = 0, first_bad = -1;
     char bad_what[96] = "";
+    double land_worst = 0.0;                 /* (rc7) the land at the turn */
+    double land_rest = 0.0;                  /* the glide's limit, if met */
+    int land_over = 0;
     int64_t t = g_t0 + 1000;
     for (int w = 0; w < c->nwin; w++) {
         hcur_t o;
         u0_hx_cur_open(t, &o);
+        if (w == 0 && c->spd_set) u0_hx_cur_speed(c->spd);
         int po = his_px(c->n, o.t_open);
         u0_hx_cur_run(o.win / 2, &o);
         int pm = his_px(c->n, o.t_mid);
         u0_hx_cur_run(o.win, &o);
         int pe = his_px(c->n, o.t_last);
+        /* where the next starts, less where this ends, less an even
+           camera's land: the jump the turn shows */
+        double lj = o.org_next - o.cam_last - o.land_nat;
+        double want = land_want(c, &o), miss = lj - want;
+        if (getenv("HX_LAND") && fabs(lj) > 0.001)
+            printf("  land: window %d %s: ends %.4f, the next starts %.1f, an even "
+                   "camera's land %.4f: %+.4f px (want %+.4f), %u steps\n", w,
+                   o.held ? "(held)" : "", o.cam_last, o.org_next, o.land_nat, lj,
+                   want, (unsigned)o.win);
+        if (fabs(miss) > fabs(land_worst)) land_worst = miss;
+        if (fabs(miss) > 0.01) land_over++;
+        if (fabs(want) > fabs(land_rest)) land_rest = want;
         wins++;
         held += o.held;
         if (po) seen_open++;
@@ -1306,14 +1501,20 @@ static int curtain_one(const ccase_t *c)
         t = o.t_end + 1000;
     }
     int pass = seen_end == 0 && seen_open == 0 && late_in == 0 &&
-               seen_mid * 10 >= wins * 8;
+               seen_mid * 10 >= wins * 8 && land_over == 0;
+    char rest[64] = "";
+    if (land_rest != 0.0)
+        snprintf(rest, sizeof(rest), " (the glide's limit: %+.2f px jump)", land_rest);
     printf("CURTAIN %-34s | %2d panels, %3d windows (%d held by a show) | at the turn: seen "
            "in %d (worst %d px) | at the respawn: seen in %d | on again within %.1f s "
            "(late %d) | the stage empty before the turn %.1f-%.1f s (mean %.1f) | "
-           "seen mid-window in %d | %s\n", c->what, c->n, wins, held, seen_end,
+           "seen mid-window in %d | the land at the turn: off by %+.4f px at worst%s, "
+           "%d over 0.01 | %s\n",
+           c->what, c->n, wins, held, seen_end,
            worst_end_px, seen_open, in_max * 0.033, late_in,
            empty_min == LONG_MAX ? 0.0 : empty_min * 0.033, empty_max * 0.033,
-           wins ? empty_sum * 0.033 / wins : 0.0, seen_mid, pass ? "PASS" : "FAIL");
+           wins ? empty_sum * 0.033 / wins : 0.0, seen_mid, land_worst, rest, land_over,
+           pass ? "PASS" : "FAIL");
     if (first_bad >= 0) printf("  first seen at a turn: %s\n", bad_what);
     return pass;
 }
@@ -1329,6 +1530,13 @@ static int curtain_test(void)
         { "the nightly ends 8 s before", 2, 13266, 23 * 3600 + 10 * 60 + 37, 12 },
         { "eight panels, 21:00",        8, 13266, 21 * 3600, 12 },
         { "New Year's, Dec 31 23:30",   3, 13266, 33LL * 86400 + 23 * 3600 + 30 * 60, 8 },
+        /* (rc7) the glide at other walk speeds: 300-900 px a window to
+           close, and past what it closes (-2: 1,800 px) */
+        { "walking at 1.5",             2, 13266, 9 * 3600 + 40 * 60, 5, 1, 1.5f },
+        { "walking at 0.5",             2, 13266, 9 * 3600 + 40 * 60, 5, 1, 0.5f },
+        { "the world stands (speed 0)", 2, 13266, 9 * 3600 + 40 * 60, 5, 1, 0.0f },
+        { "backward at -0.5",           2, 13266, 9 * 3600 + 40 * 60, 5, 1, -0.5f },
+        { "backward at -2",             2, 13266, 9 * 3600 + 40 * 60, 4, 1, -2.0f },
     };
     int ok = 1;
     for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
@@ -1339,7 +1547,8 @@ static int curtain_test(void)
         waitpid(pid, &st, 0);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0;
     }
-    printf("CURTAIN: %s\n", ok ? "HE IS OFFSTAGE AT EVERY TURN" : "SEEN AT A TURN");
+    printf("CURTAIN: %s\n", ok ? "HE IS OFFSTAGE AT EVERY TURN, AND THE CAMERA "
+           "LANDS ON THE NEXT WINDOW'S START" : "FAILURES (see FAIL above)");
     return ok;
 }
 #endif
@@ -1402,6 +1611,16 @@ int main(int argc, char **argv)
         { "EGG-FAST    ", F, 3, 6, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
         { "EGG-DTIM    ", F, 1, 6, 0, 0, 0,        D, 0, 0, 0, 0, 4 },
         { "SYNTH-RIDE  ", F, 3, 6, 0, 0, 0, 3 * 3600 + 30 * 60, 40000, -30000, 0, 0, 2, 0, 1 },
+        /* (rc7) THREE PANELS: the middle one takes him from each side and
+           hands him to each; consoles on all three (by three, the review's
+           R2 race); the middle one away for 300 s; the nightly show */
+        { "THREE-LAN   ", F, 0, 0, 0, 0, 0,        D, 0, 0, 0, 0, 10, 0, 0, 3 },
+        { "THREE-DTIM  ", F, 1, 0, 0, 0, 0,        D, 0, 0, 0, 0, 10, 0, 0, 3 },
+        { "THREE-FAST  ", F, 3, 7, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1, 3 },
+        { "THREE-LOSS  ", F, 4, 7, 0, 0, 0,        D, 0, 0, 0, 0, 10, 0, 0, 3 },
+        { "THREE-AWAY  ", F, 3, 5, 0, 100, 400,    D, 0, 0, 0, 0, 10, 640, 0, 3 },
+        { "THREE-NIGHT ", F, 1, 0, 0, 0, 0, 24 * 3600 - 90, 40000, -30000, 0, 0, 4,
+                                                    0, 0, 3, 15000 },
         { "XREJ", F, 1, 0, 0, 0, 0,                D, 0, 0, 0, 0, 10 },   /* debug */
     };
     if (getenv("HX_CENSUS")) {             /* the ritual census */

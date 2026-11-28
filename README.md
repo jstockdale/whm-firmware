@@ -65,8 +65,13 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
 
 ## Console (the greatest hits)
 
-    status                  # sync, ident (fp/pins/seal), audio servo, heap
+    status                  # sync, ident (fp/pins/seal), audio servo, heap;
+                            # each peer's whole version (rc7: rc10 too)
     sync auto|anchor|prio   # elections; 'sync media <host>' replicates SD
+    sync status             # peers, counters - 'full=' (fleet lines
+                            # dropped), 'refused unsigned=' - and the
+                            # sender: the display task's packets sent by
+                            # whm_net_tx, dropped (ring full), worst ms
     pattern walker          # the world (Cold Open decree on every entry)
     walk to <x> | walk stop # summon him; the Edge Law owns off-world
     walk diag [on|off]      # the 1Hz [W] + [P] lines (saved; see below)
@@ -81,13 +86,21 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
     screen next|auto        # music/oracle/home; oracle shake
     media play <f.whm>      # this panel; 'fleet media play <f>' = every panel
     media stop|status       # back to the screen; lane + file counters
-    http token              # the write token for casts and uploads
-                            # (from a computer: ssh <panel> http token)
+    http token              # the write token for casts, uploads and (rc7)
+                            # the walker's buttons at http://<panel>/walk
+                            # (paste it there once, or open /walk#t=<token>;
+                            # from a computer: ssh <panel> http token)
     walk lat | walk stats   # input latency + one-way delay; states seen
     fleet [@<panel>] <line> # every panel (or one) runs it at one deadline;
                             # each answers here with its last output line:
                             # [Three] sync media @one.local -> sync media:
-                            # 5 pulled, ... (rc6; a failed line adds rc N)
+                            # 5 pulled, ... (rc6; a failed line adds rc N:
+                            # 75 dropped - 4 were already waiting there;
+                            # 77 refused; 127 unknown verb). rc7: a line
+                            # that comes UNSIGNED (from anywhere but a
+                            # panel's console - the watch's tunnel, a LAN
+                            # host) runs only what shows, plays or reads;
+                            # the rest is refused (docs/SEAL.md)
     fleet ota @one.local force   # every panel pulls One's image (three at
                             # once, the rest retry); 'force': even the same
                             # version; One prints 'fw: served ... to <ip>'
