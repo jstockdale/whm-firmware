@@ -36,6 +36,7 @@
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_attr.h"
@@ -45,6 +46,7 @@
 #include "esp_random.h"
 #include "esp_heap_caps.h"
 #include "driver/gpio.h"
+#include "driver/gptimer.h"
 
 #include "whm_board.h"
 #include "display_hal.h"
@@ -309,10 +311,15 @@ static uint32_t s_ln_draw_max;   /* the longest draw since the last [W] line */
    percentile and worst, frames per second and this interval's late
    flips. The [W] line's own formatting is a stage (diag), so the
    diagnostic is never mistaken for the draw. */
-enum { WP_IN, WP_SIM, WP_POST, WP_KF, WP_TX, WP_SCENE, WP_DIAG, WP_OVL,
-       WP_N };
+/* rc4: the scene in four - the bench's rc3 [P] said scene 9.5 ms of a
+   10.5 ms draw: sky (the fill, glow, stars, sun, moon, clouds, hills),
+   back (wonders, flora, birds, the fireworks behind the land), land
+   (ground, houses, platforms, ladders, stairs), fig (the walker and his
+   things, the shows, the labels) */
+enum { WP_IN, WP_SIM, WP_POST, WP_KF, WP_TX, WP_SKY, WP_BACK, WP_LAND,
+       WP_SCENE, WP_DIAG, WP_OVL, WP_N };
 static const char *const k_wp_nm[WP_N] = { "in", "sim", "post", "kf",
-    "tx", "scene", "diag", "ovl" };
+    "tx", "sky", "back", "land", "fig", "diag", "ovl" };
 static bool s_wp_on;                      /* a walker frame is being timed */
 static int64_t s_wp_mark;                 /* uptime at the last mark */
 static int8_t s_wp_stk[4];                /* the stage stack */
@@ -322,6 +329,9 @@ static uint64_t s_wp_sum[WP_N];           /* this interval: sums, worst */
 static uint32_t s_wp_max[WP_N];
 static uint32_t s_wp_frames, s_wp_late, s_wp_late_max, s_wp_dr_max;
 static uint16_t s_wp_hist[64];            /* draw, 0.5 ms bins (last: >=) */
+static uint32_t s_un_n, s_un_over, s_un_late_max;  /* the waits' naps (#7,
+                    ui_nap_until): naps; precise wakes that came after
+                    their moment (past the spun tail); the latest, us */
 static void wp_charge(int64_t now)
 {
     if (s_wp_sp > 0)
@@ -390,7 +400,7 @@ static __attribute__((noinline)) void wp_print(void)   /* [P] */
     static int64_t t0;
     int64_t now = esp_timer_get_time();
     static char a[12], b[12], c[12], d[12];     /* the display task's */
-    EXT_RAM_BSS_ATTR static char line[360];     /* alone: off its stack */
+    EXT_RAM_BSS_ATTR static char line[440];     /* alone: off its stack */
     uint32_t fps10 = t0 && now > t0
         ? (uint32_t)((uint64_t)s_wp_frames * 10000000ull /
                      (uint64_t)(now - t0)) : 0;
@@ -408,11 +418,17 @@ static __attribute__((noinline)) void wp_print(void)   /* [P] */
         k += snprintf(line + k, sizeof(line) - (size_t)k, " %s %s/%s",
                       k_wp_nm[i], wp_ms(a, mean), wp_ms(b, s_wp_max[i]));
     }
+    if (k > 0 && k < (int)sizeof(line))
+        snprintf(line + k, sizeof(line) - (size_t)k,
+                 " | naps %lu, wake +%lu us worst, %lu past",
+                 (unsigned long)s_un_n, (unsigned long)s_un_late_max,
+                 (unsigned long)s_un_over);
     printf("%s\n", line);
     memset(s_wp_sum, 0, sizeof(s_wp_sum));
     memset(s_wp_max, 0, sizeof(s_wp_max));
     memset(s_wp_hist, 0, sizeof(s_wp_hist));
     s_wp_frames = s_wp_late = s_wp_late_max = s_wp_dr_max = 0;
+    s_un_n = s_un_over = s_un_late_max = 0;
     t0 = now;
 }
 static struct { uint32_t step; uint8_t from, to; } s_wkh[8];
@@ -2314,6 +2330,27 @@ static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
     }
 }
 
+/* A RECT OF ONE COLOUR (rc4): the same pixels as wk_px over each of them
+   - clipped to the glass the same way - in one fill (the driver works
+   out the colour's bit planes once, not per pixel). The Matrix seam is
+   per pixel, so while it is up the rect goes pixel by pixel. */
+static void wk_rect(int x, int y, int w, int h, uint8_t r, uint8_t g,
+                    uint8_t b)
+{
+    if (w <= 0 || h <= 0) return;
+    if (s_mx) {
+        for (int yy = y; yy < y + h; yy++)
+            for (int xx = x; xx < x + w; xx++) wk_px(xx, yy, r, g, b);
+        return;
+    }
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w > (int)W ? (int)W : x + w;
+    int y1 = y + h > (int)H ? (int)H : y + h;
+    if (x0 >= x1 || y0 >= y1) return;
+    whm_display_fill_rect((uint16_t)x0, (uint16_t)y0, (uint16_t)(x1 - x0),
+                          (uint16_t)(y1 - y0), r, g, b);
+}
+
 /* THE FLEET SKY CLOCK (0.74.1, FS-6): the walker's world - daylight, the
    campfire's night, the synth sky, the sun, the comets, the wonders, the
    midnight show - read each panel's OWN wall clock at the moment it ran:
@@ -2673,7 +2710,11 @@ uint32_t whm_ui_walk_send(uint8_t act, float arg)
 
 /* render task: the queue into the log (dedup by window, stamp, act, arg) */
 static void wk_show_test_set(int64_t anchor, uint32_t step, float arg);
-static void wk_inputs_drain(void)
+/* out of line (rc4), as are wk_birds, wk_wonders and wk_flora: GCC -O2
+   inlines a static function called once whenever the caller has room,
+   so a smaller pat_walker (the rects) took wk_birds and this whole and
+   pat_walker's frame grew from 352 to 1,120 B (the stack gate) */
+static __attribute__((noinline)) void wk_inputs_drain(void)
 {
     struct { int64_t anchor; uint32_t step; float arg; uint8_t act; } q[32];
     int nq = 0;
@@ -3975,7 +4016,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
                                    g2 * 18.0f));
             uint8_t bb = (uint8_t)((1 - sw) * sb +
                                    sw * (48.0f + g2 * 60.0f));
-            for (int x = 0; x < W; x++) wk_px(x, y, rr, gg, bb);
+            wk_rect(0, y, W, 1, rr, gg, bb);      /* a row (rc4) */
         }
     } else {
         whm_display_fill(sr, sg, sb);
@@ -3987,7 +4028,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
             float g2 = glow * (float)(y - 45) / 12.0f;
             uint8_t rr = (uint8_t)(sr + g2 * 90.0f);
             uint8_t gg = (uint8_t)(sg + g2 * 24.0f);
-            for (int x = 0; x < W; x++) wk_px(x, y, rr, gg, sb / 2);
+            wk_rect(0, y, W, 1, rr, gg, sb / 2);  /* a row (rc4) */
         }
     }
     float base_slow = cam * 0.04f + 64.0f * (float)idx;
@@ -4310,7 +4351,7 @@ static void wk_sky(int64_t t, float cam, int idx, float f)
 /* FAUNA: seagulls drift the daytime sky; synthwave pigeons haunt
  * the 3-5am hour. Two-frame wing glyphs, star-parallax (k=0.10),
  * hash-spawned in 15s epochs - render-only. */
-static void wk_birds(int64_t t, float cam, int idx, float f,
+static __attribute__((noinline)) void wk_birds(int64_t t, float cam, int idx, float f,
                      float sw)
 {
     bool day = f > 0.5f && sw < 0.3f;
@@ -4612,7 +4653,7 @@ static void wn_ridge(int sx, float li)      /* fallback mountains */
     }
 }
 
-static void wk_wonders(int64_t t, float cam, int idx, float f)
+static __attribute__((noinline)) void wk_wonders(int64_t t, float cam, int idx, float f)
 {
     if (f < 0.35f) return;                 /* daylight feature */
     struct tm lt;
@@ -4655,7 +4696,7 @@ static void wk_wonders(int64_t t, float cam, int idx, float f)
     }
 }
 
-static void wk_flora(float cam, int idx, float f, int64_t t)
+static __attribute__((noinline)) void wk_flora(float cam, int idx, float f, int64_t t)
 {
     float sw = wk_synth_at(t);
     float li = 0.35f + 0.65f * f;
@@ -5416,7 +5457,7 @@ static void pat_walker(int64_t t)
     }
     fw_frame(t);                       /* the sky, to this frame's t */
     wk_show_announce(t);               /* (conductor) its zone label */
-    wp_switch(WP_SCENE);
+    wp_switch(WP_SKY);
 
     float cam = wk_cam(t);
     int ox = (int)lroundf(cam) + (int)s_w_idx * 64;
@@ -5441,29 +5482,43 @@ static void pat_walker(int64_t t)
         }
     }
     wk_sky(t, cam, (int)s_w_idx, f);
+    wp_switch(WP_BACK);
     wk_wonders(t, cam, (int)s_w_idx, f); /* home, occasionally */
     wk_flora(cam, (int)s_w_idx, f, t);   /* behind platforms */
     wk_birds(t, cam, (int)s_w_idx, f, wk_synth_at(t));
     if (s_fwr.kind == 0xFF) fw_render();   /* fw sparkle: behind the land */
 
-    /* ground - carved by gaps, planked by bridges */
+    wp_switch(WP_LAND);
+    /* ground - carved by gaps, planked by bridges. The plain ground in
+       runs (rc4): three rects a run, not three pixels a column - the
+       same pixels (the walker harness's HX_FBDUMP proof) */
     int32_t id0 = wk_cid((float)ox);
-    for (int x = 0; x < W; x++) {
+    const wchunk_t *gch[3];           /* the three chunks, looked up once */
+    for (int d = 0; d <= 2; d++) gch[d] = wk_chunk(id0 + d);
+    int run0 = -1;                    /* the plain run being gathered */
+    for (int x = 0; x <= W; x++) {
         int32_t wx = ox + x;
         bool gap = false, bridge = false;
-        for (int d = 0; d <= 2; d++) {
-            const wchunk_t *c = wk_chunk(id0 + d);
+        for (int d = 0; x < W && d <= 2; d++) {
+            const wchunk_t *c = gch[d];
             if (c->gap_w && wx >= c->gap_x &&
                 wx < c->gap_x + c->gap_w) {
                 gap = true;
                 bridge = c->bridged;
             }
         }
-        if (!gap) {
-            wk_px(x, 58, 11, 16, 11);
-            wk_px(x, 59, 5, 8, 5);
-            wk_px(x, 60, 2, 3, 3);
-        } else if (bridge) {
+        if (x < W && !gap) {
+            if (run0 < 0) run0 = x;
+            continue;
+        }
+        if (run0 >= 0) {
+            wk_rect(run0, 58, x - run0, 1, 11, 16, 11);
+            wk_rect(run0, 59, x - run0, 1, 5, 8, 5);
+            wk_rect(run0, 60, x - run0, 1, 2, 3, 3);
+            run0 = -1;
+        }
+        if (x == W) break;
+        if (bridge) {
             wk_px(x, 58, 79, 42, 11);      /* planks */
             wk_px(x, 59, 40, 22, 6);
             if ((wx & 3) == 0) wk_px(x, 57, 96, 52, 14);  /* rail */
@@ -5476,62 +5531,53 @@ static void pat_walker(int64_t t)
         const wchunk_t *c = wk_chunk(id0 + d);
         if (c->house_x != WK_NOHOUSE) {     /* a house, windows warm */
             int hx = (int)(c->house_x - ox);
-            for (int yy = 46; yy <= 57; yy++)
-                for (int xx = 0; xx < 14; xx++)
-                    wk_px(hx + xx, yy, 34, 22, 12);
+            wk_rect(hx, 46, 14, 12, 34, 22, 12);  /* rects (rc4) */
             for (int rr = 0; rr < 5; rr++)   /* roof */
-                for (int xx = rr; xx < 14 - rr; xx++)
-                    wk_px(hx + xx, 45 - rr + 4, 70, 16, 8);
-            for (int yy = 52; yy <= 57; yy++) {
-                wk_px(hx + 10, yy, 8, 5, 3);
-                wk_px(hx + 11, yy, 8, 5, 3);
-            }
+                wk_rect(hx + rr, 45 - rr + 4, 14 - 2 * rr, 1, 70, 16, 8);
+            wk_rect(hx + 10, 52, 2, 6, 8, 5, 3);   /* door */
             float wl = 1.0f - f;             /* window glows at night */
             uint8_t wr = (uint8_t)(6 + wl * 150.0f);
             uint8_t wg = (uint8_t)(6 + wl * 95.0f);
-            for (int yy = 49; yy <= 51; yy++)
-                for (int xx = 3; xx <= 5; xx++)
-                    wk_px(hx + xx, yy, wr, wg, 8);
+            wk_rect(hx + 3, 49, 3, 3, wr, wg, 8);
         }
+        /* in rows (rc4): no pixel of a platform is written twice, so
+           its rows can go one at a time - the same pixels */
         for (int k = 0; k < c->np; k++) {
             uint8_t py = c->p[k].y;
-            for (int32_t px = c->p[k].x;
-                 px < c->p[k].x + c->p[k].w; px++) {
-                int lx = (int)(px - ox);
-                int32_t rel = px - c->p[k].x;
-                bool rim = rel == 0 || rel == c->p[k].w - 1;
-                if (py <= 14) {              /* walkable cloud puff */
-                    wk_px(lx, py, rim ? 120 : 185, rim ? 122 : 187,
-                          rim ? 132 : 198);
-                    wk_px(lx, py + 1, 95, 98, 112);
-                    if (!rim && (px & 3) == 1)
-                        wk_px(lx, py - 1, 150, 152, 165);
-                } else if (py <= 19) {       /* treetop canopy */
-                    wk_px(lx, py, 34, 150, 44);
-                    wk_px(lx, py + 1, 24, 92, 34);
-                    wk_px(lx, py + 2, 8, 44, 14);
-                    if (rel == c->p[k].w / 2) {  /* trunk hint */
-                        wk_px(lx, py + 3, 52, 28, 8);
-                        wk_px(lx, py + 4, 52, 28, 8);
-                    }
-                } else {                     /* mossy slab */
-                    wk_px(lx, py, 29, 133, 36);
-                    wk_px(lx, py + 1, 26, 30, 48);   /* floored above the
-                       once-shown LSB planes (lsbMsbTransitionBit=1):
-                       dim rows shimmered under load */
-                    wk_px(lx, py + 2, 10, 12, 22);
-                    wk_px(lx, py + 3, 5, 6, 12);
-                }
+            int pw = c->p[k].w;
+            int lx0 = (int)(c->p[k].x - ox);
+            if (pw <= 0) continue;
+            if (py <= 14) {                  /* walkable cloud puff */
+                wk_px(lx0, py, 120, 122, 132);              /* rims */
+                if (pw > 1) wk_px(lx0 + pw - 1, py, 120, 122, 132);
+                wk_rect(lx0 + 1, py, pw - 2, 1, 185, 187, 198);
+                wk_rect(lx0, py + 1, pw, 1, 95, 98, 112);
+                for (int32_t px = c->p[k].x + 1;
+                     px < c->p[k].x + pw - 1; px++)
+                    if ((px & 3) == 1)
+                        wk_px((int)(px - ox), py - 1, 150, 152, 165);
+            } else if (py <= 19) {           /* treetop canopy */
+                wk_rect(lx0, py, pw, 1, 34, 150, 44);
+                wk_rect(lx0, py + 1, pw, 1, 24, 92, 34);
+                wk_rect(lx0, py + 2, pw, 1, 8, 44, 14);
+                wk_rect(lx0 + pw / 2, py + 3, 1, 2, 52, 28, 8); /* trunk */
+            } else {                         /* mossy slab */
+                wk_rect(lx0, py, pw, 1, 29, 133, 36);
+                wk_rect(lx0, py + 1, pw, 1, 26, 30, 48);   /* floored
+                   above the once-shown LSB planes (lsbMsbTransitionBit=1):
+                   dim rows shimmered under load */
+                wk_rect(lx0, py + 2, pw, 1, 10, 12, 22);
+                wk_rect(lx0, py + 3, pw, 1, 5, 6, 12);
             }
         }
         for (int k = 0; k < c->nl; k++) {
             int lx = (int)(c->l[k].x - ox);
-            for (int y = c->l[k].ytop; y <= c->l[k].ybot; y++) {
-                wk_px(lx - 1, y, 79, 42, 11);
-                wk_px(lx + 1, y, 79, 42, 11);
+            int lh = c->l[k].ybot - c->l[k].ytop + 1;
+            wk_rect(lx - 1, c->l[k].ytop, 1, lh, 79, 42, 11);   /* rails */
+            wk_rect(lx + 1, c->l[k].ytop, 1, lh, 79, 42, 11);
+            for (int y = c->l[k].ytop; y <= c->l[k].ybot; y++)
                 if (((y - c->l[k].ytop) & 3) == 1)
-                    wk_px(lx, y, 143, 89, 30);
-            }
+                    wk_px(lx, y, 143, 89, 30);          /* rungs */
         }
         for (int k = 0; k < c->ns; k++) {
             int steps = c->s[k].ybot - c->s[k].ytop;
@@ -5542,6 +5588,7 @@ static void pat_walker(int64_t t)
             }
         }
     }
+    wp_switch(WP_SCENE);               /* the walker and the shows */
     int wlx = (int)lroundf(s_wk.x) - ox;
     if (s_wk.st == WK_SETUP || s_wk.st == WK_SIT ||
         s_wk.st == WK_PACK) {
@@ -6153,6 +6200,78 @@ void whm_ui_pattern_off(void)
  * advertised. Screens ride the /2 line (33.3ms) to keep sensor-poll
  * cadence sane; motion-critical renderers ride /1. */
 #define FRAME_US 16667LL
+/* THE WAITS SLEEP (0.74.2 review #7). At 100 Hz pdMS_TO_TICKS(x) is 0
+   for x < 10 ms, so every wait in a walker frame - the frame wait (~8.7 ms
+   at 60 fps), the flip's wait for its line, the splice hold (5.5 ms) -
+   took its "sleep" branch with 0 ticks and spun. The display task (11,
+   core 1) never blocked: core 1's idle task never ran (the task watchdog
+   watches it) and every lower task lost the core. Each wait now sleeps on
+   a hardware one-shot until 'spin' before its moment and spins only that
+   tail. The timer's interrupt is allocated by - and so runs on - this
+   task's core and wakes the task directly: no esp_timer, whose callbacks
+   run in a task on core 0 behind Wi-Fi (23), so a busy radio would make
+   the wake - and the flip - late. The display task's own timer and
+   semaphore: nothing else waits on them (whm_nap.c is the fan-out's).
+   Without the timer the waits spin, as before. */
+#define UI_NAP_SPIN_US 400            /* the precise waits' spun tail */
+static gptimer_handle_t s_un_tmr;
+static SemaphoreHandle_t s_un_sem;
+static int8_t s_un_ok;                /* 0 untried, 1 ready, -1 no timer */
+static bool un_alarm(gptimer_handle_t t, const gptimer_alarm_event_data_t *e,
+                     void *u)
+{
+    (void)t; (void)e; (void)u;
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(s_un_sem, &woke);
+    return woke == pdTRUE;            /* switch to the display task now */
+}
+static void ui_nap_init(void)         /* on the display task: its core */
+{
+    if (s_un_ok) return;
+    s_un_ok = -1;
+    esp_err_t e = ESP_ERR_NO_MEM;
+    s_un_sem = xSemaphoreCreateBinary();
+    if (s_un_sem) {
+        const gptimer_config_t c = { .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+                                     .direction = GPTIMER_COUNT_UP,
+                                     .resolution_hz = 1000000 };
+        const gptimer_event_callbacks_t cb = { .on_alarm = un_alarm };
+        e = gptimer_new_timer(&c, &s_un_tmr);
+        if (e == ESP_OK) e = gptimer_register_event_callbacks(s_un_tmr, &cb,
+                                                              NULL);
+        if (e == ESP_OK) e = gptimer_enable(s_un_tmr);
+        if (e == ESP_OK) e = gptimer_start(s_un_tmr);   /* free-running */
+    }
+    if (e == ESP_OK) s_un_ok = 1;
+    else ESP_LOGW(TAG, "the frame waits spin: no wake timer (%s)",
+                  esp_err_to_name(e));
+}
+/* sleep until 'spin' us before 'until' (uptime); the caller spins on.
+   Never returns early: the alarm fires at or after its count. */
+static void ui_nap_until(int64_t until, int64_t spin)
+{
+    ui_nap_init();
+    if (s_un_ok < 0) return;
+    int64_t now = esp_timer_get_time();
+    int64_t left = until - spin - now;
+    if (left < 500) return;                    /* the spin is cheaper */
+    uint64_t c0 = 0;
+    if (gptimer_get_raw_count(s_un_tmr, &c0) != ESP_OK) return;
+    const gptimer_alarm_config_t a = { .alarm_count = c0 + (uint64_t)left };
+    xSemaphoreTake(s_un_sem, 0);               /* a wake from before */
+    if (gptimer_set_alarm_action(s_un_tmr, &a) != ESP_OK) return;
+    if (xSemaphoreTake(s_un_sem, pdMS_TO_TICKS((uint32_t)(left / 1000))
+                                 + 2) != pdTRUE) {
+        gptimer_set_alarm_action(s_un_tmr, NULL);   /* (never seen) */
+        return;
+    }
+    s_un_n++;
+    if (spin > 0) {                            /* a precise wait's wake */
+        int64_t late = esp_timer_get_time() - (until - spin);
+        if (late > (int64_t)s_un_late_max) s_un_late_max = (uint32_t)late;
+        if (late > spin) s_un_over++;
+    }
+}
 /* ONE CLOCK PER WAIT (0.74.0, the architecture review's FS-3): 'next' was
    set on TSF and then awaited on "TSF, or uptime while TSF reads 0" - so a
    Wi-Fi drop compared uptime (~10^9 us) against a TSF deadline (~10^13)
@@ -6194,9 +6313,8 @@ static int64_t ui_frame_wait_ex(int div, int64_t ahead)
         int64_t next = ((t / per) + 1) * per;
         int64_t left = next - t;
         int64_t give_up = esp_timer_get_time() + left + 2000;
-        if (left > 3000) {
-            vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 2000) / 1000)));
-        }
+        ui_nap_until(esp_timer_get_time() + left,    /* the bulk (#7) */
+                     UI_NAP_SPIN_US);
         for (;;) {
             int64_t t2 = stalled ? 0 : whm_wifi_tsf_now();
             bool tsf2 = t2 > 0;
@@ -6234,6 +6352,13 @@ static void ui_line_wait(int64_t tf)
     int64_t dr = now0 - s_fw_woke;            /* the draw: wake to here */
     if (dr > (int64_t)s_ln_draw_max) s_ln_draw_max = (uint32_t)dr;
     wp_end(dr > 0 ? (uint32_t)dr : 0u, now0);    /* the frame's budget */
+    {   /* the bulk asleep (#7): only an early draw waits here, and only
+           for its line on the clock the frame wait used */
+        int64_t now = s_fw_tsf ? whm_wifi_tsf_now() : esp_timer_get_time();
+        int64_t left = tf - now;
+        if (now > 0 && left > 0 && left <= UI_AHEAD_US + 1000)
+            ui_nap_until(esp_timer_get_time() + left, UI_NAP_SPIN_US);
+    }
     for (;;) {
         int64_t now = s_fw_tsf ? whm_wifi_tsf_now() : esp_timer_get_time();
         if (s_fw_tsf && now <= 0) { s_ln_lost++; return; }  /* link gone */
@@ -6855,15 +6980,14 @@ static void ui_present_ex(int64_t t, bool at_line)
        On schedule-slip frames (fireworks, matrix rain) the next
        draw began microseconds later and raced the raster - the
        exact fast-update tearing the owner filmed. Cure: hold here
-       until the back is provably released. Sleep the bulk, spin
-       the tail (the ui_frame_wait_div idiom). */
+       until the back is provably released - asleep (#7): nothing is
+       timed by the hold's end, so it naps all of it and the loop
+       only proves the 5.5 ms. */
     {
         int64_t rel = esp_timer_get_time() + 5500;   /* 1 refresh
                                                         + margin */
-        int64_t left = rel - esp_timer_get_time();
-        if (left > 3000)
-            vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 2000)
-                                                / 1000)));
+        ui_nap_until(rel, 0);   /* all of it (#7): a long hold is
+                                   harmless, the loop makes it >= 5.5 ms */
         while (esp_timer_get_time() < rel)
             esp_rom_delay_us(200);
     }
@@ -8221,6 +8345,86 @@ static btn_ev_t button_service(bool screen_has_tap2)
 
 /* ------------------------------------------------------------------- task */
 
+/* THE PRIMITIVES, TIMED ON THE PANEL (0.74.2-rc4). rc3's [P] put the
+   scene at 9.5 ms of a 10.5 ms draw; the walker harness's count of what a
+   frame does (about 2,500 wk_px calls - 950 on the glass - one full
+   fill, ~360 sinf/cosf/atan2f, ~200 chunk lookups) priced at the chip's
+   rate said 3-4 ms. 'walk bench' asks the display task to time each
+   primitive once, at the head of its next frame (the back buffer it
+   scribbles on is redrawn whole by that frame), and print one [B] line:
+   a full fill, a pixel through the driver, through wk_px, off the glass,
+   a pixel of a one-row rect, sinf, floorf, an int64 divide, a whole sky,
+   a wall-clock conversion. Read-only for the world: wk_sky and
+   wk_wall_tm are pure functions of their arguments. */
+static volatile bool s_bench_req;
+void whm_ui_walk_bench(void) { s_bench_req = true; }
+static __attribute__((noinline)) void ui_bench(void)
+{
+    static volatile float vf = 1.25f;
+    static volatile int64_t vi = 1234567891234LL;
+    volatile float acc = 0.0f;
+    volatile int64_t iacc = 0;
+    uint32_t px = (uint32_t)W * H;
+    if (!px) return;
+    int64_t t0 = esp_timer_get_time(), t1;
+    for (int i = 0; i < 8; i++) whm_display_fill((uint8_t)(i * 9), 3, 7);
+    t1 = esp_timer_get_time();
+    uint32_t fill_us = (uint32_t)((t1 - t0) / 8);
+    t0 = t1;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            whm_display_set_pixel((uint16_t)x, (uint16_t)y, (uint8_t)x,
+                                  (uint8_t)y, 9);
+    t1 = esp_timer_get_time();
+    uint32_t sp_ns = (uint32_t)((t1 - t0) * 1000 / px);
+    t0 = t1;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) wk_px(x, y, 5, (uint8_t)x, (uint8_t)y);
+    t1 = esp_timer_get_time();
+    uint32_t wp_ns = (uint32_t)((t1 - t0) * 1000 / px);
+    t0 = t1;
+    for (int i = 0; i < 4096; i++) wk_px(-1 - (i & 7), i & 63, 1, 2, 3);
+    t1 = esp_timer_get_time();
+    uint32_t off_ns = (uint32_t)((t1 - t0) * 1000 / 4096);
+    t0 = t1;
+    for (int y = 0; y < H; y++)
+        whm_display_fill_rect(0, (uint16_t)y, W, 1, 4, (uint8_t)y, 6);
+    t1 = esp_timer_get_time();
+    uint32_t row_ns = (uint32_t)((t1 - t0) * 1000 / px);
+    t0 = t1;
+    for (int i = 0; i < 1000; i++) acc += sinf(vf + (float)i * 0.001f);
+    t1 = esp_timer_get_time();
+    uint32_t sin_ns = (uint32_t)(t1 - t0);          /* us per 1000 = ns */
+    t0 = t1;
+    for (int i = 0; i < 1000; i++) acc += floorf(vf * (float)i);
+    t1 = esp_timer_get_time();
+    uint32_t flo_ns = (uint32_t)(t1 - t0);
+    t0 = t1;
+    for (int i = 0; i < 1000; i++) iacc += (vi + i) / 90000;
+    t1 = esp_timer_get_time();
+    uint32_t div_ns = (uint32_t)(t1 - t0);
+    int64_t t = whm_wifi_tsf_now();
+    if (t <= 0) t = esp_timer_get_time();
+    float cam = (float)s_cam_acc, f = wk_daylight_at(t);
+    t0 = esp_timer_get_time();
+    for (int i = 0; i < 4; i++) wk_sky(t, cam, (int)s_w_idx, f);
+    t1 = esp_timer_get_time();
+    uint32_t sky_us = (uint32_t)((t1 - t0) / 4);
+    t0 = t1;
+    struct tm lt;
+    for (int i = 0; i < 100; i++) (void)wk_wall_tm(t + i, &lt);
+    t1 = esp_timer_get_time();
+    uint32_t tm_ns = (uint32_t)((t1 - t0) * 10);
+    (void)acc; (void)iacc;
+    printf("[B] fill %lu us | pixel: set_pixel %lu ns, wk_px %lu ns, off "
+           "the glass %lu ns, in a row rect %lu ns | sinf %lu ns | floorf "
+           "%lu ns | i64 div %lu ns | sky %lu us | wall_tm %lu ns\n",
+           (unsigned long)fill_us, (unsigned long)sp_ns,
+           (unsigned long)wp_ns, (unsigned long)off_ns,
+           (unsigned long)row_ns, (unsigned long)sin_ns,
+           (unsigned long)flo_ns, (unsigned long)div_ns,
+           (unsigned long)sky_us, (unsigned long)tm_ns);
+}
 void whm_ui_task(void *arg)
 {
     (void)arg;
@@ -8237,6 +8441,7 @@ void whm_ui_task(void *arg)
         ESP_LOGW(TAG, "console defer unavailable - printing directly");
     button_init();
     timer_load_default();
+    ui_nap_init();                 /* here: the wake's interrupt on core 1 */
 
     uint8_t boot_auto = 0;
     whm_settings_get_u8("boot_auto", &boot_auto);
@@ -8250,6 +8455,10 @@ void whm_ui_task(void *arg)
     int cycle_stage = 0;
 
     while (1) {
+        if (s_bench_req) {              /* 'walk bench' (rc4): once, here */
+            s_bench_req = false;
+            ui_bench();
+        }
         timer_service();
         bool in_scr = (s_mode == M_SCR_AUTO || s_mode == M_SCR_HOLD);
         btn_ev_t be = button_service(in_scr && k_tap2[s_screen] != NULL);

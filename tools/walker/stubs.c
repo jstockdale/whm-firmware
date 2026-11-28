@@ -15,6 +15,9 @@
 #include "display_hal.h"
 #include "gfx5x7.h"
 #include "hx.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "driver/gptimer.h"
 
 #define CAT_(a, b, c) a##b##_##c
 #define CAT(a, b, c) CAT_(a, b, c)
@@ -41,8 +44,93 @@ time_t F(time)(time_t *t)
     if (t) *t = s;
     return s;
 }
+/* a spin holds the core; a delay of one tick or more blocks (the core is
+   free). vTaskDelay(0) - what pdMS_TO_TICKS(< 10 ms) gives at 100 Hz - is
+   a yield: no time, no sleep. The driver tallies the two (FLIPLINE). */
 void F(esp_rom_delay_us)(uint32_t us) { hx_delay(UNIT, (int64_t)us); }
-void F(vTaskDelay)(uint32_t t) { hx_delay(UNIT, (int64_t)t * 10000); }
+void F(vTaskDelay)(uint32_t t)
+{
+    if (t) hx_sleep(UNIT, (int64_t)t * 10000);
+    else hx_delay(UNIT, 0);
+}
+
+/* ---- the display task's wake (0.74.2-rc4, #7: ui_nap_until) ----------
+   A one-shot hardware alarm on a 1 MHz count - here this panel's uptime -
+   whose interrupt (the firmware's own callback) gives a binary semaphore.
+   A take that waits for the alarm sleeps until it: the core is free. */
+static int s_bin, s_tmr;               /* the handles' targets */
+static int s_given;                    /* the binary semaphore */
+static int64_t s_alarm = -1;           /* armed: the count it fires at */
+static gptimer_alarm_cb_t s_on_alarm;
+SemaphoreHandle_t F(xSemaphoreCreateBinary)(void) { return &s_bin; }
+CHECK(xSemaphoreCreateBinary);
+BaseType_t F(xSemaphoreGiveFromISR)(SemaphoreHandle_t s, BaseType_t *w)
+{
+    if (s == &s_bin) s_given = 1;
+    if (w) *w = pdTRUE;
+    return pdTRUE;
+}
+CHECK(xSemaphoreGiveFromISR);
+static void alarm_due(void)            /* the interrupt, if its count came */
+{
+    if (s_alarm < 0 || hx_uptime(UNIT) < s_alarm) return;
+    gptimer_alarm_event_data_t e = { (uint64_t)hx_uptime(UNIT),
+                                     (uint64_t)s_alarm };
+    s_alarm = -1;                      /* the hardware disarms a one-shot */
+    if (s_on_alarm) s_on_alarm((gptimer_handle_t)(void *)&s_tmr, &e, NULL);
+}
+BaseType_t F(xSemaphoreTake)(SemaphoreHandle_t s, TickType_t t)
+{
+    if (s != &s_bin) { hx_unexpected(UNIT, "xSemaphoreTake (other)"); return pdFALSE; }
+    alarm_due();
+    if (!s_given && t) {               /* block: until the alarm or timeout */
+        int64_t now = hx_uptime(UNIT), to = now + (int64_t)t * 10000;
+        int64_t until = s_alarm >= 0 && s_alarm < to ? s_alarm : to;
+        if (until > now) hx_sleep(UNIT, until - now);
+        alarm_due();
+    }
+    if (!s_given) return pdFALSE;
+    s_given = 0;
+    return pdTRUE;
+}
+CHECK(xSemaphoreTake);
+esp_err_t F(gptimer_new_timer)(const gptimer_config_t *c, gptimer_handle_t *h)
+{
+    if (c->resolution_hz != 1000000 || c->direction != GPTIMER_COUNT_UP)
+        hx_unexpected(UNIT, "gptimer_new_timer (not 1 MHz, up)");
+    *h = (gptimer_handle_t)(void *)&s_tmr;
+    return ESP_OK;
+}
+CHECK(gptimer_new_timer);
+esp_err_t F(gptimer_register_event_callbacks)(gptimer_handle_t t,
+        const gptimer_event_callbacks_t *cb, void *u)
+{
+    (void)t; (void)u;
+    s_on_alarm = cb->on_alarm;
+    return ESP_OK;
+}
+CHECK(gptimer_register_event_callbacks);
+esp_err_t F(gptimer_enable)(gptimer_handle_t t) { (void)t; return ESP_OK; }
+CHECK(gptimer_enable);
+esp_err_t F(gptimer_start)(gptimer_handle_t t) { (void)t; return ESP_OK; }
+CHECK(gptimer_start);
+esp_err_t F(gptimer_get_raw_count)(gptimer_handle_t t, uint64_t *v)
+{
+    (void)t;
+    *v = (uint64_t)hx_uptime(UNIT);
+    return ESP_OK;
+}
+CHECK(gptimer_get_raw_count);
+esp_err_t F(gptimer_set_alarm_action)(gptimer_handle_t t,
+                                      const gptimer_alarm_config_t *a)
+{
+    (void)t;
+    if (a && a->flags.auto_reload_on_alarm)
+        hx_unexpected(UNIT, "gptimer_set_alarm_action (auto-reload)");
+    s_alarm = a ? (int64_t)a->alarm_count : -1;
+    return ESP_OK;
+}
+CHECK(gptimer_set_alarm_action);
 uint32_t F(esp_random)(void) { return 0x12345678u; }
 void F(whm_lts)(void) { }
 CHECK(whm_lts);

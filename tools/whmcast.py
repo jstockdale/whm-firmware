@@ -207,6 +207,16 @@ def serve(host, port, tokens):
             u = urllib.parse.urlparse(self.path)
             n = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(n)
+            # ONLY ITS OWN PAGE (0.74.2 review #14): this server adds the token,
+            # so any web page in the browser could POST frames through it. A
+            # browser names the page's origin; it must be this server (and
+            # the Host header must be it too - a rebound DNS name is not).
+            mine = ("localhost:%d" % port, "127.0.0.1:%d" % port)
+            org = self.headers.get("Origin")
+            if self.headers.get("Host", "") not in mine or (
+                    org is not None and org not in ["http://" + h for h in mine]):
+                return self.reply(403, "text/plain",
+                                  "whmcast --serve takes frames only from its own page")
             if u.path != "/stream/frame":
                 return self.reply(404, "text/plain", "only /stream/frame here")
             hd = auth(tok)                   # the page's own token wins

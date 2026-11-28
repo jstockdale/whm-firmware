@@ -94,10 +94,14 @@ void      whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
    plain announce, a sealed beacon, a 0.74.1 peer) refreshes an entry at
    its own address, adds a new name, or keeps a second address beside an
    unverified name until one expires - never more than two - and never
-   moves or evicts a verified entry. So a LAN host can add a destination
-   (a name the fleet has not verified) but cannot take a verified panel
-   off the table. Use it to send what would otherwise be a broadcast (held
-   for DTIM, no ACK, basic rate) to each panel directly. */
+   moves or evicts a verified entry. So a LAN host WITHOUT THE FLEET KEY
+   can add a destination (a name the fleet has not verified) but cannot
+   take a verified panel off the table. The key is not hard to get yet
+   (0.74.2 review #1): the anchor wraps it to any newly pinned name (B-3,
+   open until the 0.76.0 security round), so a host that pins itself can
+   forge verified copies too. Use the table to send what would otherwise
+   be a broadcast (held for DTIM, no ACK, basic rate) to each panel
+   directly - not as a trust boundary. */
 #define WHM_SYNC_UPEER_TTL_MS 20000
 typedef struct {
     char     name[16];

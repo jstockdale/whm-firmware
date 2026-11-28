@@ -60,6 +60,7 @@
     X(int, hv_ui_pat_media, (void)) \
     X(int, hv_ui_pat_idx, (const char *)) \
     X(int, hv_ui_scr_idx, (const char *)) \
+    X(int, hv_ui_wkq_n, (void)) \
     X(const char *, hv_http_live_page, (void))
 
 typedef struct {
@@ -81,6 +82,8 @@ typedef struct {
     int64_t tsf_drop_at, tsf_drop_len; /* a link dropout: TSF reads 0 ... */
     int tsf_drop_u;                    /* ...on this unit only */
     int64_t cmd_delay_us[HV_UNITS];    /* extra delay of type-3 to a unit */
+    int drop_u_type, drop_u_n;         /* the MAC gives up on the next n
+                                          unicast datagrams of this type */
     uint32_t seed;
 } net_cfg_t;
 extern net_cfg_t g_net;

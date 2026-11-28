@@ -175,13 +175,24 @@ fails its tag (another key, or replayed from a new address)", said once
 per 10 s). Only a verified copy moves a name or evicts an address; a
 bare announce refreshes an entry at its own address, adds a new name, or
 keeps a second address beside an unverified name until one expires. The
-p95 it carries feeds the adaptive fleet lead (`sync`).
+p95 it carries feeds the adaptive fleet lead (`sync`). Since rc4 (the
+0.74.2 review's #11) a copy is used only when it is fresh: its announce's
+TSF within 2 s of the receiver's, and newer than the last copy taken
+from that name (a restarted TSF timeline starts over) - a recording
+replayed from the right address no longer keeps an entry alive.
 
 The HTTP write token (0.74.2, docs/MEDIA.md) is derived from the fleet
 key, not sent: `BLAKE2b-keyed(fleet key, "whm http write token v1")`,
 first 12 bytes as 24 hex digits. Every keyed panel computes the same
 token; a key rotation changes it. A panel without a key keeps a random
 one in NVS (`sec/http_tok`).
+
+**Both are only as strong as the fleet key (the 0.74.2 review's #1).**
+The anchor wraps the key to any name that pins itself (B-3): a LAN host
+that sends one IDENT and one announce has the key within ~3 s, and with
+it the token, verified copies and seals. Until B-3 closes (the 0.76.0
+security round: operator-approved pins, wraps only to them), the token
+keeps out casual LAN clients, not attackers.
 
 Type 15 (0.74.1, docs/MEDIA.md). Each fragment is sealed on its own:
 the tag covers the 52 B header and the payload that follows it, so the

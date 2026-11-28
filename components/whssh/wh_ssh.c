@@ -246,8 +246,14 @@ static void authkeys_load(void)
  * (`ssh addkey ...`). Returns true on success. [VERIFY-HW] */
 static bool authkeys_nvs_append(const char *type, const char *b64)
 {
-    unsigned char probe[SSH_MAX_KEYBLOB];             /* reject garbage before storing */
-    if (b64_decode(b64, probe, sizeof probe) <= 0) return false;
+    /* the probe on the heap too, as authkeys_sd_append does (0.74.2 review
+       #9: with every console verb measured, this 256 B on the stack put the
+       4 KB console tasks past their margin) */
+    unsigned char *probe = malloc(SSH_MAX_KEYBLOB);   /* reject garbage before storing */
+    if (!probe) return false;
+    int pl = b64_decode(b64, probe, SSH_MAX_KEYBLOB);
+    free(probe);
+    if (pl <= 0) return false;
 
     char *buf = malloc(2048);                         /* off the 4 KB console stack */
     if (!buf) return false;
@@ -603,7 +609,12 @@ static int ssh_exec(WOLFSSH *ssh, const char *cmd)
     fflush(chan);
     stdout = old_out; stderr = old_err;
     fclose(chan);
-    ESP_LOGI(TAG, "exec '%.40s' -> %d", line, rc);
+    /* the verb only (0.74.2 review #17): the line's arguments can be a
+       secret - 'wifi join <ssid> <pass>' - and this log reaches the USB
+       console and every SSH tee */
+    size_t vl = strcspn(line, " \t");
+    ESP_LOGI(TAG, "exec '%.*s%s' -> %d", (int)(vl > 24 ? 24 : vl), line,
+             line[vl] ? " ..." : "", rc);
     return rc;
 }
 

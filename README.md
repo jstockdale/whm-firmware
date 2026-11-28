@@ -44,8 +44,24 @@ Or flash a release tarball (bootloader + partition table + app included):
     # see FLASHING.md inside; then:
     python3 -m serial.tools.miniterm /dev/ttyACM0 115200
 
-First boot: the panel mints an Ed25519+X25519 identity, joins WiFi, locks
-TSF, TOFU-pins its peers (~15s), and the anchor mints + wraps the fleet key.
+First boot: the panel mints an Ed25519+X25519 identity and comes up with
+fleet sync OFF - it hears the fleet (and pins what it hears), but sends
+nothing, so the fleet does not see it and it gets no fleet key.
+
+Adding a panel (each line is saved; on its USB console):
+
+    name Three                       # unique: home screen, SSID, Three.local
+    tz PST8PDT,M3.2.0,M11.1.0        # the fleet's zone
+    wifi join "<ssid>" "<pass>"      # the fleet's network
+    sync auto                        # join: announces, IDENT, elections
+    wander 2 3                       # its strip: position (0 = left), of N
+
+After `sync auto` it and its peers TOFU-pin each other (~15 s) and the
+anchor wraps the fleet key to it (`SEAL: fleet key received from <anchor>`;
+`status` says `seal keyed`). Tell the others the new size from any one
+console: `wander 0 3` there, `fleet @Two wander 1 3` for each other panel.
+With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
+~20K): `ble disable`, then `reboot`, unless the BLE pad is in use.
 
 ## Console (the greatest hits)
 
@@ -105,7 +121,8 @@ Any frozen gauge now arrives with its cause printed beside it.
 ## The [P] budget (beside every [W] line, 0.74.2-rc3)
 
     [P] F fps | draw p50 A p90 B max C ms | late N (worst D ms) |
-        ms mean/worst: in sim post kf tx scene diag ovl
+        ms mean/worst: in sim post kf tx sky back land fig diag ovl |
+        naps K, wake +E us worst, X past
 
 One walker frame, from the frame wait's wake to ready-to-flip, split into
 stages. Each stage counts only its own time: a send inside the keyframe
@@ -118,7 +135,10 @@ block is `tx`, not `kf`.
 | post | ownership, the WORLD judge (and any re-run it starts) and send, the show and sky clocks |
 | kf | the owner's shadow steps and its keyframe |
 | tx | inside the network sends, wherever they happen |
-| scene | the pixels: sky, world, walker, shows |
+| sky | the pixels, in four (rc4; rc3 had one `scene`): the sky - its fill, glow rows, stars, sun, moon, clouds, hills |
+| back | the wonders, the flora, the birds, the fireworks behind the land |
+| land | the ground, the houses, the platforms, the ladders and stairs |
+| fig | the walker and his things (fire, hammock, chair), the shows, the labels |
 | diag | the [W] and [P] lines' own formatting (once a second) |
 | ovl | the text overlay |
 
@@ -127,6 +147,31 @@ interval's flips more than 0.5 ms past their line, and the worst. On the
 60 fps grid a frame has the 8 ms lead to be drawn in: `draw p90` and
 `max` against 8 ms say whether FS-5 holds, and the stage columns say
 where the time is.
+
+`naps` (0.74.2-rc4): the display task's waits - the frame wait, the
+flip's wait for its line, and the 5.5 ms hold after each flip - sleep
+on the task's own hardware alarm instead of spinning: up to three a
+frame (the flip's wait naps only when the draw ends 0.9 ms or more
+before its line), up to 180 a second at 60 fps. The frame wait and the
+flip's wait wake
+0.4 ms early and spin that tail: `wake +E us worst` is the latest such
+wake after its arm time, and `X past` counts wakes that came after the
+moment itself (E over 400 us) - a flip, or a draw's start, that the
+nap made late. Expect E in the tens of microseconds and X at 0.
+
+`walk bench` (rc4) times the frame's primitives once, on the display
+task at the head of its next frame (that frame comes ~0.1 s late), and
+prints one line:
+
+    [B] fill F us | pixel: set_pixel A ns, wk_px B ns, off the glass C ns,
+        in a row rect D ns | sinf E ns | floorf G ns | i64 div H ns |
+        sky I us | wall_tm J ns
+
+A full-screen fill; one pixel through the driver, through the walker's
+wk_px, rejected off the glass, and as part of a one-row rect; then sinf,
+floorf, a 64-bit divide, one whole sky at the current time, and one
+wall-clock conversion. With the harness's count of what a frame does,
+these say what the `sky`/`back`/`land`/`fig` columns are made of.
 
 ## Fleet viewer (tools/)
 

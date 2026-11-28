@@ -55,3 +55,8 @@ int hv_ui_scr_idx(const char *n)
     return -1;
 }
 void hv_ui_reset_wander_cache(void) { s_w_loaded = false; s_w_idx = 0; s_w_n = 1; }
+#if HV_WKQ
+/* the walker inputs waiting for the render task (no walker runs here, so
+   nothing takes them: the count only grows, to the queue's 32) */
+int hv_ui_wkq_n(void) { return (int)s_wkq_n; }
+#endif

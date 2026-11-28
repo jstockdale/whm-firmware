@@ -31,6 +31,7 @@
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include <errno.h>
 #include "esp_heap_caps.h"
@@ -305,6 +306,11 @@ bool whm_sync_secure_status(bool *strict)
    the key - and one token drives the whole fleet; without a key, this
    panel keeps its own random token in NVS. 'http token' prints it, at the
    USB console or as `ssh <panel> http token`. 24 hex digits. */
+/* ONE KEY-LESS TOKEN (0.74.2 review #14): two first uses that raced - a
+   cast arriving while 'http token' ran - could each store a fresh token,
+   and the one printed was not the one kept. The get-or-create and 'new'
+   now hold one lock (made in whm_sync_init, before the http service). */
+static SemaphoreHandle_t s_tok_mx;
 bool whm_sync_http_token(char *out, size_t n)
 {
     if (!out || n < 25) return false;
@@ -317,6 +323,8 @@ bool whm_sync_http_token(char *out, size_t n)
         nvs_handle_t h;
         size_t l = sizeof(t);
         bool ok = false;
+        bool held = s_tok_mx &&
+                    xSemaphoreTake(s_tok_mx, pdMS_TO_TICKS(2000)) == pdTRUE;
         if (nvs_open("sec", NVS_READWRITE, &h) == ESP_OK) {
             if (nvs_get_blob(h, "http_tok", t, &l) == ESP_OK &&
                 l == sizeof(t)) {
@@ -328,6 +336,7 @@ bool whm_sync_http_token(char *out, size_t n)
             }
             nvs_close(h);
         }
+        if (held) xSemaphoreGive(s_tok_mx);
         if (!ok) return false;
     }
     for (int i = 0; i < 12; i++) snprintf(out + 2 * i, 3, "%02x", t[i]);
@@ -338,13 +347,21 @@ bool whm_sync_http_token(char *out, size_t n)
 bool whm_sync_http_token_new(void)
 {
     if (s_kf_have) return false;
+    /* the new token is written in one step - erasing first left a window
+       in which a racing first use minted another (review #14) */
+    uint8_t t[12];
+    esp_fill_random(t, sizeof(t));
+    bool held = s_tok_mx &&
+                xSemaphoreTake(s_tok_mx, pdMS_TO_TICKS(2000)) == pdTRUE;
+    bool ok = false;
     nvs_handle_t h;
     if (nvs_open("sec", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_key(h, "http_tok");
-        nvs_commit(h);
+        ok = nvs_set_blob(h, "http_tok", t, sizeof(t)) == ESP_OK &&
+             nvs_commit(h) == ESP_OK;
         nvs_close(h);
     }
-    return true;
+    if (held) xSemaphoreGive(s_tok_mx);
+    return ok;
 }
 void whm_sync_secure_strict(bool on)
 {
@@ -659,6 +676,42 @@ static bool tx_once(const void *b, int n, uint32_t ip);
    The fast path is best effort by design: the broadcast net and the next
    keyframe/WORLD cover a dropped copy. */
 static int upeer_ips(uint32_t *out, int max);
+/* FRESH COPIES ONLY (0.74.2 review #11): the tag binds a verified copy to
+   its sender's address, not to a time - a recorded copy replayed from that
+   address kept a departed panel's unicast entry and its old p95 alive, and
+   could pin a low p95 that shortens the lead. A copy moves a name only if
+   its TSF is within 2 s of mine and newer than the last copy taken from
+   that name; a timeline that restarted (an AP reboot) starts over. The
+   receive task alone calls this. */
+static uint32_t s_ann_stale;
+static bool ann_fresh(const char *nm, int64_t tsf)
+{
+    EXT_RAM_BSS_ATTR static struct { char nm[16]; int64_t tsf; } vf[PEER_MAX];
+    int64_t now = whm_wifi_tsf_now();
+    if (now <= 0 || tsf <= 0) return false;      /* no shared clock: no */
+    int64_t d = tsf - now;
+    if (d > 2000000 || d < -2000000) return false;
+    int slot = -1, empty = -1, oldest = 0;
+    for (int i = 0; i < PEER_MAX; i++) {
+        if (vf[i].nm[0] && strncmp(vf[i].nm, nm, sizeof(vf[i].nm)) == 0) {
+            slot = i;
+            break;
+        }
+        if (!vf[i].nm[0] && empty < 0) empty = i;
+        if (vf[i].tsf < vf[oldest].tsf) oldest = i;
+    }
+    if (slot >= 0) {
+        int64_t last = vf[slot].tsf;
+        bool same_line = last - now <= 10000000 && now - last <= 10000000;
+        if (same_line && tsf <= last) return false;       /* a replay */
+    } else {
+        slot = empty >= 0 ? empty : oldest;
+        memcpy(vf[slot].nm, nm, sizeof(vf[slot].nm));
+    }
+    vf[slot].tsf = tsf;
+    return true;
+}
+
 static void send_fast(const uint8_t *b, int n, int bcast)
 {
     uint32_t ip[PEER_MAX];
@@ -1724,9 +1777,21 @@ static void recv_task(void *arg)
             memcpy(&vx, rbuf + sizeof(vp), sizeof(vx));
             char me6[16];
             my_name(me6, sizeof(me6));
-            if (strncmp(vp.name, me6, sizeof(vp.name)) != 0)
-                upeer_note(vp.name, from.sin_addr.s_addr, true,
-                           vx.owd_p95_q);
+            if (strncmp(vp.name, me6, sizeof(vp.name)) == 0) continue;
+            if (!ann_fresh(vp.name, vp.tsf_us)) {     /* review #11 */
+                static int64_t said;
+                int64_t nw = esp_timer_get_time();
+                s_ann_stale++;
+                if (!said || nw - said > 60000000LL) {
+                    said = nw;
+                    whm_lts();
+                    printf("SEAL: a stale or repeated announce copy from "
+                           "'%.16s' - not used (%lu so far)\n", vp.name,
+                           (unsigned long)s_ann_stale);
+                }
+                continue;
+            }
+            upeer_note(vp.name, from.sin_addr.s_addr, true, vx.owd_p95_q);
             continue;
         }
         if (rbuf[5] != 1 || n != (int)sizeof(whm_ann_t)) continue;
@@ -1882,6 +1947,7 @@ int whm_sync_mode(void) { return (int)s_smode; }
 esp_err_t whm_sync_init(void)
 {
     whm_nap_init();                        /* the fan-out's blocking waits */
+    if (!s_tok_mx) s_tok_mx = xSemaphoreCreateMutex();   /* the token's */
     uint8_t r = 0, m = 0, pr = 100;
     whm_settings_get_u8("sync_role", &r);
     whm_settings_get_u8("sync_mode", &m);

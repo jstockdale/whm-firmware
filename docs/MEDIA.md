@@ -265,6 +265,14 @@ needs the panel's write token: `Authorization: Bearer <token>`, or
   console line and returns its output and exit status (127 unknown
   command, 2 an error), which is what makes the one-liner above work.
 - `http` alone prints the endpoints and which token is in use.
+- **What it keeps out (0.74.2 review #1):** casual clients on the LAN - a
+  browser, a stray script, someone who doesn't know the token. **Not an
+  attacker on the LAN:** the anchor still wraps the fleet key to any
+  name that pins itself (B-3), and the token derives from that key; and
+  an unsigned fleet line can still make every panel pull from a server
+  of the sender's choosing (`sync media`, B-2). Both close in the 0.76.0
+  security round. Until then, treat the panels' LAN as trusted, as
+  before.
 
 ## Getting `.whm` files onto the panels
 

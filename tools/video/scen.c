@@ -1561,6 +1561,119 @@ static void s_tsf_reset(void)
           "timeline, in step (One %d, Two %d frames)", r.shown[0], r.shown[1]);
 }
 
+/* WALKER INPUTS AT THE DOOR (0.74.2 review #5): an input is read by its
+   exact size - v2 36 B (a 0.74.1 panel), 52 B sealed (a keyed 0.74.1
+   panel), v3 44 B, 60 B sealed. ">= 44 is v3" took a sealed v2 for v3 and
+   dropped it without a word: a keyed 0.74.1 panel's inputs never reached
+   the walker. (From the 0.74.2 adversarial review's harness.) */
+static void s_walker_in(void)
+{
+    boot(2);
+    if (!U[1].hv_ui_wkq_n) { CHECK(0, "this tree has no walker input queue to watch"); return; }
+    static const struct { int len, sealed; const char *what; } t[4] = {
+        { 36, 0, "v2 (36 B, a 0.74.1 panel)" },
+        { 36, 1, "v2 sealed (52 B, a keyed 0.74.1 panel)" },
+        { 44, 0, "v3 (44 B)" },
+        { 44, 1, "v3 sealed (60 B)" },
+    };
+    for (int k = 0; k < 4; k++) {
+        uint8_t b[44 + 16];
+        memset(b, 0, sizeof(b));
+        memcpy(b, "WHML", 4); b[4] = 2; b[5] = 11; b[6] = 4;    /* jump */
+        uint32_t ex = 100 + k, seq = 7000 + k;
+        memcpy(b + 8, &ex, 4); memcpy(b + 12, &seq, 4);
+        strcpy((char *)b + 16, "Legacy");
+        int64_t an = 5;
+        if (t[k].len == 44) memcpy(b + 36, &an, 8);
+        int n = t[k].sealed ? U[0].hv_sync_seal(b, t[k].len) : t[k].len;
+        int q0 = U[1].hv_ui_wkq_n();
+        sim_inject(1, sim_ip(0), b, n);
+        sim_run_for(50000);
+        int q1 = U[1].hv_ui_wkq_n();
+        CHECK(n == t[k].len + 16 * t[k].sealed && q1 > q0,
+              "%s reaches the walker (%d B on the wire)", t[k].what, n);
+    }
+}
+
+/* SIGNED LINES AFTER A ROUTER REBOOT (0.74.2 review #4): the TSF restarts
+   lower, and the replay window kept the old timeline's nonces - every
+   signed line was REPLAY/EXPIRED until each panel rebooted. (From the
+   0.74.2 adversarial review's harness.) */
+static void s_tsf_cmd(void)
+{
+    boot(2);
+    int cnd = conductor(), oth = cnd ^ 1;
+    sim_console(cnd, "fleet media stop");
+    sim_run_for(2000000);
+    int before = strstr(sim_log(oth), "fleet: exec 'media stop'") != NULL;
+    g_net.tsf_jump_at = g_now;
+    g_net.tsf_jump_by = 10LL * 86400 * 1000000;            /* 10 days back */
+    sim_run_for(15000000);                                 /* re-settle */
+    sim_log_clear(oth);
+    sim_console(cnd, "fleet media stop");
+    sim_run_for(3000000);
+    const char *l = sim_log(oth);
+    int ran = strstr(l, "fleet: exec 'media stop'") != NULL;
+    int rep = strstr(l, "REPLAY/EXPIRED") != NULL;
+    CHECK(before, "before the reboot a signed line runs on %s", k_names[oth]);
+    CHECK(ran && !rep, "after the router reboots (TSF 10 days back) a "
+          "signed line still runs on %s (ran %d, dropped as a replay %d)",
+          k_names[oth], ran, rep);
+}
+
+/* THE LEAD WHEN A UNICAST COPY IS LOST (0.74.2 review #8): the adapted
+   lead (~120 ms) covers the unicast path only; a fleet line whose unicast
+   copy the MAC gave up on reached the other panel through the broadcast
+   net, held for the DTIM - up to 307 ms, past its deadline. Each line's
+   unicast copy now goes again at +60 ms. Five lines, the DTIM phase walked
+   across one period. (From the 0.74.2 adversarial review's harness.) */
+static void s_lead_loss(void)
+{
+    g_net.dtim = 1;
+    boot(2);
+    char why[80];
+    int cnd = conductor(), oth = cnd ^ 1;
+    for (int k = 0; k < 12; k++) { sim_console(cnd, "fleet media stop"); sim_run_for(400000); }
+    sim_run_for(12000000);
+    movie_t m;
+    movie_make(&m, 128, 30, 4000, cx_light);
+    whm_everywhere("l.whm", &m, 12, 0);
+    int worst = -9999, nlate = 0, diff = 0, tries = 5;
+    for (int k = 0; k < tries; k++) {
+        for (int j = 0; j < 34; j++) {     /* fast samples refill the delay
+                                              ring (on a panel, the walker's
+                                              30 Hz keyframes do) */
+            sim_console(cnd, "fleet media stop"); sim_run_for(150000);
+        }
+        sim_run_for(12000000 + 61000 * k);         /* reports; walk the DTIM */
+        sim_console(cnd, "media stop"); sim_console(oth, "media stop");
+        sim_run_for(500000);
+        sim_log_clear(0); sim_log_clear(1);
+        uint64_t lost0 = g_ns.lost;
+        g_net.drop_u_type = 3;                     /* the line's first */
+        g_net.drop_u_n = 1;                        /* unicast copy only */
+        sim_console(cnd, "fleet media play l.whm");
+        g_net.drop_u_n = 0;
+        sim_run_until(all_started, 3000000);
+        sim_run_for(500000);
+        const char *key = "fleet: exec 'media play l.whm' (";
+        const char *ex = strstr(sim_log(oth), key);
+        int lag = ex ? atoi(ex + strlen(key)) : 9999;
+        int64_t s0 = U[0].hv_media_start(), s1 = U[1].hv_media_start();
+        printf("  line %d: lead %u ms, %llu datagram(s) lost; %s ran it %+d ms "
+               "vs its deadline; start slots %s\n", k,
+               U[cnd].hv_sync_lead_eff(why, sizeof(why)) / 1000,
+               (unsigned long long)(g_ns.lost - lost0), k_names[oth], lag,
+               s0 == s1 ? "the same" : "DIFFER");
+        if (lag > worst) worst = lag;
+        if (lag > 30) nlate++;
+        if (s0 != s1) diff++;
+    }
+    CHECK(nlate == 0 && diff == 0, "at the adapted lead, a line whose "
+          "unicast copy is lost still runs on time on both panels (%d of %d "
+          "late, worst %+d ms; %d started apart)", nlate, tries, worst, diff);
+}
+
 /* ================================================== the scenario table */
 typedef struct { const char *name, *group; void (*fn)(void); const char *what; } scen_t;
 static const scen_t k_scen[] = {
@@ -1583,6 +1696,9 @@ static const scen_t k_scen[] = {
     { "peers",       "e2e", s_peers,      "unicast peer table: learn, spoof, expire" },
     { "lead",        "e2e", s_lead,       "adaptive fleet lead from measured one-way delay (W10)" },
     { "tsf-reset",   "e2e", s_tsf_reset,  "router reboot mid-stream (#18)" },
+    { "walker-in",   "e2e", s_walker_in,  "walker inputs v2/v3, sealed or not, reach the walker (0.74.2 review #5)" },
+    { "tsf-cmd",     "e2e", s_tsf_cmd,    "signed fleet lines after a router reboot (0.74.2 review #4)" },
+    { "lead-loss",   "e2e", s_lead_loss,  "a lost unicast copy at the adapted lead (0.74.2 review #8)" },
     { "hostile",     "asan", s_hostile,   "crafted type-15 at the door (#1, #10, #14, H1-H5)" },
     { "races",       "asan", s_races,     "forced interleavings of #4 and #9" },
     { "parser",      "asan", s_parser,    ".whm header/size validation, fuzz (#17)" },

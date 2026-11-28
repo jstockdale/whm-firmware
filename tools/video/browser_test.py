@@ -192,6 +192,24 @@ try:
             pg.click("#bx")
             time.sleep(0.3)
         check(not errs, "no page errors (%s)" % errs[:2])
+        # ---- 3: only its own page may push frames through it (review #14):
+        # another site's page (Origin) or a rebound DNS name (Host) gets 403
+        import urllib.request, urllib.error
+        frame = bytes(64 * 64 * 3)
+        for hdrs, what in (({"Origin": "http://evil.example"}, "another site's page"),
+                           ({"Host": "rebound.example:%d" % port}, "a rebound DNS name")):
+            n0 = fp.stats()["frames"]
+            rq = urllib.request.Request("http://127.0.0.1:%d/stream/frame?w=64&h=64" % port,
+                                        data=frame, method="POST", headers=hdrs)
+            try:
+                code = urllib.request.urlopen(rq, timeout=5).status
+            except urllib.error.HTTPError as e:
+                code = e.code
+            except OSError:
+                code = None
+            check(code == 403 and fp.stats()["frames"] == n0,
+                  "--serve refuses a frame from %s (got %s, panel saw %d)" %
+                  (what, code, fp.stats()["frames"] - n0))
         b.close()
 except SystemExit:
     pass

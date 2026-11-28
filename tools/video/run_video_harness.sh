@@ -28,13 +28,15 @@ OUT=$(mktemp -d) || exit 2
 trap 'rm -rf "$OUT"' EXIT
 OLD=0
 grep -q "^void whm_media_poll(void)" "$SRC/whm_media.c" || OLD=1
+WKQ=0                   # 0.74.2: the walker's input queue (walker-in)
+grep -q "static uint8_t s_wkq_w, s_wkq_n;" "$SRC/ui.c" && WKQ=1
 LIBC=$(cc -print-file-name=libc.so.6)
 LIBM=$(cc -print-file-name=libm.so.6)
 
 build() {   # $1 = suffix, $2 = extra compile+link flags
     S=$1
     CF="-std=gnu11 -O1 -g -w -fno-builtin -fno-stack-protector -fno-common \
-        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DHV_OLD=$OLD \
+        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DHV_OLD=$OLD -DHV_WKQ=$WKQ \
         -DWHM_VERSION_STR=\"host\" $2"
     INC="-I $H -I $H/stubinc -I $SRC"
     python3 -I $H/extract_cmd.py "$SRC/console.c" > "$OUT/gen_console.c" || return 2

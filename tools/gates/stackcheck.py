@@ -59,8 +59,8 @@ EXTRA = {   # function-pointer edges, from the sources
     "__sfvwrite_r": ["__swrite"],
     "__swrite": ["_write_r"],
     "__sprint_r": ["__sfvwrite_r"],
-    # the console's command table: this gate covers the mp3 and media verbs
-    "esp_console_run": ["cmd_mp3", "cmd_media"],
+    # the console's command table: EVERY verb (0.74.2 review #9 - this was
+    # the mp3 and media verbs only), read from console.c's k_cmds below
     # 0.74.2 (review #8): newlib stdio -> VFS -> FAT -> SDMMC, as the media
     # code and the uploads use them (from the review's own extension)
     "__srefill_r": ["__sread"], "__sread": ["_read_r"], "_read_r": ["esp_vfs_read"],
@@ -81,10 +81,23 @@ EXTRA = {   # function-pointer edges, from the sources
     # a write may be a file's (an upload), not only the console's
     "esp_vfs_write": ["uart_write", "console_write", "usb_serial_jtag_write",
                       "vfs_fat_write"],
-    # the display task's deferred stdout (whm_defer.c): fopencookie's
-    # writer calls the ring's
-    "fcwriter": ["dq_write"],
+    # a stream's writes and flushes go through its own writer: for a
+    # fopencookie stream that is fcwriter, which calls the cookie's - per
+    # task, below (0.74.2 review #9: nothing reached fcwriter before)
+    "__sflush_r": ["__swrite", "fcwriter"],
+    "_vfprintf_r": ["__sprint_r"],
+    # ESP_LOG's print pointer: the SSH log tee is installed at boot
+    # (whssh_log_hook_init), and formats every line a second time
+    "esp_log": ["esp_log_va", "vprintf", "tee_vprintf"],
+    "esp_log_va": ["vprintf", "tee_vprintf"],
+    "esp_log_writev": ["vprintf", "tee_vprintf"],
+    "esp_log_write": ["esp_log_writev"],
 }
+# the cookie writers a task's own streams have: the display task's deferred
+# stdout (whm_defer.c), the SSH session's channel (wh_ssh.c - an exec'd or
+# shell line's stdout and stderr). Every other task writes the console VFS.
+WRITERS = {"whm_ui_task": ["dq_write"],
+           "ssh_task": ["ssh_cookie_write_raw", "ssh_cookie_write"]}
 DEAD = {"__assert_func", "abort", "esp_system_abort", "panic_abort",
         "esp_panic_handler", "__stack_chk_fail", "_esp_error_check_failed",
         # newlib's UNBUFFERED-stream printf (a 2nd formatter on the stack).
@@ -127,17 +140,31 @@ def archives():
     return arcs + tool
 
 
+# OUR LOGGING, NOT IDF'S ERROR TAILS (0.74.2-rc4, review #9). With ESP_LOG's
+# print pointer followed (above), every IDF driver's error log - deep in an
+# SD write or a cache-alignment check - added a second formatter to every
+# path: no 4 KB console task could pass, though those logs fire only when
+# the driver is failing. The rule: a log call from our own code (main and
+# our components) is followed; one from IDF's or newlib's internals is not.
+OURS = ("libmain.a", "libwhssh.a", "libwhlink.a", "libwhpad.a")
+LOGS = {"esp_log", "esp_log_va", "esp_log_write", "esp_log_writev"}
+
+
 def parse(objdump, arcs):
     fr, calls = {}, {}
+    mine = set()
     cur = None
     for a in arcs:
         out = subprocess.run([objdump, "-dr", "--no-show-raw-insn", a],
                              capture_output=True, text=True, errors="replace").stdout
+        ours = os.path.basename(a) in OURS
         for line in out.splitlines():
             m = HDR.match(line)
             if m:
                 cur = m.group(2)
                 calls.setdefault(cur, set())
+                if ours:
+                    mine.add(cur)
                 continue
             if cur is None:
                 continue
@@ -156,6 +183,9 @@ def parse(objdump, arcs):
                     calls[cur].add(t)
     for k, v in EXTRA.items():
         calls.setdefault(k, set()).update(t for t in v if t in fr or t in calls)
+    for g, cs in calls.items():                  # IDF's own log calls
+        if g not in mine and g not in LOGS:
+            cs -= LOGS
     return fr, calls
 
 
@@ -192,9 +222,26 @@ def ordered(xs, k):
     return xs
 
 
+def console_verbs():
+    src = open("main/console.c").read()
+    i = src.find("static const cmd_ent_t k_cmds[] = {")
+    if i < 0:
+        die("console.c: the k_cmds table not found")
+    j = src.find("\n};", i)
+    verbs = sorted(set(re.findall(r"\b(cmd_\w+)\s*\}", src[i:j])))
+    if len(verbs) < 20:
+        die("console.c: only %d verbs read from k_cmds" % len(verbs))
+    return verbs
+
+
 def main():
     objdump = find_objdump()
     fr, calls = parse(objdump, archives())
+    verbs = console_verbs()
+    missing = [v for v in verbs if v not in fr]
+    if missing:
+        die("console verbs not in the compiled objects: " + " ".join(missing))
+    calls.setdefault("esp_console_run", set()).update(verbs)
     sys.setrecursionlimit(100000)
 
     def to(root, target):
@@ -259,10 +306,15 @@ def main():
             return r
         return go(root)
 
+    def writers(task):
+        calls["fcwriter"] = set(w for w in WRITERS.get(task, ())
+                                if w in fr or w in calls)
+
     bad = 0
     for fn, path, rx in TASKS:
         if fn not in fr:
             die(f"{fn} not found in the compiled objects")
+        writers(fn)
         size = stack_size(path, rx)
         if fn in CONSOLE_TASKS:           # the mp3 verbs, via the console
             pre = to(fn, "esp_console_run")
@@ -277,6 +329,7 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {fn:<16} worst {tot:>6} B + {MARGIN} margin "
               f"vs stack {size:>6} B  ({size - tot:+d})  via "
               + " > ".join(n for n, _ in p[:6]) + (" > ..." if len(p) > 6 else ""))
+    writers("httpd")
     hsize = stack_size(*HTTPD_SIZE)
     for f in HTTPD_PRE:
         if f not in fr:

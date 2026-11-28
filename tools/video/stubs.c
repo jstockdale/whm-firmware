@@ -4,6 +4,8 @@
  * references. Signatures are checked against the firmware's own headers
  * where the firmware declares them. Anything not stood in for here is a
  * generated "loud zero" that the driver reports if it is ever called. */
+#include "freertos/semphr.h"
+#include "driver/gptimer.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +88,85 @@ void F(hv_draw_mark)(int on) { hv_in_draw[UNIT] = on; }
 void F(whm_nap_init)(void) { }
 void F(whm_nap_us)(uint32_t us) { hv_sleep(UNIT, (int64_t)us); }
 void F(vTaskDelay)(TickType_t t) { hv_sleep(UNIT, (int64_t)t * 10000); }
+/* the token's lock (sync.c, 0.74.2-rc4): a unit's tasks run one at a time */
+static int s_mx;
+SemaphoreHandle_t F(xSemaphoreCreateMutex)(void) { return &s_mx; }
+/* the display task's wake (ui.c ui_nap_until, 0.74.2-rc4 #7): a one-shot
+   hardware alarm on a 1 MHz count - here this panel's uptime - whose
+   interrupt (the firmware's own callback) gives a binary semaphore; a take
+   that waits for it sleeps the task until the alarm */
+static int s_bin, s_tmr, s_given;
+static int64_t s_alarm = -1;           /* armed: the count it fires at */
+static gptimer_alarm_cb_t s_on_alarm;
+SemaphoreHandle_t F(xSemaphoreCreateBinary)(void) { return &s_bin; }
+BaseType_t F(xSemaphoreGiveFromISR)(SemaphoreHandle_t s, BaseType_t *w)
+{
+    if (s == &s_bin) s_given = 1;
+    if (w) *w = pdTRUE;
+    return pdTRUE;
+}
+static void alarm_due(void)            /* the interrupt, if its count came */
+{
+    if (s_alarm < 0 || hv_uptime(UNIT) < s_alarm) return;
+    gptimer_alarm_event_data_t e = { (uint64_t)hv_uptime(UNIT),
+                                     (uint64_t)s_alarm };
+    s_alarm = -1;                      /* the hardware disarms a one-shot */
+    if (s_on_alarm) s_on_alarm((gptimer_handle_t)(void *)&s_tmr, &e, NULL);
+}
+BaseType_t F(xSemaphoreTake)(SemaphoreHandle_t m, TickType_t t)
+{
+    if (m != &s_bin) return pdTRUE;    /* the mutex: always free here */
+    alarm_due();
+    if (!s_given && t) {
+        int64_t now = hv_uptime(UNIT), to = now + (int64_t)t * 10000;
+        int64_t until = s_alarm >= 0 && s_alarm < to ? s_alarm : to;
+        if (until > now) hv_sleep(UNIT, until - now);
+        alarm_due();
+    }
+    if (!s_given) return pdFALSE;
+    s_given = 0;
+    return pdTRUE;
+}
+BaseType_t F(xSemaphoreGive)(SemaphoreHandle_t m) { (void)m; return pdTRUE; }
+CHECK(xSemaphoreCreateMutex);
+CHECK(xSemaphoreCreateBinary);
+CHECK(xSemaphoreGiveFromISR);
+CHECK(xSemaphoreTake);
+CHECK(xSemaphoreGive);
+esp_err_t F(gptimer_new_timer)(const gptimer_config_t *c, gptimer_handle_t *h)
+{
+    (void)c;
+    *h = (gptimer_handle_t)(void *)&s_tmr;
+    return ESP_OK;
+}
+esp_err_t F(gptimer_register_event_callbacks)(gptimer_handle_t t,
+        const gptimer_event_callbacks_t *cb, void *u)
+{
+    (void)t; (void)u;
+    s_on_alarm = cb->on_alarm;
+    return ESP_OK;
+}
+esp_err_t F(gptimer_enable)(gptimer_handle_t t) { (void)t; return ESP_OK; }
+esp_err_t F(gptimer_start)(gptimer_handle_t t) { (void)t; return ESP_OK; }
+esp_err_t F(gptimer_get_raw_count)(gptimer_handle_t t, uint64_t *v)
+{
+    (void)t;
+    *v = (uint64_t)hv_uptime(UNIT);
+    return ESP_OK;
+}
+esp_err_t F(gptimer_set_alarm_action)(gptimer_handle_t t,
+                                      const gptimer_alarm_config_t *a)
+{
+    (void)t;
+    s_alarm = a ? (int64_t)a->alarm_count : -1;
+    return ESP_OK;
+}
+CHECK(gptimer_new_timer);
+CHECK(gptimer_register_event_callbacks);
+CHECK(gptimer_enable);
+CHECK(gptimer_start);
+CHECK(gptimer_get_raw_count);
+CHECK(gptimer_set_alarm_action);
 void F(vTaskDelete)(TaskHandle_t t) { (void)t; for (;;) hv_sleep(UNIT, 1000000000LL); }
 TaskHandle_t F(xTaskGetCurrentTaskHandle)(void) { return hv_cur_task(); }
 BaseType_t F(xTaskCreate)(TaskFunction_t f, const char *n, uint32_t st,
@@ -406,6 +487,11 @@ int F(socket)(int d, int t, int p) { (void)d; (void)t; (void)p; return 3 + UNIT;
 int F(bind)(int s, const struct sockaddr *a, socklen_t l) { (void)s; (void)a; (void)l; return 0; }
 int F(setsockopt)(int s, int l, int o, const void *v, socklen_t n)
 { (void)s; (void)l; (void)o; (void)v; (void)n; return 0; }
+/* a refused request's closing linger (http_svc.c, 0.74.2-rc4): the
+   simulated client has gone once its answer is out - the linger ends */
+int F(shutdown)(int s, int how) { (void)s; (void)how; return 0; }
+ssize_t F(recv)(int s, void *b, size_t n, int fl)
+{ (void)s; (void)b; (void)n; (void)fl; return 0; }
 ssize_t F(sendto)(int s, const void *b, size_t n, int fl,
                   const struct sockaddr *a, socklen_t al)
 {

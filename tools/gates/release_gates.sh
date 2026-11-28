@@ -58,6 +58,10 @@ t = flags("FreeRTOS-Kernel/tasks.c") or []
 ok &= [x for x in t if x.startswith("-O")][-1:] == ["-Og"]
 sys.exit(0 if ok else 1)
 PY'
+g "THE WAITS SLEEP (rc4, #7): the frame wait, the flip's wait and the splice hold nap on the display task's own hardware alarm, its interrupt set up on core 1; behaviour: walker FLIPLINE (spun <= 0.6 ms a wait, the splice hold asleep)" \
+  'grep -q "ui_nap_until(esp_timer_get_time() + left,    /\* the bulk (#7) \*/" main/ui.c && grep -q "ui_nap_until(esp_timer_get_time() + left, UI_NAP_SPIN_US);" main/ui.c && grep -q "ui_nap_until(rel, 0);" main/ui.c && grep -q "ui_nap_init();                 /\* here: the wake.s interrupt on core 1 \*/" main/ui.c && grep -q "xSemaphoreGiveFromISR(s_un_sem, &woke);" main/ui.c && ! grep -q "vTaskDelay(pdMS_TO_TICKS((uint32_t)((left - 2000)" main/ui.c && grep -A5 "xTaskCreatePinnedToCore(whm_ui_task" main/bringup_main.c | grep -q "NULL, 1);"'
+g "THE SCENE IN FOUR + [B] (rc4): [P] splits the pixels into sky, back, land and fig; walk bench times the primitives on the display task; uniform areas go to the driver as rects (pixel-identical: HX_FBHASH)" \
+  'grep -q "\"tx\", \"sky\", \"back\", \"land\", \"fig\", \"diag\", \"ovl\" };" main/ui.c && grep -q "wp_switch(WP_LAND);" main/ui.c && grep -q "if (s_bench_req) {              /\* .walk bench. (rc4): once, here \*/" main/ui.c && grep -q "whm_ui_walk_bench();" main/console.c && grep -q "static void wk_rect(int x, int y, int w, int h, uint8_t r, uint8_t g," main/ui.c && grep -q "HX_FBHASH" tools/walker/driver.c'
 g "THE FRAME'S BUDGET (rc3): every walker frame is timed in stages, [P] prints them beside [W]; the ledger's lines are off pat_walker's frame" \
   'grep -q "wp_begin(s_fw_woke);               /\* the frame.s budget (rc3) \*/" main/ui.c && grep -q "wp_end(dr > 0 ? (uint32_t)dr : 0u, now0);" main/ui.c && grep -q "static __attribute__((noinline)) void wk_diag_lines(uint32_t want, float cam)" main/ui.c && grep -q "wk_diag_lines(want, cam);" main/ui.c'
 # structural - the cure is present where the behaviour lives:
@@ -95,7 +99,9 @@ g "W11: the night ride and walk stats; the hidden asks reach the sim as inputs" 
 
 # ---- 0.74.1: the video path, end to end (the video review's 19 findings) --
 # behavioural - each run against 0.74.0 (d78c73d) and failed there:
-g "VIDEO: real panels draw every live frame on its due grid line (2-3 panels, LAN/DTIM/loss), .whm, routing, upload, peers, hostile, races, ASan" \
+# rc4: walker-in, tsf-cmd and lead-loss (the 0.74.2 review's #5, #4, #8,
+# from its own harness) - each fails on rc2 (da54063), passes from rc3.
+g "VIDEO: real panels draw every live frame on its due grid line (2-3 panels, LAN/DTIM/loss), .whm, routing, upload, peers, hostile, races, ASan; walker inputs at the door, signed lines after a router reboot, a lost unicast copy at the adapted lead" \
   'sh tools/video/run_video_harness.sh main > "$SP/video.txt" 2>&1'
 g "VIDEO PAGE: plain http says why and points at --serve; on localhost camera + screen reach the panel" \
   '"$PYW" -I tools/video/browser_test.py > "$SP/page.txt" 2>&1'

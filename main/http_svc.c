@@ -30,6 +30,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -136,13 +137,18 @@ static const char *media_dir(void)
             while ((e = readdir(d))) {
                 const char *dot = strrchr(e->d_name, '.');
                 if (!dot || strcasecmp(dot, ".mp3") != 0) continue;
-                char a[176], b[176];
-                snprintf(a, sizeof(a), "%s/%.90s", WHM_SD_MOUNT,
-                         e->d_name);
-                snprintf(b, sizeof(b), "%s/%.90s", s_dir, e->d_name);
+                /* the two paths on the heap (0.74.2 review #9): media_dir
+                   is on every console and httpd path that touches the
+                   card, and these made it a 480 B frame */
+                char *a = malloc(2 * 176);
+                if (!a) break;
+                char *b = a + 176;
+                snprintf(a, 176, "%s/%.90s", WHM_SD_MOUNT, e->d_name);
+                snprintf(b, 176, "%s/%.90s", s_dir, e->d_name);
                 if (rename(a, b) == 0) {
                     ESP_LOGI(TAG, "migrated %s -> /media", e->d_name);
                 }
+                free(a);
             }
             closedir(d);
             whm_mp3_invalidate();
@@ -248,10 +254,14 @@ static void hc_drop(const char *nm2)
 static void manifest_build(void)
 {
     if (!s_dirty) return;
+    /* the path off the stack (0.74.2 review #9: a 624 B frame on the
+       console's 'sync media' path) */
+    char *path = malloc(160);
+    if (!path) return;          /* the old list stands; built next time */
     s_ent_n = 0;
     const char *dir = media_dir();
     DIR *d = opendir(dir);
-    if (!d) { s_dirty = false; return; }
+    if (!d) { s_dirty = false; free(path); return; }
     struct dirent *e;
     int over = 0;
     while ((e = readdir(d))) {
@@ -259,15 +269,13 @@ static void manifest_build(void)
         if (!dot || (strcasecmp(dot, ".mp3") != 0 &&
                      strcasecmp(dot, ".whm") != 0)) continue;   /* 0.74.1 */
         if (strlen(e->d_name) >= 64) continue;
-        media_ent_t pre;
-        strlcpy(pre.name, e->d_name, sizeof(pre.name));
-        char path[160];
-        snprintf(path, sizeof(path), "%s/%s", dir, pre.name);
+        snprintf(path, 160, "%s/%s", dir, e->d_name);
         struct stat st;
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         if (s_ent_n >= MEDIA_MAX) { over++; continue; }
         media_ent_t *m = &s_ents[s_ent_n];
-        *m = pre;
+        memset(m, 0, sizeof(*m));
+        strlcpy(m->name, e->d_name, sizeof(m->name));
         m->size = (long)st.st_size;
         if (hc_get(m->name, m->size, m->sha)) {
             /* sidecar hit: skip the 5-10s hash */
@@ -280,6 +288,7 @@ static void manifest_build(void)
         s_ent_n++;
     }
     closedir(d);
+    free(path);
     s_dirty = false;
     ESP_LOGI(TAG, "manifest: %d file(s)", s_ent_n);
     if (over)
@@ -382,13 +391,43 @@ static char *drain_buf(void)
    unread bytes is reset by lwIP, and the reset destroys the reply - the
    client saw "connection reset" and never the reason (0.74.1 review #1:
    0.74.1 drained 1 MiB at most). Bounded by the upload cap and 60 s. */
+/* the end of a refused request whose body was not all read: FIN first,
+   then read and drop until the client closes (or 1.5 s), so the answer
+   is not overtaken by a reset (the ssh tee's sock_linger_close idiom) */
+static void linger_close(httpd_req_t *r)
+{
+    int fd = httpd_req_to_sockfd(r);
+    char *b = drain_buf();
+    if (fd < 0 || !b) return;
+    shutdown(fd, SHUT_WR);
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int64_t until = esp_timer_get_time() + 1500000;
+    while (esp_timer_get_time() < until) {
+        int n = recv(fd, b, DRAIN_BUF, 0);
+        if (n == 0) break;                        /* the client closed */
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+    }
+}
+
+/* AN UNAUTHENTICATED BODY GETS 10 s (0.74.2 review #14): a 401 drained for
+   up to 60 s on the one httpd worker - one client could hold the server,
+   request after request. The review asked for a 64 KiB cap; that breaks
+   0.74.1 #1's promise to a client that skips the preflight (a refused
+   2.6 MB PUT got a reset, not its 401 - the video harness's upload case).
+   So: the whole body as before, but 10 s for a request without the token
+   (a LAN client sends 64 MiB in less), then the answer and a closing
+   linger; a request with the token keeps the 60 s. */
+#define UNAUTH_DRAIN_US 10000000LL
 static esp_err_t refuse(httpd_req_t *r, const char *status, const char *msg)
 {
     size_t left = r->content_len;
+    bool unauth = strncmp(status, "401", 3) == 0;
     char *b = drain_buf();
-    if (left <= WHM_UPLOAD_MAX + 65536u && b) {
+    if (b && left <= WHM_UPLOAD_MAX + 65536u) {
         int tmo = 0;
-        int64_t until = esp_timer_get_time() + 60000000LL;
+        int64_t until = esp_timer_get_time() +
+                        (unauth ? UNAUTH_DRAIN_US : 60000000LL);
         while (left > 0 && esp_timer_get_time() < until) {
             int n = httpd_req_recv(r, b, left > DRAIN_BUF ? DRAIN_BUF : left);
             if (n == HTTPD_SOCK_ERR_TIMEOUT && ++tmo < 3) continue;
@@ -397,8 +436,13 @@ static esp_err_t refuse(httpd_req_t *r, const char *status, const char *msg)
             left -= (size_t)n;
         }
     }
+    if (left) httpd_resp_set_hdr(r, "Connection", "close");
     send_code(r, status, msg);
-    return left ? ESP_FAIL : ESP_OK;
+    if (left) {
+        linger_close(r);
+        return ESP_FAIL;                   /* httpd closes the session */
+    }
+    return ESP_OK;
 }
 
 static bool recv_all(httpd_req_t *r, uint8_t *buf, size_t len)
@@ -1020,18 +1064,33 @@ static long local_size(const char *name, char sha_out[65], bool want_sha)
     return -1;
 }
 
+/* the paths, off the stack (0.74.2 review #9): ~800 B of them made pull_one
+   a 1.3 KB frame - 'sync media' ran 112 B from the console stack's end */
+typedef struct { char part[176], fin[168], url[248], enc[200], rng[40],
+                 sha[65]; uint8_t dg[32]; } pull_bufs_t;
+static bool pull_one_b(pull_bufs_t *pb, const char *host, const char *name,
+                       long rsize, const char *want_sha);
 static bool pull_one(const char *host, const char *name, long rsize,
                      const char *want_sha)
 {
-    char part[176], fin[168], url[248];
-    snprintf(fin, sizeof(fin), "%s/%s", media_dir(), name);
-    snprintf(part, sizeof(part), "%s.part", fin);
+    pull_bufs_t *pb = heap_caps_malloc(sizeof(*pb), MALLOC_CAP_SPIRAM);
+    if (!pb) pb = malloc(sizeof(*pb));
+    if (!pb) return false;
+    bool ok = pull_one_b(pb, host, name, rsize, want_sha);
+    free(pb);
+    return ok;
+}
+static bool pull_one_b(pull_bufs_t *pb, const char *host, const char *name,
+                       long rsize, const char *want_sha)
+{
+    char *part = pb->part, *fin = pb->fin, *url = pb->url, *enc = pb->enc;
+    snprintf(fin, sizeof(pb->fin), "%s/%s", media_dir(), name);
+    snprintf(part, sizeof(pb->part), "%s.part", fin);
     struct stat st;
     long off = (stat(part, &st) == 0) ? (long)st.st_size : 0;
     if (off > rsize) { unlink(part); off = 0; }
-    char enc[200];
-    url_enc(name, enc, sizeof(enc));
-    snprintf(url, sizeof(url), "http://%s/media/%s", host_clean(host),
+    url_enc(name, enc, sizeof(pb->enc));
+    snprintf(url, sizeof(pb->url), "http://%s/media/%s", host_clean(host),
              enc);
     esp_http_client_config_t cc = {
         .url = url,
@@ -1041,8 +1100,8 @@ static bool pull_one(const char *host, const char *name, long rsize,
     esp_http_client_handle_t h = esp_http_client_init(&cc);
     if (!h) return false;
     if (off > 0) {
-        char rng[40];
-        snprintf(rng, sizeof(rng), "bytes=%ld-", off);
+        char *rng = pb->rng;
+        snprintf(rng, sizeof(pb->rng), "bytes=%ld-", off);
         esp_http_client_set_header(h, "Range", rng);
         printf("  resuming %s at %ld\n", name, off);
     }
@@ -1088,11 +1147,12 @@ static bool pull_one(const char *host, const char *name, long rsize,
                    (long)(((got - off) * 1000000LL) / dt / 1024));
         }
         free(buf);
-        uint8_t dg[32];
+        uint8_t *dg = pb->dg;
         mbedtls_sha256_finish(&hc, dg);
         mbedtls_sha256_free(&hc);
         bool wrote = fclose(f) == 0;
-        char sha[65] = "";
+        char *sha = pb->sha;
+        sha[0] = 0;
         if (hashing)
             for (int i = 0; i < 32; i++)
                 snprintf(sha + 2 * i, 3, "%02x", dg[i]);
@@ -1118,12 +1178,21 @@ static bool pull_one(const char *host, const char *name, long rsize,
     return ok;
 }
 
-esp_err_t whm_media_sync(const char *host)
+/* the manifest's client, made in its own frame (0.74.2 review #9): the URL
+   and the client config (~330 B) sat in whm_media_sync's frame under every
+   pull_one of the sync - the console's deepest path */
+static __attribute__((noinline)) esp_http_client_handle_t
+manifest_client(const char *host)
 {
     char url[128];
     snprintf(url, sizeof(url), "http://%s/manifest", host_clean(host));
     esp_http_client_config_t cc = { .url = url, .timeout_ms = 6000 };
-    esp_http_client_handle_t h = esp_http_client_init(&cc);
+    return esp_http_client_init(&cc);     /* it copies the URL */
+}
+
+esp_err_t whm_media_sync(const char *host)
+{
+    esp_http_client_handle_t h = manifest_client(host);
     if (!h) return ESP_FAIL;
     char *js = NULL;
     int len = 0;

@@ -26,7 +26,9 @@ void    hx_log(int unit, const char *line);
 void    hx_unexpected(int unit, const char *sym);
 void    hx_pixel(int unit, int x, int y, uint8_t r, uint8_t g, uint8_t b);
 int     hx_is_conductor(int unit);
-void    hx_delay(int unit, int64_t us);      /* a task waiting: time moves */
+void    hx_delay(int unit, int64_t us);      /* a task spinning: time moves */
+void    hx_sleep(int unit, int64_t us);      /* a task blocked: time moves,
+                                                the core is free (FLIPLINE) */
 /* a fleet line running on this unit's fleet_exec task (0 = none) */
 int64_t hx_exec_deadline(int unit);
 int     hx_exec_every(int unit);

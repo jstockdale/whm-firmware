@@ -100,6 +100,9 @@ static int64_t g_tsf_reboot;          /* true time of the AP's reboot */
 static int g_fw_test;                 /* delays move time only here */
 static long g_fw_delays;
 static int g_flip_at = -1, g_flip_to;  /* change mode after N delays */
+static int64_t g_flip_t = -1;          /* ... or at this true time (#7: a
+                                          nap is one long step - the clock
+                                          can go in the middle of it) */
 static jmp_buf g_fw_jail;
 
 static int64_t g_tsf_frz;             /* mode 3: the TSF stopped here */
@@ -111,16 +114,39 @@ int64_t hx_tsf(int u)
     return g_now + g_tsf_off[u];
 }
 
-void hx_delay(int u, int64_t us)
+/* the waits' time, spun (the core held) and slept (the core free) - the
+   0.74.2 review's #7: a wait under a tick spun the whole of it */
+static int64_t g_spun, g_slept;
+static void fw_step(int64_t us)
 {
-    (void)u;
-    if (!g_fw_test) return;
+    if (g_flip_t >= 0 && g_now + us >= g_flip_t) {
+        int64_t keep = g_now;
+        g_now = g_flip_t;                  /* the moment the clock goes */
+        if (g_flip_to == 3) g_tsf_frz = hx_tsf(0);
+        g_tsf_mode = g_flip_to;
+        g_now = keep;
+        g_flip_t = -1;
+    }
     g_now += us;
     if (++g_fw_delays == g_flip_at) {
         if (g_flip_to == 3) g_tsf_frz = hx_tsf(0);
         g_tsf_mode = g_flip_to;
     }
     if (g_fw_delays > 2000000) longjmp(g_fw_jail, 1);   /* ~400 s spun */
+}
+void hx_delay(int u, int64_t us)
+{
+    (void)u;
+    if (!g_fw_test) return;
+    g_spun += us;
+    fw_step(us);
+}
+void hx_sleep(int u, int64_t us)
+{
+    (void)u;
+    if (!g_fw_test) return;
+    g_slept += us;
+    fw_step(us);
 }
 int64_t hx_uptime(int u) { return g_now - g_t0 + g_up0[u]; }
 int64_t hx_wall_us(int u) { return g_wall0 + (g_now - g_t0) + g_wall_off[u]; }
@@ -669,6 +695,42 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
                 next_dump = *dump ? atof(dump) : -1;
             }
         }
+        {   /* HX_FBHASH=file: both panels' glass, hashed (FNV-1a 64), one
+               line a frame. A rendering change that must not change a
+               pixel proves it by matching the old tree's lines, frame for
+               frame (0.74.2-rc4: the scene's rects). HX_MX=s: the Matrix
+               palette comes on at s (its per-pixel path, from the net). */
+            static FILE *fh;
+            static int fh_init;
+            static double mx_at = -1;
+            if (!fh_init) {
+                fh_init = 1;
+                if (getenv("HX_FBHASH")) fh = fopen(getenv("HX_FBHASH"), "a");
+                if (getenv("HX_MX")) mx_at = atof(getenv("HX_MX"));
+            }
+            if (mx_at >= 0 && el >= mx_at) {
+                extern void u0_whm_ui_mx_net(uint8_t), u1_whm_ui_mx_net(uint8_t);
+                g_unit = 0; u0_whm_ui_mx_net(1);
+                g_unit = 1; u1_whm_ui_mx_net(1);
+                g_unit = -1;
+                mx_at = -1;
+            }
+            if (fh) {
+                uint64_t hh[2];
+                for (int u = 0; u < 2; u++) {
+                    uint64_t x = 1469598103934665603ULL;
+                    const uint8_t *b = &g_fb_real[u][0][0][0];
+                    for (size_t i = 0; i < sizeof(g_fb_real[u]); i++) {
+                        x ^= b[i];
+                        x *= 1099511628211ULL;
+                    }
+                    hh[u] = x;
+                }
+                fprintf(fh, "%s %.4f %016llx %016llx\n", c->name, el,
+                        (unsigned long long)hh[0], (unsigned long long)hh[1]);
+                fflush(fh);                   /* the child ends in _exit */
+            }
+        }
         G += per;
         if (!on[1]) continue;                 /* nothing to compare */
         r.frames++;
@@ -737,12 +799,18 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
 static int frame_wait_test(void)
 {
     const int64_t per = 16667;
-    struct { const char *what; int flip_after; int to; } st[] = {
-        { "steady TSF          ", -1, 0 },
-        { "link drops mid-wait ", 3, 1 },
-        { "link back (TSF)     ", 2, 0 },
-        { "AP reboots mid-wait ", 3, 2 },
-        { "steady after reboot ", -1, 2 },
+    /* the clock goes after the wait's Nth step, or (0.74.2 #7: the wait
+       sleeps most of a frame in one step) this far into the wait */
+    struct { const char *what; int flip_after; int64_t flip_us; int to; } st[] = {
+        { "steady TSF          ", -1, -1, 0 },
+        { "link drops mid-wait ", 3, -1, 1 },
+        { "link back (TSF)     ", 2, -1, 0 },
+        { "AP reboots mid-wait ", 3, -1, 2 },
+        { "steady after reboot ", -1, -1, 2 },
+        { "link drops, asleep  ", -1, 6000, 1 },
+        { "link back, asleep   ", -1, 6000, 0 },
+        { "AP reboots, asleep  ", -1, 6000, 2 },
+        { "steady after reboot ", -1, -1, 2 },
     };
     int ok = 1;
     g_t0 = g_now = (13266LL * 600 + 580) * 1000000LL;
@@ -754,6 +822,8 @@ static int frame_wait_test(void)
         for (int k = 0; k < 30; k++) {
             g_fw_delays = 0;
             g_flip_at = k == 10 ? st[i].flip_after : -1;
+            g_flip_t = k == 10 && st[i].flip_us >= 0 ? g_now + st[i].flip_us
+                                                    : -1;
             g_flip_to = st[i].to;
             int64_t t0 = g_now;
             if (setjmp(g_fw_jail)) { frozen = 1; break; }
@@ -781,12 +851,17 @@ static int frame_wait_test(void)
    flip lands ON its line (within 0.25 ms), a draw that overruns the lead
    flips at once and is tallied late, and a clock that goes (link drop),
    jumps (AP reboot) or freezes during the flip's wait never holds the flip
-   past the lead - and the grid carries on after it. */
+   past the lead - and the grid carries on after it.
+   THE WAITS SLEEP (0.74.2 review #7): both waits sleep to within their
+   spun tail (0.4 ms) of their moment - a wait under a tick spun all of it,
+   and core 1's idle task never ran - and the splice hold after every flip
+   sleeps all of its 5.5 ms. A clock change's frames are exempt. */
 #if HX_FS5
 int64_t u0_hx_frame_wait_ex(int div, int64_t ahead);
 void u0_hx_line_wait(int64_t tf);
 int u0_hx_fw_tsf(void);
 void u0_hx_ln_tally(uint32_t *late, uint32_t *late_max, uint32_t *lost);
+void u0_hx_present(int64_t tf);
 #endif
 static int flip_line_test(void)
 {
@@ -813,12 +888,16 @@ static int flip_line_test(void)
         uint32_t l0, m0, x0;
         u0_hx_ln_tally(&l0, &m0, &x0);
         int bad_grid = 0, bad_wake = 0, bad_flip = 0, frozen = 0, lates = 0;
-        int64_t worst_wake = 0, worst_flip = 0, worst_held = 0;
+        int bad_spin = 0;
+        int64_t worst_wake = 0, worst_flip = 0, worst_held = 0, worst_spin = 0;
         for (int k = 0; k < 40; k++) {
             g_fw_delays = 0;
             g_flip_at = -1;
+            g_flip_t = -1;
             if (setjmp(g_fw_jail)) { frozen = 1; break; }
+            int64_t sp0 = g_spun;
             int64_t r = u0_hx_frame_wait_ex(1, ahead);
+            int64_t sp_w = g_spun - sp0;
             int on_tsf = u0_hx_fw_tsf();
             int64_t now = on_tsf ? hx_tsf(0) : hx_uptime(0);
             if (r % per) bad_grid++;
@@ -828,13 +907,21 @@ static int flip_line_test(void)
             if (!after && (wake < 0 || wake > 400)) bad_wake++;
             if (!after && wake > worst_wake) worst_wake = wake;
             g_now += st[i].draw;                   /* the frame is drawn */
-            if (st[i].to >= 0 && k == 10) {        /* the clock goes now */
-                g_flip_at = g_fw_delays + 3;
+            if (st[i].to >= 0 && k == 10) {   /* the clock goes 1 ms into
+                                                 the flip's wait (asleep) */
+                g_flip_t = g_now + 1000;
                 g_flip_to = st[i].to;
             }
             int64_t t0 = g_now;
+            sp0 = g_spun;
             u0_hx_line_wait(r);
             int64_t held = g_now - t0;
+            int64_t sp_l = g_spun - sp0;
+            if (!after && !(st[i].to >= 0 && k == 10)) {    /* asleep (#7) */
+                int64_t sp = sp_w > sp_l ? sp_w : sp_l;
+                if (sp > worst_spin) worst_spin = sp;
+                if (sp > 600) bad_spin++;
+            }
             if (held > worst_held) worst_held = held;
             int64_t fl = (on_tsf ? hx_tsf(0) : hx_uptime(0)) - r;
             if (st[i].to >= 0 && k == 10) {
@@ -853,17 +940,35 @@ static int flip_line_test(void)
             ? (l1 - l0 == (uint32_t)lates && m1 >= 2800 && m1 <= 3400 &&
                x1 == x0)
             : (l1 == l0 && x1 - x0 == (st[i].to >= 0 ? 1u : 0u));
-        int pass = !frozen && !bad_grid && !bad_wake && !bad_flip && tally_ok;
+        int pass = !frozen && !bad_grid && !bad_wake && !bad_flip &&
+                   !bad_spin && tally_ok;
         ok &= pass;
         printf("FLIPLINE %s | %s | wake <= %.2f ms after line-%d ms | flip "
                "<= %.3f ms after the line | longest flip wait %.2f ms | late "
-               "%u (max %.2f ms) lost %u | %s\n", st[i].what,
+               "%u (max %.2f ms) lost %u | spun <= %.2f ms a wait | %s\n",
+               st[i].what,
                frozen ? "FROZE" : bad_grid ? "OFF THE GRID" : "grid lines",
                worst_wake / 1000.0, (int)(ahead / 1000), worst_flip / 1000.0,
                worst_held / 1000.0, l1 - l0,
-               l1 > l0 ? m1 / 1000.0 : 0.0, x1 - x0,
+               l1 > l0 ? m1 / 1000.0 : 0.0, x1 - x0, worst_spin / 1000.0,
                pass ? "PASS" : "FAIL");
         if (frozen) break;
+    }
+    {   /* the splice hold after a flip: at least 5.5 ms, and asleep */
+        g_t0 = g_now = (13266LL * 600 + 580) * 1000000LL + 1234;
+        g_tsf_mode = 0;
+        g_fw_delays = 0;
+        g_flip_at = -1;
+        int frozen = 0;
+        int64_t t0 = g_now, sp0 = g_spun;
+        if (setjmp(g_fw_jail)) frozen = 1;
+        else u0_hx_present(0);
+        int64_t held = g_now - t0, sp = g_spun - sp0;
+        int pass = !frozen && held >= 5500 && held <= 5700 && sp <= 200;
+        ok &= pass;
+        printf("FLIPLINE splice hold after a flip | held %.2f ms, %.2f ms of "
+               "it spun | %s\n", held / 1000.0, sp / 1000.0,
+               pass ? "PASS" : "FAIL");
     }
     g_tsf_mode = 0;
     g_fw_test = 0;

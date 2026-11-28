@@ -60,6 +60,8 @@ void hx_ln_tally(uint32_t *late, uint32_t *late_max, uint32_t *lost)
 {
     *late = s_ln_late; *late_max = s_ln_late_max; *lost = s_ln_lost;
 }
+/* a flip and its splice hold (the present every frame ends in) */
+void hx_present(int64_t tf) { ui_present(tf); }
 #endif
 
 

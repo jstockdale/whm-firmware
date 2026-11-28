@@ -1240,8 +1240,12 @@ static int cmd_http(int argc, char **argv)
             return 1;
         }
         if (!whm_sync_http_token_new()) {
-            printf("http token: this panel uses the fleet's token (from the "
-                   "fleet key) - it changes only with the key\n");
+            bool st9;
+            if (whm_sync_secure_status(&st9))
+                printf("http token: this panel uses the fleet's token (from "
+                       "the fleet key) - it changes only with the key\n");
+            else
+                printf("http token: could not store a new token (NVS)\n");
             return 1;
         }
     }
@@ -1449,6 +1453,13 @@ static int cmd_walk(int argc, char **argv)
         }
         if (!strcmp(argv[1], "stats")) {           /* 0.74.2 */
             whm_ui_walk_seen();
+            return 0;
+        }
+        if (!strcmp(argv[1], "bench")) {           /* 0.74.2-rc4 */
+            whm_ui_walk_bench();
+            printf("walk bench: the display task times its primitives at "
+                   "its next frame - one [B] line (that frame comes ~0.1 s "
+                   "late)\n");
             return 0;
         }
         if (!strcmp(argv[1], "ride") || !strcmp(argv[1], "base")) {
@@ -1738,16 +1749,30 @@ static int cmd_sync(int argc, char **argv)
     if (strcmp(argv[1], "auto") == 0) {
         return whm_sync_auto() == ESP_OK ? 0 : 1;
     }
-    if (strcmp(argv[1], "lead") == 0 && argc >= 4 &&
+    /* STRICT (0.74.2 review #17): 'adapt <anything but off>' turned it on,
+       and 'sync lead adapt' with no word set the lead to atoi("adapt") -
+       100 ms. Only the words and numbers it says it takes. */
+    if (strcmp(argv[1], "lead") == 0 && argc >= 3 &&
         strcmp(argv[2], "adapt") == 0) {
-        bool on = strcmp(argv[3], "off") != 0;
+        bool on = argc >= 4 && strcmp(argv[3], "on") == 0;
+        if (argc != 4 || (!on && strcmp(argv[3], "off") != 0)) {
+            printf("usage: sync lead adapt on|off\n");
+            return 1;
+        }
         whm_sync_set_lead_adapt(on);
         printf("fleet lead: adaptive %s (saved)%s\n", on ? "ON" : "off",
                on ? " - the configured lead is its ceiling" : "");
         return 0;
     }
     if (strcmp(argv[1], "lead") == 0 && argc >= 3) {
-        whm_sync_set_lead_ms((uint32_t)atoi(argv[2]));
+        char *e = NULL;
+        long ms = strtol(argv[2], &e, 10);
+        if (argc != 3 || !e || *e || ms < 100 || ms > 1000) {
+            printf("usage: sync lead <ms> (100-1000) | sync lead adapt "
+                   "on|off\n");
+            return 1;
+        }
+        whm_sync_set_lead_ms((uint32_t)ms);
         printf("fleet lead set (saved; with 'sync lead adapt on' it is "
                "the ceiling)\n");
         return 0;

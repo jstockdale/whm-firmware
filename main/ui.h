@@ -117,5 +117,8 @@ void whm_ui_pattern_media(void);
 uint8_t whm_ui_strip_idx(void);
 bool whm_ui_wk_replaying(void);
 void whm_ui_walk_diag(bool on);
-void whm_ui_walk_seen(void);           /* 0.74.2: states entered */
+void whm_ui_walk_seen(void);
+/* 'walk bench' (0.74.2-rc4): the display task times the walker frame's
+   primitives once, at the head of its next frame, and prints [B] */
+void whm_ui_walk_bench(void);           /* 0.74.2: states entered */
 void whm_ui_hud(bool on);

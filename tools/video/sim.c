@@ -264,6 +264,11 @@ int hv_sendto(int u, const void *b, size_t n, uint32_t ip, uint16_t port)
     int64_t us = done > g_apu ? done : g_apu;
     g_apu = us + air((int)n, 54, 100);
     if (rnd01() < g_net.loss_u) { g_ns.lost++; return (int)n; }
+    if (g_net.drop_u_n > 0 && p[5] == g_net.drop_u_type) {
+        g_net.drop_u_n--;
+        g_ns.lost++;
+        return (int)n;
+    }
     extra_cmd = p[5] == 3 ? g_net.cmd_delay_us[v] : 0;
     push_dg(v, hv_ip(u), b, (int)n, g_apu + 30 + extra_cmd);
     return (int)n;
