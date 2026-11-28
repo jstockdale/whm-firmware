@@ -16,6 +16,9 @@
  * Roles persist in NVS; the flock self-assembles on power-up (member
  * STA rejoin rides the wifi module's own saved credentials).
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE                    /* fopencookie (rc6) */
+#endif
 #include "freertos/idf_additions.h"
 #include "sync.h"
 #include "whm_nap.h"
@@ -121,6 +124,27 @@ typedef struct __attribute__((packed)) {
     int64_t exec_at;        /* TSF deadline: everyone runs it together */
     char line[160];
 } whm_cmd_t;
+
+/* THE RESULT LINE (0.74.2-rc6; the owner, 19:32: "it worked the files
+   synced i just didn't get informed of it" - and 19:33: "please have the
+   panel send its results line to the console"). A fleet line ran on the
+   panels that took it and printed there only; the console that sent it
+   heard nothing. Now each panel that runs a line from another sends back
+   the last line it printed and the command's return code, sealed with the
+   fleet key, to the sender alone (unicast; broadcast while its address is
+   unknown); the sender prints it. A line that reboots the panel ('ota',
+   'reboot') sends it before it goes (whm_sync_fleet_result_now). */
+typedef struct __attribute__((packed)) {
+    char magic[4];
+    uint8_t ver;            /* 2 */
+    uint8_t type;           /* 19 = FLEET RESULT */
+    int16_t rc;             /* the command's return code */
+    uint32_t seq;           /* this sender's results, counted */
+    char from[16];          /* the panel that ran it */
+    char to[16];            /* the console that sent it */
+    char line[48];          /* the line, as far as it fits */
+    char out[160];          /* the last line it printed */
+} whm_fres_t;
 typedef struct __attribute__((packed)) {
     char magic[4];
     uint8_t ver;            /* 2 */
@@ -1012,6 +1036,20 @@ static int upeer_ips(uint32_t *out, int max)
     return n;
 }
 
+/* (rc6) one fresh peer's address by its name, 0 if the table has none */
+static uint32_t upeer_ip_named(const char *nm)
+{
+    int64_t now = esp_timer_get_time();
+    uint32_t ip = 0;
+    portENTER_CRITICAL(&s_up_mux);
+    for (int i = 0; i < PEER_MAX; i++)
+        if (s_up[i].name[0] && !strncasecmp(s_up[i].name, nm, 16) &&
+            now - s_up[i].last_us < WHM_SYNC_UPEER_TTL_MS * 1000LL)
+            ip = s_up[i].ip;
+    portEXIT_CRITICAL(&s_up_mux);
+    return ip;
+}
+
 /* one datagram; ENOMEM (8 static Wi-Fi TX buffers, lwIP pbufs) backs off
    and retries instead of losing it (#18) */
 #define LIVE_TX_TRIES      40
@@ -1451,6 +1489,41 @@ static void recv_task(void *arg)
             /* deadline execution: run it when everyone runs it */
             defer_line(c.line, c.exec_at, c.from, c.target[0] == 0,
                        n == 284);              /* signed: whm_sync_exec_signed */
+            continue;
+        }
+        if (rbuf[5] == 19 && (n == (int)sizeof(whm_fres_t) ||
+                              n == (int)sizeof(whm_fres_t) + 16)) {
+            /* THE RESULT LINE (rc6): a panel's answer to a line this
+               console sent - sealed; for me alone; once */
+            if (!seal_rx(rbuf, n, (int)sizeof(whm_fres_t), "fleet result"))
+                continue;
+            whm_fres_t r;
+            memcpy(&r, rbuf, sizeof(r));
+            r.from[15] = 0; r.to[15] = 0; r.line[47] = 0; r.out[159] = 0;
+            char me7[17] = "";
+            my_name(me7, sizeof(me7));
+            if (strncasecmp(r.to, me7, 16) != 0 ||
+                strncmp(r.from, me7, 16) == 0) continue;
+            EXT_RAM_BSS_ATTR static struct { char nm[16]; uint32_t seq; }
+                seen7[8];
+            static uint8_t w7;
+            bool dup7 = false;
+            for (int i = 0; i < 8; i++)
+                if (seen7[i].seq == r.seq && !strncmp(seen7[i].nm, r.from, 16))
+                    dup7 = true;
+            if (dup7) continue;
+            seen7[w7].seq = r.seq;
+            strlcpy(seen7[w7].nm, r.from, 16);
+            w7 = (uint8_t)((w7 + 1) & 7);
+            for (char *p = r.out; *p; p++)      /* print what is printable */
+                if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7e) *p = '?';
+            for (char *p = r.line; *p; p++)
+                if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7e) *p = '?';
+            whm_lts();
+            if (r.rc)
+                printf("[%s] %s -> rc %d: %s\n", r.from, r.line, (int)r.rc, r.out);
+            else
+                printf("[%s] %s -> %s\n", r.from, r.line, r.out);
             continue;
         }
         if (rbuf[5] == 9 && (n == (int)sizeof(whm_wkb_t) || n == (int)sizeof(whm_wkb_t) + 16)) {
@@ -2311,6 +2384,70 @@ bool whm_sync_exec_signed(void)
     return whm_sync_exec_ctx(NULL, 0, NULL) && s_exec_sig;
 }
 
+/* THE RESULT LINE (rc6): while a line from another panel runs here, this
+   task's stdout is a tee - every byte still goes to this console, and the
+   last line printed is kept for the answer */
+typedef struct { FILE *out; char cur[160]; size_t cn; char last[160];
+                 bool sent; char lb[160]; } fres_cap_t;
+static fres_cap_t *s_fres_cap;          /* the line running now (exec task) */
+static char s_fres_line[160];
+static uint32_t s_fres_seq;
+static ssize_t fres_write(void *ck, const char *b, size_t n)
+{
+    fres_cap_t *c = ck;
+    if (c->out) fwrite(b, 1, n, c->out);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)b[i];
+        if (ch == '\n' || ch == '\r') {
+            size_t e = c->cn;
+            while (e && c->cur[e - 1] == ' ') e--;
+            if (e) { memcpy(c->last, c->cur, e); c->last[e] = 0; }
+            c->cn = 0;
+        } else if (ch >= 0x20 && ch < 0x7f && c->cn < sizeof(c->cur) - 1) {
+            c->cur[c->cn++] = (char)ch;
+        }
+    }
+    return (ssize_t)n;
+}
+static void fres_send(const fres_cap_t *c, const char *to, const char *line,
+                      int rc)
+{
+    uint8_t b[sizeof(whm_fres_t) + 16];
+    whm_fres_t r;
+    memset(&r, 0, sizeof(r));
+    memcpy(r.magic, "WHML", 4);
+    r.ver = 2;
+    r.type = 19;
+    r.rc = (int16_t)(rc < -32768 ? -32768 : rc > 32767 ? 32767 : rc);
+    r.seq = ++s_fres_seq;
+    my_name(r.from, sizeof(r.from));
+    strlcpy(r.to, to, sizeof(r.to));
+    strlcpy(r.line, line, sizeof(r.line));
+    char tmp[160];
+    const char *o = c->last;
+    if (c->cn) {                  /* an unfinished last line is the last */
+        memcpy(tmp, c->cur, c->cn);
+        tmp[c->cn] = 0;
+        o = tmp;
+    }
+    strlcpy(r.out, o[0] ? o : "(printed nothing)", sizeof(r.out));
+    memcpy(b, &r, sizeof(r));
+    int n = seal_tx(b, (int)sizeof(r));
+    uint32_t ip = upeer_ip_named(to);
+    if (ip) tx_once(b, n, ip);
+    else tx_once(b, n, htonl(INADDR_BROADCAST));
+}
+/* a line that is about to reboot this panel sends its result first (the
+   rest of what it prints is lost with it); no-op outside a fleet line */
+void whm_sync_fleet_result_now(int rc)
+{
+    fres_cap_t *c = s_fres_cap;
+    if (!c || c->sent || xTaskGetCurrentTaskHandle() != s_fexec_task) return;
+    fflush(stdout);
+    c->sent = true;
+    fres_send(c, s_exec_origin, s_fres_line, rc);
+}
+
 static void fleet_exec_task(void *arg)
 {
     (void)arg;
@@ -2325,12 +2462,49 @@ static void fleet_exec_task(void *arg)
             whm_lts(); printf("fleet: exec '%s' (%+dms vs deadline)\n", fl,
                    (int)((nw - s_fq_last_at) / 1000));
             int frc = 0;
+            /* a line from another panel: its answer is captured (rc6) */
+            char me[17] = "";
+            my_name(me, sizeof(me));
+            bool answer = s_exec_origin[0] && strncmp(s_exec_origin, me, 16);
+            EXT_RAM_BSS_ATTR static fres_cap_t cap;
+            FILE *tee = NULL, *old = stdout;
+            if (answer) {
+                memset(&cap, 0, sizeof(cap));
+                cap.out = old;
+                tee = fopencookie(&cap, "w", (cookie_io_functions_t){
+                                  .write = fres_write });
+                if (tee) {
+                    /* line-buffered, as the console itself: an unbuffered
+                       stream puts newlib's second formatter (__sbprintf,
+                       a 1 KB frame) under every printf (stackcheck.py) */
+                    setvbuf(tee, cap.lb, _IOLBF, sizeof(cap.lb));
+                    strlcpy(s_fres_line, fl, sizeof(s_fres_line));
+                    s_fres_cap = &cap;
+                    stdout = tee;
+                }
+            }
             s_exec_on = true;
+            esp_err_t er = ESP_OK;
             if (!whm_ui_egg_line(fl))       /* fleet knock: both
                                                panels take the door
                                                at the same deadline */
-                esp_console_run(fl, &frc);
+                er = esp_console_run(fl, &frc);
             s_exec_on = false;
+            if (tee) {
+                fflush(tee);
+                stdout = old;
+                s_fres_cap = NULL;
+                fclose(tee);
+                if (er == ESP_ERR_NOT_FOUND) {
+                    snprintf(cap.last, sizeof(cap.last),
+                             "unknown command '%.100s'", fl);
+                    cap.cn = 0;
+                    frc = 127;
+                } else if (er != ESP_OK) {
+                    frc = frc ? frc : 2;
+                }
+                if (!cap.sent) fres_send(&cap, s_exec_origin, fl, frc);
+            }
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }

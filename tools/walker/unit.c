@@ -270,6 +270,90 @@ void hx_ground_fuzz(int64_t a0, int nwin, uint32_t seed, hx_ground_t *o)
 }
 #endif
 
+#if WK_V3
+/* THE CURTAIN (0.74.2-rc6; the owner, 18:46: "hiding the reset by having
+   him walk off screen is completely acceptable"). ONE panel's real sim
+   through whole windows; the driver renders the frames that matter - the
+   window's first (the respawn) and last (the turn), and its middle - with
+   him and without him, and counts the pixels that are his. Here: each
+   window's steps, and when anything of him could be on the glass (the
+   renderer's own reach: the sprite 6 px past a strip, the ride's trail
+   24, any ritual's props). */
+typedef struct {
+    int64_t t_open, t_mid, t_last, t_end;   /* frames; the window's end */
+    uint32_t win, exit_step, first_on, last_on;
+    int held, exit_seen;
+    uint8_t st_exit, st_end;
+} hx_cur_t;
+static int hx_on_stage(void)
+{
+    if (s_wk.st == WK_SETUP || s_wk.st == WK_SIT || s_wk.st == WK_PACK ||
+        s_wk.st == WK_FIREB || s_wk.st == WK_FIRES || s_wk.st == WK_FIRED ||
+        s_wk.st == WK_HAMS || s_wk.st == WK_HAMI || s_wk.st == WK_HAMD)
+        return 1;                             /* props: count them on */
+    int wl = (int)lroundf(s_wk.x) - (int)lroundf((float)s_cam_acc);
+    int gl = 64 * (int)s_w_n, reach = s_wk.st == WK_RIDE ? 24 : 6;
+    return wl >= -reach && wl <= gl + reach;
+}
+/* the window that holds TSF t: respawned, at its first frame */
+void hx_cur_open(int64_t t, hx_cur_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    hx_census_clock(t);
+    pat_walker(t);
+    o->t_open = t;
+    o->win = wk_last_counter(s_wk_anchor) + 1u;
+    o->t_end = wk_window_end(s_wk_anchor);
+    o->held = o->t_end > (s_wk_anchor + 1) * WK_ANCHOR_US;
+    o->t_mid = s_wk_anchor * WK_ANCHOR_US + (int64_t)(o->win / 2) * WK_TICK_US + 1000;
+    o->t_last = s_wk_anchor * WK_ANCHOR_US + (int64_t)o->win * WK_TICK_US + 1000;
+    o->first_on = o->last_on = UINT32_MAX;
+    if (hx_on_stage()) o->first_on = o->last_on = 0;
+}
+/* step on to 'to' (the window's own counter; at most its end) */
+void hx_cur_run(uint32_t to, hx_cur_t *o)
+{
+    if (to > o->win) to = o->win;
+    while (s_wk_steps < to) {
+        int64_t ts = s_wk_anchor * WK_ANCHOR_US +
+                     (int64_t)(s_wk_steps + 1) * WK_TICK_US;
+        hx_census_clock(ts);
+#ifdef WK_EXIT_PAD_STEPS                /* a tree with the curtain (rc6) */
+        if (!o->exit_seen && wk_curtain(ts, s_w_n) == WK_CUR_EXIT) {
+            o->exit_seen = 1;
+            o->exit_step = s_wk_steps;
+            o->st_exit = s_wk.st;
+        }
+#endif
+        wk_advance_one(ts, s_w_n);
+        s_wk_steps++;
+        if (hx_on_stage()) {
+            o->last_on = s_wk_steps;
+            if (o->first_on == UINT32_MAX) o->first_on = s_wk_steps;
+        }
+    }
+    o->st_end = s_wk.st;
+}
+/* the frame at t on strip idx - with him, or with him nowhere (away: his
+   pose, his props and his ripple gone for this one frame; called in a
+   throwaway child) */
+void hx_render_strip(int idx, int64_t t, int away)
+{
+    __typeof__(s_wk) keep = s_wk;
+    int64_t rk = s_wk_ripple_ts;
+    s_w_idx = (uint8_t)idx;
+    if (away) {
+        s_wk.x = -100000.0f;
+        s_wk.st = WK_WALK;
+        s_wk_ripple_ts = 0;
+    }
+    hx_census_clock(t);
+    pat_walker(t);
+    s_wk = keep;
+    s_wk_ripple_ts = rk;
+}
+#endif
+
 /* THE PARALLAX AT THE TURN (0.74.2-rc5): the layers drawn against the
    camera - the sky (sun, moon, stars, clouds, comets), the wonders, the
    trees, the birds - for the camera at 'cam' px into window 'anchor', at

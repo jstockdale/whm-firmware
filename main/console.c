@@ -633,6 +633,8 @@ static int cmd_reboot(int argc, char **argv)
     (void)argc; (void)argv;
     printf("rebooting...\n");
     fflush(stdout);
+    whm_sync_fleet_result_now(0);   /* (rc6) the sender hears it first */
+    vTaskDelay(pdMS_TO_TICKS(100)); /* ...on the air before the restart */
     esp_restart();
     return 0;   /* unreached */
 }

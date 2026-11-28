@@ -66,7 +66,8 @@ for lib in (libc, libm):
 # libc calls each panel makes on its own simulated clock, card and network
 FORCE = {"printf", "puts", "putchar", "fopen", "fseek", "fread", "stat", "mkdir",
          "opendir", "rename", "unlink", "gettimeofday", "settimeofday", "time",
-         "socket", "bind", "setsockopt", "sendto", "recvfrom", "getpeername"}
+         "socket", "bind", "setsockopt", "sendto", "recvfrom", "getpeername",
+         "stdout"}   # rc6: the panel's own stdout (a fleet line tees it)
 ren, undef = [], []
 for l in nm:
     p = l.split()

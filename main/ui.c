@@ -479,6 +479,13 @@ static void wk_sprite(int lx, int y, int64_t t);
 #define WK_CAM_PX    ((double)WK_CAM_SPD * (double)WK_TICK_US / 1e6)
 #define WK_GROUND    57
 #define WK_REACH     21
+/* THE CURTAIN (0.74.2-rc6): see wk_curtain() */
+#define WK_EXIT_PAD_STEPS 150         /* the way off: falls, long jumps */
+#define WK_WIND_US   10000000LL       /* the wind-down before the exit */
+#define WK_OFFSTAGE  10.0f            /* px past the glass: none of him
+                                         drawn (the sprite reaches 6) */
+#define WK_EXIT_HYST 24.0f
+enum { WK_CUR_NONE, WK_CUR_WIND, WK_CUR_EXIT };
 
 /* ---- MATRIX MODE - the owner's easter egg. Undocumented by law:
    never in README, never in help. Trigger + exit live in
@@ -1238,11 +1245,15 @@ static void wk_respawn(int64_t t, uint8_t n)
     s_fire_x = 0.0f;
     s_fire_done = false;
     s_ham_ax = s_ham_bx = 0.0f;
-    s_wk.x = wk_cam(t) + (float)n * 32.0f - 16.0f;
+    /* THE WINGS (rc6, THE CURTAIN): stage left, 12 px off the glass -
+       the turn happens with him offstage, and he walks on (strip 0 owns
+       him there by the Edge Law, as the Cold Open crowns it). Until rc6:
+       cam + n*32 - 16, in plain sight, facing left */
+    s_wk.x = wk_cam(t) - 12.0f;
     s_wk.y = WK_GROUND;
     s_wk.vy = 0;
     s_wk.vx = 0;
-    s_wk.dir = -1;
+    s_wk.dir = 1;
     s_wk.st = WK_WALK;
     s_wk.phase = 0;
     s_wk.timer = 0;
@@ -1638,6 +1649,7 @@ static void wk_world_send(void)
 }
 
 static void wk_show_eval(int64_t ts);         /* with the shows */
+static int wk_curtain(int64_t ts, uint8_t n);  /* THE CURTAIN (rc6) */
 /* the canonical input order: act, the argument's bits, the stamp */
 static bool wk_in_less(int i, int j)
 {
@@ -1648,6 +1660,41 @@ static bool wk_in_less(int i, int j)
     memcpy(&aj, &fj, 4);
     if (ai != aj) return ai < aj;
     return s_wki[i].stamp < s_wki[j].stamp;
+}
+
+/* THE CURTAIN: the way off - the edge he faces, unless the other one is
+   nearer by WK_EXIT_HYST (decided at each step from where he is, and once
+   he heads for the nearer edge it only gets nearer: it holds). sx: where
+   he is on the glass (px from its left edge), gl: the glass's width */
+static bool wk_exit_turn(float sx, float gl)
+{
+    float fwd = s_wk.dir > 0 ? gl + WK_OFFSTAGE - sx : sx + WK_OFFSTAGE;
+    float back = s_wk.dir > 0 ? sx + WK_OFFSTAGE : gl + WK_OFFSTAGE - sx;
+    return fwd > 0.0f && back + WK_EXIT_HYST < fwd;
+}
+/* THE STAGE (rc6): his walk when the stage is the point - off it as the
+   curtain falls (exit), or on from the wings (any time he is off the
+   glass: a respawn, a jump or a canopy that carried him off). A walk and
+   the world's rules - nothing else is decided here */
+static void wk_stage_walk(float sx, float gl, bool exit)
+{
+    if (exit) {
+        if (wk_exit_turn(sx, gl)) s_wk.dir = (int8_t)-s_wk.dir;
+        s_wk.spd = 0.75f;                 /* a brisk exit */
+    } else {
+        s_wk.dir = sx < 0.0f ? 1 : -1;    /* on, from the wings */
+    }
+    s_wk.x += (float)s_wk.dir * s_wk.spd;
+    s_wk.phase++;
+    if (s_wk.turn_cd) s_wk.turn_cd--;
+    int fy = (int)lroundf(s_wk.y);
+    if (fy >= WK_GROUND && wk_in_open_gap(s_wk.x + (float)s_wk.dir * 2.0f)) {
+        s_wk.st = WK_CROUCH;              /* the long jump, as ever */
+        s_wk.timer = 8;
+    } else if (!wk_support(s_wk.x, fy)) {
+        s_wk.st = WK_FALL;
+        s_wk.vy = 0;
+    }
 }
 
 static void wk_step(int64_t t, uint8_t n)
@@ -1743,6 +1790,7 @@ static void wk_step(int64_t t, uint8_t n)
         s_wkc.jump = 0;
     }
     wk_show_eval(t);             /* the show takes the world (FS-8) */
+    const int cur = wk_curtain(t, n);        /* THE CURTAIN (rc6) */
     /* STEP-TIME GENERATOR (doctrine 13): reward marks are a pure
        function of the trajectory - one mark per chunk ENTRY, inside
        the step, so a late entrant's replay produces the identical
@@ -1818,6 +1866,16 @@ static void wk_step(int64_t t, uint8_t n)
                                             him: consumed */
             break;
         }
+        {   /* THE CURTAIN AND THE WINGS (rc6): off the glass as the window
+               ends; on from the wings when off it at any other time */
+            float sx = s_wk.x - wk_cam(t), gl = (float)n * 64.0f;
+            if (cur == WK_CUR_EXIT || sx < 0.0f || sx > gl) {
+                wk_stage_walk(sx, gl, cur == WK_CUR_EXIT);
+                break;
+            }
+        }
+        /* the wind-down (rc6): a stroll - nothing new begins */
+        const bool fresh_ok = cur == WK_CUR_NONE;
         s_wk.x += (float)s_wk.dir * s_wk.spd;
         s_wk.phase++;
         if (s_wk.turn_cd) s_wk.turn_cd--;
@@ -1833,7 +1891,7 @@ static void wk_step(int64_t t, uint8_t n)
         const wlad_t *ld = wk_ladder_at(s_wk.x, fy, true);
         const wsli_t *sl = wk_slide_at(s_wk.x, fy);
         uint32_t r = wk_rnd(0xA1u);
-        if (sl && (r % 100) <
+        if (sl && fresh_ok && (r % 100) <
             (uint32_t)(wk_reward_fun(0x20000000 ^ sl->x) * 45.0f)) {
             wk_mark(0x20000000 ^ sl->x);
             s_wk.st = WK_SLIDE;
@@ -1841,8 +1899,9 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.tgt = (float)sl->ybot;
             break;
         }
-        bool up_ask = (s_wk_egg & 2) != 0;  /* 'walk base': up we go */
-        if (lu && (up_ask || (r % 100) <
+        /* 'walk base': up we go (in the wind-down the ask waits) */
+        bool up_ask = (s_wk_egg & 2) != 0 && fresh_ok;
+        if (lu && fresh_ok && (up_ask || (r % 100) <
             (uint32_t)(wk_reward_fun(0x40000000 ^ lu->x) * 60.0f))) {
             wk_mark(0x40000000 ^ lu->x);
             s_wk.st = WK_LADDER;
@@ -1850,7 +1909,7 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.fresh = 1;
             break;
         }
-        if (ld && !up_ask && (r % 100) <
+        if (ld && fresh_ok && !up_ask && (r % 100) <
             (uint32_t)(wk_reward_fun(0x40000000 ^ ld->x) * 30.0f)) {
             wk_mark(0x40000000 ^ ld->x);
             s_wk.st = WK_LADDER;
@@ -1858,7 +1917,7 @@ static void wk_step(int64_t t, uint8_t n)
             break;
         }
         int32_t id = wk_cid(s_wk.x);
-        for (int d = -1; d <= 1 && s_wk.st == WK_WALK; d++) {
+        for (int d = -1; d <= 1 && s_wk.st == WK_WALK && fresh_ok; d++) {
             const wchunk_t *c = wk_chunk(id + d);
             for (int k = 0; k < c->np; k++) {
                 float edge = s_wk.dir > 0
@@ -1908,7 +1967,7 @@ static void wk_step(int64_t t, uint8_t n)
                 s_wk.vy = -1.5f;
                 s_wk.vx = (float)s_wk.dir *
                           ((float)hg + 2.0f) / 15.0f;
-            } else if (fy <= WK_GROUND - 26 &&
+            } else if (fresh_ok && fy <= WK_GROUND - 26 &&
                        wk_base_clear(s_wk.x, fy, s_wk.dir) &&
                        (up_ask || (wk_base_top(fy) &&
                                    (wk_rnd(0xD1u) % 10) == 0))) {
@@ -1944,7 +2003,7 @@ static void wk_step(int64_t t, uint8_t n)
         if (fabsf(off) > 60.0f && away && !s_wk.turn_cd) {
             s_wk.dir = off > 0 ? -1 : 1;   /* leash, once, latched */
             s_wk.turn_cd = 50;
-        } else if (fy >= WK_GROUND &&
+        } else if (fresh_ok && fy >= WK_GROUND &&
                    ((s_wk_egg & 1) ||
                     (!s_wk.turn_cd && !s_wk_pure && r % 2400 == 41 &&
                      wk_synth_at(t) > 0.5f))) {
@@ -1958,14 +2017,14 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.phase = 0;
             s_wk.vx = (float)s_wk.dir * 0.3f;
             s_wk.vy = 0;
-        } else if (fy >= WK_GROUND && !s_wk.turn_cd &&
+        } else if (fresh_ok && fy >= WK_GROUND && !s_wk.turn_cd &&
                    r % 2600 == 3) {        /* the camping ritual */
             s_wk.tgt = center + 26.0f;
             s_wk.dir = s_wk.x < s_wk.tgt ? 1 : -1;
             if (!s_wk_pure)
                 s_wk.st = WK_GOCHAIR;
             s_wk.turn_cd = 90;
-        } else if (fy >= WK_GROUND && !s_wk.turn_cd &&
+        } else if (fresh_ok && fy >= WK_GROUND && !s_wk.turn_cd &&
                    wk_daylight_at(t) < 0.12f && !s_fire_done &&
                    r % 2200 == 7) {        /* Robin's campfire */
             float fx9 = s_wk.x + 14.0f;
@@ -1978,7 +2037,7 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.dir = s_wk.x < fx9 ? 1 : -1;
             if (!s_wk_pure) s_wk.st = WK_GOFIRE;
             s_wk.turn_cd = 90;
-        } else if (fy >= WK_GROUND && !s_wk.turn_cd &&
+        } else if (fresh_ok && fy >= WK_GROUND && !s_wk.turn_cd &&
                    r % 3400 == 11 &&
                    wk_ham_pick(s_wk.x, &s_ham_ax,
                                &s_ham_bx)) {   /* Robin's hammock */
@@ -1986,7 +2045,7 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.dir = s_wk.x < s_wk.tgt ? 1 : -1;
             if (!s_wk_pure) s_wk.st = WK_GOHAM;
             s_wk.turn_cd = 90;
-        } else if (fy >= WK_GROUND && !s_wk.turn_cd &&
+        } else if (fresh_ok && fy >= WK_GROUND && !s_wk.turn_cd &&
                    off < -8.0f && r % 3800 == 5) {
             s_wk.st = WK_SHIMMY;           /* bezel-wrap ritual */
             s_wk.dir = -1;
@@ -2096,6 +2155,7 @@ static void wk_step(int64_t t, uint8_t n)
         }
         break;
     case WK_GOCHAIR:
+        if (cur) { s_wk.st = WK_WALK; break; }   /* the curtain (rc6) */
         s_wk.x += (float)s_wk.dir * 0.65f;
         s_wk.phase++;
         if (!wk_support(s_wk.x, (int)lroundf(s_wk.y))) {
@@ -2113,6 +2173,7 @@ static void wk_step(int64_t t, uint8_t n)
         }
         break;
     case WK_SETUP:
+        if (cur) { s_wk.st = WK_PACK; s_wk.timer = 8; break; }   /* (rc6) */
         if (s_wk.timer) s_wk.timer--;
         else {
             s_wk.st = WK_SIT;
@@ -2123,6 +2184,7 @@ static void wk_step(int64_t t, uint8_t n)
         break;
     case WK_SIT:
         if (s_fw_hold) break;                 /* the show must go on */
+        if (cur) { s_wk.st = WK_PACK; s_wk.timer = 8; break; }   /* (rc6) */
         {   /* PACK UP BEFORE THE VIEW LEAVES HIM (owner): as the
                world scrolls he drifts toward the trailing edge -
                stand and pack while still on screen. Pure
@@ -2143,6 +2205,7 @@ static void wk_step(int64_t t, uint8_t n)
                s_wk.phase = 0; }        /* parasol stowed */
         break;
     case WK_GOFIRE:
+        if (cur) { s_wk.st = WK_WALK; break; }   /* the curtain (rc6) */
         s_wk.x += (float)s_wk.dir * 0.65f;
         s_wk.phase++;
         if (!wk_support(s_wk.x, (int)lroundf(s_wk.y))) {
@@ -2171,6 +2234,7 @@ static void wk_step(int64_t t, uint8_t n)
         break; }
     case WK_FIRES:
         if (s_fw_hold) break;
+        if (cur) { s_wk.st = WK_FIRED; s_wk.timer = 90; break; } /* (rc6) */
         {   /* douse BEFORE the view leaves him - sacred */
             float sx9 = s_wk.x - wk_cam(t);
             if (sx9 < 10.0f) { s_wk.st = WK_FIRED;
@@ -2185,6 +2249,7 @@ static void wk_step(int64_t t, uint8_t n)
                s_fire_done = true; s_wk.phase = 0; }
         break;
     case WK_GOHAM:
+        if (cur) { s_wk.st = WK_WALK; break; }   /* the curtain (rc6) */
         s_wk.x += (float)s_wk.dir * 0.65f;
         s_wk.phase++;
         if (!wk_support(s_wk.x, (int)lroundf(s_wk.y))) {
@@ -2213,6 +2278,10 @@ static void wk_step(int64_t t, uint8_t n)
         break; }
     case WK_HAMI:
         if (s_fw_hold) break;
+        if (cur) {                                               /* (rc6) */
+            s_wk.st = WK_HAMD; s_wk.timer = 75; s_wk.y = (float)WK_GROUND;
+            break;
+        }
         {   float sx9 = s_wk.x - wk_cam(t);
             if (sx9 < 12.0f) { s_wk.st = WK_HAMD;
                 s_wk.timer = 75; s_wk.y = (float)WK_GROUND;
@@ -2322,6 +2391,7 @@ static void wk_step(int64_t t, uint8_t n)
         }
         break;
     case WK_IDLE:
+        if (cur == WK_CUR_EXIT) { s_wk.st = WK_WALK; s_wk.timer = 0; break; }
         if (s_wk.timer) {
             s_wk.timer--;
             if (s_wk.timer % 30 == 0) s_wk.dir = -s_wk.dir;
@@ -2352,8 +2422,14 @@ static void wk_step(int64_t t, uint8_t n)
             s_wk.vy = -1.6f;                     /* the jump */
         }
         float off3 = s_wk.x - center;
-        if ((off3 > 56.0f && s_wk.dir > 0) ||
-            (off3 < -56.0f && s_wk.dir < 0)) {
+        if (cur == WK_CUR_EXIT) {                /* the curtain (rc6): he */
+            if (wk_exit_turn(s_wk.x - wk_cam(t),  /* rides off, the nearer */
+                             (float)n * 64.0f)) { /* way, and not back     */
+                s_wk.dir = (int8_t)-s_wk.dir;
+                v *= 0.35f;
+            }
+        } else if ((off3 > 56.0f && s_wk.dir > 0) ||
+                   (off3 < -56.0f && s_wk.dir < 0)) {
             s_wk.dir = (int8_t)-s_wk.dir;        /* the turn */
             v *= 0.35f;
         }
@@ -3282,24 +3358,93 @@ static bool wk_show_at(int64_t ts, wk_sched_t *o)
 }
 
 /* THE HELD WINDOW: a show that starts in window a and outlasts it holds
-   the window open to the first natural turn after the show (any task) */
-static int64_t wk_show_hold(int64_t a)
+   the window open to the first natural turn after the show - since rc6
+   (THE CURTAIN) the first one at least WK_HOLD_PAD_US after it, so the
+   walker the show hands back always has the curtain's time to walk off;
+   a show ending that close before a turn holds the window past it too.
+   Pure f(a, the sky clock, the test show) */
+#define WK_HOLD_PAD_US 30000000LL
+static int64_t wk_hold_of(int64_t a, int64_t off, int tz, int64_t ts0,
+                          int64_t ts1)
 {
     int64_t w0 = a * WK_ANCHOR_US, w1 = w0 + WK_ANCHOR_US, end = 0;
+    wk_sched_t sh;
+    if (wks_wall_from(w0, off, tz, &sh) &&
+        (sh.start >= w0 || wks_wall_from(sh.end, off, tz, &sh)) &&
+        sh.start >= w0 && sh.start < w1 && sh.end + WK_HOLD_PAD_US > w1)
+        end = sh.end;
+    if (ts0 >= w0 && ts0 < w1 && ts1 + WK_HOLD_PAD_US > w1 && ts1 > end)
+        end = ts1;
+    if (!end) return 0;
+    end += WK_HOLD_PAD_US;
+    return ((end + WK_ANCHOR_US - 1) / WK_ANCHOR_US) * WK_ANCHOR_US;
+}
+static int64_t wk_show_hold(int64_t a)        /* any task: the shared sky */
+{
     portENTER_CRITICAL(&s_sky_mux);
     int64_t off = s_sky_off_s;
     int tz = s_sky_tz == INT16_MIN ? s_sky_own_ui : s_sky_tz;
     int64_t ts0 = s_show_test.kind ? s_show_test.start : 0;
     int64_t ts1 = s_show_test.end;
     portEXIT_CRITICAL(&s_sky_mux);
-    wk_sched_t sh;
-    if (wks_wall_from(w0, off, tz, &sh) &&
-        (sh.start >= w0 || wks_wall_from(sh.end, off, tz, &sh)) &&
-        sh.start >= w0 && sh.start < w1 && sh.end > w1)
-        end = sh.end;
-    if (ts0 >= w0 && ts0 < w1 && ts1 > w1 && ts1 > end) end = ts1;
-    if (!end) return 0;
-    return ((end + WK_ANCHOR_US - 1) / WK_ANCHOR_US) * WK_ANCHOR_US;
+    return wk_hold_of(a, off, tz, ts0, ts1);
+}
+
+/* THE CURTAIN (0.74.2-rc6; the owner, 18:46: "hiding the reset by having
+   him walk off screen is completely acceptable"). Every window turn
+   respawns the walker from scratch - the Cold Open, which lets any panel
+   rebuild any window from its anchor alone - and until rc6 he jumped to
+   the spawn in plain sight (the parallax at the turn: rc5). Now the turn
+   happens with him offstage:
+   - WK_CUR_WIND, the window's last stretch: nothing new begins - no
+     ritual, ride, door, shimmy, ladder, slide or climb - and a ritual he
+     is in wraps up through its own ending (the chair packed, the fire
+     doused, the hammock down);
+   - WK_CUR_EXIT, from half the glass's walk plus a pad before the end: he
+     walks off the nearest edge of the glass (the way he faces unless the
+     other edge is nearer by WK_EXIT_HYST) and keeps going, by the world's
+     rules only - an open gap's lip is the long jump, nothing underfoot a
+     fall;
+   - the turn, offstage; the new window respawns him in the wings, stage
+     left, and he walks on (wk_stage_walk).
+   Pure f(step, anchor, the sky clock): every panel, replay and rebuild
+   decides the same - no field was added to the world. Exempt: a show (it
+   holds the window past the turn and leaves the curtain its time after,
+   wk_hold_of) and a user-driven walker (USER mode: the user has him). */
+static int64_t wk_exit_us(uint8_t n)  /* half the glass at a walk + pad */
+{
+    int64_t steps = ((int64_t)n * 32 + 10) * 10 / 7 + WK_EXIT_PAD_STEPS;
+    int64_t us = steps * WK_TICK_US;
+    return us < 20000000LL ? us : 20000000LL;   /* 8 panels: 17.5 s */
+}
+/* the end of the sim's window, on the render task's sky copies (the sim
+   reads only those); kept per window and clock - the curtain asks every
+   step of a window's last stretch, and of a held window's whole tail */
+static int64_t wk_end_ui(int64_t a)
+{
+    static int64_t m_a = INT64_MIN, m_off, m_t0, m_t1, m_end;
+    static int m_tz;
+    int tz = s_sky_tz_ui == INT16_MIN ? s_sky_own_ui : s_sky_tz_ui;
+    int64_t off = s_sky_off_ui;
+    int64_t t0 = s_show_test.kind ? s_show_test.start : 0;
+    int64_t t1 = s_show_test.end;
+    if (a != m_a || off != m_off || tz != m_tz || t0 != m_t0 || t1 != m_t1) {
+        int64_t e = (a + 1) * WK_ANCHOR_US, h = wk_hold_of(a, off, tz, t0, t1);
+        m_end = h > e ? h : e;
+        m_a = a; m_off = off; m_tz = tz; m_t0 = t0; m_t1 = t1;
+    }
+    return m_end;
+}
+static int wk_curtain(int64_t ts, uint8_t n)
+{
+    if (s_wkc.mode == 1 || s_wks.kind || s_fw_hold || s_wk_anchor < 0)
+        return WK_CUR_NONE;
+    int64_t ex = wk_exit_us(n), wind = ex + WK_WIND_US;
+    if (ts + wind < (s_wk_anchor + 1) * WK_ANCHOR_US)
+        return WK_CUR_NONE;           /* no window ends before its turn */
+    int64_t end = wk_end_ui(s_wk_anchor);
+    if (ts + wind < end) return WK_CUR_NONE;
+    return ts + ex >= end ? WK_CUR_EXIT : WK_CUR_WIND;
 }
 
 static int32_t wks_ms(int64_t t)        /* ms into the running show at t */

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE                  /* fopencookie (rc6) */
 /* The REAL main/sync.c, unmodified, plus accessors (see vx_media.c). Its
  * tasks (rx, fleet_exec, announce) run as the harness's coroutines. */
 #include "sync.c"

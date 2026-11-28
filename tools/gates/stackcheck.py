@@ -112,7 +112,9 @@ EXTRA = {   # function-pointer edges, from the sources
 # stdout (whm_defer.c), the SSH session's channel (wh_ssh.c - an exec'd or
 # shell line's stdout and stderr). Every other task writes the console VFS.
 WRITERS = {"whm_ui_task": ["dq_write"],
-           "ssh_task": ["ssh_cookie_write_raw", "ssh_cookie_write"]}
+           "ssh_task": ["ssh_cookie_write_raw", "ssh_cookie_write"],
+           # rc6: a fleet line from another panel runs with stdout teed
+           "fleet_exec_task": ["fres_write"]}
 DEAD = {"__assert_func", "abort", "esp_system_abort", "panic_abort",
         "esp_panic_handler", "__stack_chk_fail", "_esp_error_check_failed",
         # newlib's UNBUFFERED-stream printf (a 2nd formatter on the stack).

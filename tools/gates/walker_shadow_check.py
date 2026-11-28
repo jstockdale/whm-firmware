@@ -31,6 +31,11 @@ PURE_LOCAL_STATICS = {        # "func:name"
     # 0.74.2-rc5: the wall clock's last answer - c_tm is gmtime_r(c_loc),
     # handed out only when asked for c_loc again: a memo of a pure function
     "wk_wall_tm:c_loc", "wk_wall_tm:c_tm",
+    # 0.74.2-rc6 (THE CURTAIN): the window's end for (anchor, sky clock,
+    # test show) - m_end is wk_hold_of() of the keys it is kept with, and
+    # handed out only when asked for the same keys: a memo of a pure function
+    "wk_end_ui:m_a", "wk_end_ui:m_off", "wk_end_ui:m_t0", "wk_end_ui:m_t1",
+    "wk_end_ui:m_end", "wk_end_ui:m_tz",
 }
 # calls outside ui.c that write nothing the sim or the fleet can see
 # (libm, reads of a clock, memset through a pointer into a PURE cache);

@@ -33,6 +33,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1203,6 +1204,146 @@ static int ground_test(void)
 }
 #endif
 
+#if WK_V3
+/* THE CURTAIN (0.74.2-rc6; the owner, 18:46: "hiding the reset by having
+   him walk off screen is completely acceptable"). Every 10-minute turn
+   respawns the walker from scratch; until rc6 he jumped to the spawn in
+   plain sight. One panel's real sim, window after window, glass 1 to 8
+   panels wide, by day, at night (the fire, the hammock), under the synth
+   sky (the ride), across the nightly show (a turn inside it, a show ending
+   8 s before a turn) and New Year's. At each window's LAST frame (the
+   turn) and FIRST frame (the respawn), every strip is drawn with him and
+   with him nowhere: not one pixel may be his. At its middle he must be
+   seen (the check sees him when he is there). He must be back on the
+   glass within 5 s of the turn. rc5: seen at every turn. */
+typedef struct {
+    int64_t t_open, t_mid, t_last, t_end;
+    uint32_t win, exit_step, first_on, last_on;
+    int held, exit_seen;
+    uint8_t st_exit, st_end;
+} hcur_t;
+extern void u0_hx_cur_open(int64_t, hcur_t *);
+extern void u0_hx_cur_run(uint32_t, hcur_t *);
+extern void u0_hx_render_strip(int, int64_t, int);
+static int his_px(int n, int64_t t)   /* his pixels on the glass at t */
+{
+    int pfd[2];
+    if (pipe(pfd) != 0) { perror("pipe"); exit(2); }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); exit(2); }
+    if (pid == 0) {
+        static uint8_t keep[64][64][3];
+        int tot = 0;
+        close(pfd[0]);
+        g_unit = 0;
+        for (int idx = 0; idx < n; idx++) {
+            fb_sentinel(0);
+            u0_hx_render_strip(idx, t, 0);
+            if (g_direct) pl_settle(0);
+            memcpy(keep, g_fb[0], sizeof(keep));
+            fb_sentinel(0);
+            u0_hx_render_strip(idx, t, 1);
+            if (g_direct) pl_settle(0);
+            int fx = 0, fy = 0;
+            tot += fb_diff(g_fb[0], keep, &fx, &fy);
+        }
+        if (write(pfd[1], &tot, sizeof(tot)) != (ssize_t)sizeof(tot)) _exit(3);
+        _exit(0);
+    }
+    close(pfd[1]);
+    int tot = -1;
+    if (read(pfd[0], &tot, sizeof(tot)) != (ssize_t)sizeof(tot)) tot = -1;
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fprintf(stderr, "curtain render failed\n"); exit(2); }
+    return tot;
+}
+typedef struct { const char *what; int n; int64_t a0; int64_t wall0_s; int nwin; } ccase_t;
+static int curtain_one(const ccase_t *c)
+{
+    g_census = 1;
+    g_t0 = g_now = c->a0 * 600LL * 1000000LL;
+    g_wall0 = (DAY0 + c->wall0_s) * 1000000LL;
+    u0_hx_setup(0, c->n);
+    int seen_end = 0, seen_open = 0, seen_mid = 0, late_in = 0, held = 0, wins = 0;
+    long empty_sum = 0, empty_min = LONG_MAX, empty_max = 0, in_max = 0;
+    int worst_end_px = 0, first_bad = -1;
+    char bad_what[96] = "";
+    int64_t t = g_t0 + 1000;
+    for (int w = 0; w < c->nwin; w++) {
+        hcur_t o;
+        u0_hx_cur_open(t, &o);
+        int po = his_px(c->n, o.t_open);
+        u0_hx_cur_run(o.win / 2, &o);
+        int pm = his_px(c->n, o.t_mid);
+        u0_hx_cur_run(o.win, &o);
+        int pe = his_px(c->n, o.t_last);
+        wins++;
+        held += o.held;
+        if (po) seen_open++;
+        if (pm) seen_mid++;
+        if (pe) {
+            seen_end++;
+            if (pe > worst_end_px) worst_end_px = pe;
+            if (first_bad < 0) {
+                first_bad = w;
+                snprintf(bad_what, sizeof(bad_what), "window %d: %d px at the turn, "
+                         "in state %d (the exit began in state %d)", w, pe, o.st_end,
+                         o.exit_seen ? o.st_exit : -1);
+            }
+        }
+        long in_steps = o.first_on == UINT32_MAX ? 99999 : (long)o.first_on;
+        if (in_steps > 150) late_in++;
+        if (in_steps > in_max) in_max = in_steps;
+        if (o.last_on != UINT32_MAX) {
+            long e = (long)o.win - (long)o.last_on;
+            empty_sum += e;
+            if (e < empty_min) empty_min = e;
+            if (e > empty_max) empty_max = e;
+        }
+        t = o.t_end + 1000;
+    }
+    int pass = seen_end == 0 && seen_open == 0 && late_in == 0 &&
+               seen_mid * 10 >= wins * 8;
+    printf("CURTAIN %-34s | %2d panels, %3d windows (%d held by a show) | at the turn: seen "
+           "in %d (worst %d px) | at the respawn: seen in %d | on again within %.1f s "
+           "(late %d) | the stage empty before the turn %.1f-%.1f s (mean %.1f) | "
+           "seen mid-window in %d | %s\n", c->what, c->n, wins, held, seen_end,
+           worst_end_px, seen_open, in_max * 0.033, late_in,
+           empty_min == LONG_MAX ? 0.0 : empty_min * 0.033, empty_max * 0.033,
+           wins ? empty_sum * 0.033 / wins : 0.0, seen_mid, pass ? "PASS" : "FAIL");
+    if (first_bad >= 0) printf("  first seen at a turn: %s\n", bad_what);
+    return pass;
+}
+static int curtain_test(void)
+{
+    /* the turn at 23:59:50 (the nightly inside a turn), at 00:00:37 (the
+       nightly ends 8 s before one); New Year's from Dec 31, 23:30 */
+    static const ccase_t cs[] = {
+        { "day, 09:40",                 2, 13266, 9 * 3600 + 40 * 60, 24 },
+        { "dusk into night, 19:40",     3, 13266, 19 * 3600 + 40 * 60, 24 },
+        { "the synth sky, 02:40",       1, 13266, 2 * 3600 + 40 * 60, 24 },
+        { "a turn inside the nightly",  4, 13266, 22 * 3600 + 29 * 60 + 50, 12 },
+        { "the nightly ends 8 s before", 2, 13266, 23 * 3600 + 10 * 60 + 37, 12 },
+        { "eight panels, 21:00",        8, 13266, 21 * 3600, 12 },
+        { "New Year's, Dec 31 23:30",   3, 13266, 33LL * 86400 + 23 * 3600 + 30 * 60, 8 },
+    };
+    int ok = 1;
+    for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) { int k = curtain_one(&cs[i]); fflush(stdout); _exit(k ? 0 : 1); }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0;
+    }
+    printf("CURTAIN: %s\n", ok ? "HE IS OFFSTAGE AT EVERY TURN" : "SEEN AT A TURN");
+    return ok;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     double secs = argc > 1 ? atof(argv[1]) : 400.0;
@@ -1336,6 +1477,13 @@ int main(int argc, char **argv)
     if (!only || !strcmp(only, "GROUND")) {
         pid_t pid = fork();
         if (pid == 0) { int k = ground_test(); fflush(stdout); _exit(k ? 0 : 1); }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;
+    }
+    if (!only || !strcmp(only, "CURTAIN")) {
+        pid_t pid = fork();
+        if (pid == 0) { int k = curtain_test(); fflush(stdout); _exit(k ? 0 : 1); }
         int st = 0;
         waitpid(pid, &st, 0);
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) nbad++;

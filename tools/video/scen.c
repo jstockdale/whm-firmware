@@ -1825,7 +1825,30 @@ static void s_media_pull(void)
         if (getenv("HV_DEBUG")) printf("    %s's log:\n%s\n", k_names[u], sim_log(u));
         CHECK(rc == 0 && same == 5, "%s: all five files on %s, byte for byte (%d of 5; it said "
               "'%s')", pass ? "'sync media one.local' typed there" : fl, k_names[u], same, line);
+        if (!pass) {
+            /* THE RESULT LINE (rc6): the console that sent it hears it */
+            char want[96];
+            snprintf(want, sizeof(want), "[%s] sync media @one.local -> sync media: 5 pulled",
+                     k_names[tgt]);
+            CHECK(strstr(sim_log(cnd), want) != NULL, "the sender's console prints %s's "
+                  "result line ('%s...')", k_names[tgt], want);
+        }
     }
+    /* every panel answers a line to all, a failed one with its code */
+    sim_log_clear(cnd);
+    sim_console(cnd, "fleet nosuchverb now");
+    sim_run_for(3000000);
+    int heard = 0;
+    for (int u = 0; u < 3; u++) {
+        if (u == cnd) continue;
+        char want[96];
+        snprintf(want, sizeof(want), "[%s] nosuchverb now -> rc ", k_names[u]);
+        heard += strstr(sim_log(cnd), want) != NULL;
+    }
+    if (getenv("HV_DEBUG")) printf("    %s's log:\n%s\n", k_names[cnd], sim_log(cnd));
+    CHECK(heard == 2, "a line to every panel: both others answer, a failed line with its "
+          "code (%d of 2; the harness's console fails an unknown verb with 1, the panel's "
+          "with 127)", heard);
 }
 
 /* ================================================== the scenario table */
@@ -1854,7 +1877,7 @@ static const scen_t k_scen[] = {
     { "tsf-cmd",     "e2e", s_tsf_cmd,    "signed fleet lines after a router reboot (0.74.2 review #4)" },
     { "lead-loss",   "e2e", s_lead_loss,  "a lost unicast copy at the adapted lead (0.74.2 review #8)" },
     { "fw-serve",    "e2e", s_fw_serve,   "the fleet's firmware: the image or the slot, three panels at once, busy past them (rc6)" },
-    { "media-pull",  "e2e", s_media_pull, "sync media panel to panel: a fleet line and a console line (rc6)" },
+    { "media-pull",  "e2e", s_media_pull, "sync media panel to panel; each fleet line's result line back to its sender (rc6)" },
     { "hostile",     "asan", s_hostile,   "crafted type-15 at the door (#1, #10, #14, H1-H5)" },
     { "races",       "asan", s_races,     "forced interleavings of #4 and #9" },
     { "parser",      "asan", s_parser,    ".whm header/size validation, fuzz (#17)" },

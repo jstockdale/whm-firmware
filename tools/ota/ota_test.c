@@ -20,6 +20,7 @@
 #include "esp_system.h"
 #include "freertos/task.h"
 #include "ui.h"
+#include "sync.h"
 #include "ota.h"
 
 #define SLOT (3u << 20)
@@ -191,7 +192,9 @@ static long g_waited_ms;
 static int g_phase[16], g_nph;
 static char g_why[64], g_target[32];
 static uint32_t g_total_kb;
-void esp_restart(void) { longjmp(g_reboot, 1); }
+static int g_result_now, g_result_before_reboot;
+void whm_sync_fleet_result_now(int rc) { (void)rc; g_result_now++; }
+void esp_restart(void) { g_result_before_reboot = g_result_now; longjmp(g_reboot, 1); }
 void vTaskDelay(TickType_t t) { g_waited_ms += (long)t; }
 uint32_t esp_random(void) { static uint32_t s = 1; s = s * 1664525u + 1013904223u; return s >> 8; }
 void *heap_caps_malloc(size_t n, uint32_t caps) { (void)caps; return malloc(n); }
@@ -220,6 +223,7 @@ static out_t run(const char *arg, const try_t *t, int n)
     g_erases = g_aborts = g_ends = g_boots = g_open = 0;
     g_wr = 0; g_waited_ms = 0; g_nph = 0; g_why[0] = g_target[0] = g_new_ver[0] = 0;
     g_tmo_headers = g_tmo_read = g_asked_image = g_bad_url = 0;
+    g_result_now = g_result_before_reboot = 0;
     out_t o = { 0, 0 };
     if (setjmp(g_reboot)) { o.rebooted = 1; return o; }
     o.rc = whm_ota_from_url(arg);
@@ -246,6 +250,8 @@ int main(void)
     CHECK(!strcmp(g_target, "0.74.2-rc6") && g_total_kb == (IMG + 1023) / 1024,
           "the panel shows the version coming in ('%s' - rc5 read it from the request: "
           "always '?') and the image's size (%u KB)", g_target, g_total_kb);
+    CHECK(g_result_before_reboot == 1,
+          "a fleet line's sender hears 'staged' before the panel reboots (rc6)");
     CHECK(g_tmo_headers == 180000 && g_tmo_read == 15000,
           "it waits up to 180 s for the first answer (%d ms), 15 s for each read (%d ms)",
           g_tmo_headers, g_tmo_read);

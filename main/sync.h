@@ -142,6 +142,10 @@ int64_t   whm_sync_exec_at(void);
 /* inside a fleet-scheduled line: it came Ed25519-signed (284 B) or from
    this unit; false for a legacy unsigned 212 B line, and outside */
 bool      whm_sync_exec_signed(void);
+/* (rc6) inside a fleet line from another panel: send its result line to
+   that console now - for a line about to reboot this panel ('ota',
+   'reboot'); a no-op anywhere else */
+void      whm_sync_fleet_result_now(int rc);
 bool      whm_sync_pop_due(char *out, size_t olen);
 void whm_sync_life_send(uint8_t idx, uint8_t side, uint32_t gen,
                         const uint8_t *col64);

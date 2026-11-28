@@ -1,3 +1,4 @@
+#define _GNU_SOURCE                  /* fopencookie (rc6) */
 /* Per-panel stand-ins for everything the real media, sync, HTTP and UI
  * sources call outside themselves. Compiled once per panel (-DUNIT=k);
  * every definition is u<k>_<symbol>, matching that panel's renamed
@@ -212,18 +213,43 @@ void F(esp_fill_random)(void *b, size_t n)
 }
 
 /* ---- console output ------------------------------------------------- */
+/* the panel's stdout (rc6): a stream into its log - the firmware may swap
+   it, as a task's stdout on the panel (THE RESULT LINE tees a fleet line's
+   output); printf, puts and putchar write through whatever it is now */
+static ssize_t out_w(void *ck, const char *b, size_t n)
+{
+    (void)ck;
+    char t[512];
+    for (size_t o = 0; o < n; ) {
+        size_t k = n - o < sizeof(t) - 1 ? n - o : sizeof(t) - 1;
+        memcpy(t, b + o, k);
+        t[k] = 0;
+        hv_log(UNIT, t);
+        o += k;
+    }
+    return (ssize_t)n;
+}
+FILE *F(stdout);
+static FILE *out_stream(void)
+{
+    static FILE *mine;
+    if (!mine) {
+        mine = fopencookie(NULL, "w", (cookie_io_functions_t){ .write = out_w });
+        setvbuf(mine, NULL, _IONBF, 0);
+    }
+    if (!F(stdout)) F(stdout) = mine;
+    return F(stdout);
+}
 int F(printf)(const char *fmt, ...)
 {
-    static char buf[2048];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    int n = vfprintf(out_stream(), fmt, ap);
     va_end(ap);
-    hv_log(UNIT, buf);
     return n;
 }
-int F(puts)(const char *s) { hv_log(UNIT, s); hv_log(UNIT, "\n"); return 1; }
-int F(putchar)(int c) { char b[2] = { (char)c, 0 }; hv_log(UNIT, b); return c; }
+int F(puts)(const char *s) { FILE *o = out_stream(); fputs(s, o); fputc('\n', o); return 1; }
+int F(putchar)(int c) { fputc(c, out_stream()); return c; }
 
 /* ---- heap ------------------------------------------------------------ */
 void *F(heap_caps_malloc)(size_t n, uint32_t c) { (void)c; return malloc(n); }
