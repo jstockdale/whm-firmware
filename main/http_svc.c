@@ -494,6 +494,22 @@ static void peer_str(httpd_req_t *r, char *out, size_t n)
         strlcpy(out, "?", n);
 }
 
+/* (rc9) the client's IPv4, network order (an IPv4-mapped IPv6 one too),
+   0 if it has none */
+static uint32_t peer_ip4(httpd_req_t *r)
+{
+    static const uint8_t k_v4mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                            0xff, 0xff };
+    uint8_t k[16];
+    peer_key(r, k);
+    bool v4 = true;
+    for (int i = 4; i < 16; i++) v4 &= k[i] == 0;
+    const uint8_t *a = v4 ? k : !memcmp(k, k_v4mapped, 12) ? k + 12 : NULL;
+    uint32_t ip = 0;
+    if (a) memcpy(&ip, a, 4);
+    return ip;
+}
+
 /* POST /stream/frame?w=&h=&pts= body = one RLE frame. This panel stamps
    the due TSF, posts its own copy for that instant and fans the frame
    out; the reply says what happened, and every refusal says why. */
@@ -1136,6 +1152,24 @@ static void fw_stream_task(void *arg)
 
 static esp_err_t h_fw(httpd_req_t *r)
 {
+    /* THE IMAGE IS THE FLEET'S (0.74.2-rc9; the rc7 audit's B-16b). /fw
+       served this panel's firmware to anyone on the LAN - and the image
+       holds what was compiled into it (the SoftAP's password among it). It
+       goes now to a panel of this fleet: one approved here whose verified
+       announce copy - sealed with the fleet key over its address - came
+       from the address asking (an rc8 panel pulling during the upgrade
+       sends nothing else), or to a request with the write token (rc9's
+       'ota' sends it; a person with 'http token' can too) */
+    if (!whm_sync_peer_ok(peer_ip4(r)) && !tok_ok(r)) {
+        char who[20];
+        peer_str(r, who, sizeof(who));
+        printf("fw: refused %s - not an approved panel with the fleet key "
+               "here, and no token\n", who);
+        return refuse(r, "401 Unauthorized", "the firmware is for this "
+                      "fleet's own panels (approved, with the fleet key) - "
+                      "or send the write token: 'Authorization: Bearer "
+                      "<token>' ('http token' on a panel)");
+    }
     char want[8] = "";
     bool image = httpd_req_get_hdr_value_str(r, "X-WHM-FW-Want", want,
                                              sizeof(want)) == ESP_OK &&

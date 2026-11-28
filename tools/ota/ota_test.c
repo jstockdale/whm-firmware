@@ -29,7 +29,7 @@ static uint8_t img_byte(uint32_t i) { return i == 0 ? 0xE9 : (uint8_t)((i * 2654
 
 /* ---- the source, scripted per try ------------------------------------ */
 enum { S_NOCONN, S_NOANSWER, S_BUSY, S_IMAGE, S_SLOT, S_CUT, S_RDERR, S_404,
-       S_BADLEN, S_CORRUPT };
+       S_BADLEN, S_CORRUPT, S_401 };
 typedef struct { int kind; long cut; const char *retry; } try_t;
 static try_t g_script[8];
 static int g_ntry, g_try;            /* scripted tries, the next one */
@@ -44,6 +44,7 @@ struct esp_http_client {
 static int g_tmo_headers, g_tmo_read, g_asked_image, g_bad_url;
 static int g_unread;                  /* (rc7) closed with the whole body but not its end */
 static char g_last_url[200];
+static char g_auth[64];               /* (rc9) the Authorization header the request carried */
 
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c)
 {
@@ -57,6 +58,7 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c)
 esp_err_t esp_http_client_set_header(esp_http_client_handle_t h, const char *k, const char *v)
 {
     if (!strcasecmp(k, "X-WHM-FW-Want")) strncpy(h->want, v, sizeof(h->want) - 1);
+    if (!strcasecmp(k, "Authorization")) strncpy(g_auth, v, sizeof(g_auth) - 1);
     return ESP_OK;
 }
 esp_err_t esp_http_client_get_header(esp_http_client_handle_t h, const char *k, char **v)
@@ -102,6 +104,7 @@ int64_t esp_http_client_fetch_headers(esp_http_client_handle_t h)
         h->body = 18;
         return 18;
     case S_404: h->status = 404; h->body = 9; return 9;
+    case S_401: h->status = 401; h->body = 40; return 40;   /* (rc9) not this fleet's, yet */
     case S_BADLEN:
         h->status = 200; hdr(h, "X-WHM-FW-Len", "999999999"); h->body = IMG; return 0;
     case S_SLOT:                     /* a source up to rc5: chunked, no length */
@@ -207,6 +210,23 @@ static char g_why[64], g_target[32];
 static uint32_t g_total_kb;
 static int g_result_now, g_result_before_reboot;
 void whm_sync_fleet_result_now(int rc) { (void)rc; g_result_now++; }
+/* (rc9) the write token, sent only to a host of this fleet: here a name
+   ending ".local" whose first label is a panel's - One, Two, Three */
+#define TOKEN "0123456789abcdef01234567"
+bool whm_sync_fleet_host(const char *host)
+{
+    const char *p = strstr(host, "://");
+    p = p ? p + 3 : host;
+    if (*p == '@') p++;
+    return !strncasecmp(p, "one.", 4) || !strncasecmp(p, "two.", 4) ||
+           !strncasecmp(p, "three.", 6);
+}
+bool whm_sync_http_token(char *out, size_t n)
+{
+    if (n < sizeof(TOKEN)) return false;
+    memcpy(out, TOKEN, sizeof(TOKEN));
+    return true;
+}
 void esp_restart(void) { g_result_before_reboot = g_result_now; longjmp(g_reboot, 1); }
 void vTaskDelay(TickType_t t) { g_waited_ms += (long)t; }
 uint32_t esp_random(void) { static uint32_t s = 1; s = s * 1664525u + 1013904223u; return s >> 8; }
@@ -236,6 +256,7 @@ static out_t run(const char *arg, const try_t *t, int n)
     g_erases = g_aborts = g_ends = g_boots = g_open = 0;
     g_wr = 0; g_waited_ms = 0; g_nph = 0; g_why[0] = g_target[0] = g_new_ver[0] = 0;
     g_tmo_headers = g_tmo_read = g_asked_image = g_bad_url = g_unread = g_tmo_end = 0;
+    g_auth[0] = 0;
     g_result_now = g_result_before_reboot = 0;
     out_t o = { 0, 0 };
     if (setjmp(g_reboot)) { o.rebooted = 1; return o; }
@@ -276,6 +297,18 @@ int main(void)
           "it reads the answer to its end before it closes, 2 s at most (rc6 left the chunked "
           "end unread: the source logged 'error in recv : 104' for every panel; %d unread)",
           g_unread);
+
+    CHECK(!strcmp(g_auth, "Bearer " TOKEN), "(rc9) to a panel of its fleet it sends the write "
+          "token - the source serves /fw to it, or to a panel it knows by address ('%s')", g_auth);
+
+    o = run("http://192.168.1.99/fw", (try_t[]){ { S_IMAGE } }, 1);
+    CHECK(o.rebooted && !g_auth[0], "(rc9) to any other host, no token: it is the fleet's and "
+          "goes nowhere else (sent '%s')", g_auth);
+
+    o = run("one.local", (try_t[]){ { S_401 }, { S_401 }, { S_IMAGE } }, 3);
+    CHECK(o.rebooted && g_erases == 1 && g_try == 3 && g_waited_ms == 5000 + 5000 + 5000,
+          "(rc9) 401 twice - the source does not know this panel yet - then the image: it "
+          "tried again 5 s later each time, one erase, rebooted (waited %ld ms)", g_waited_ms);
 
     o = run("one.local", (try_t[]){ { S_SLOT } }, 1);
     CHECK(o.rebooted && g_wr == (long)SLOT && slot_is_image() && !g_unread,

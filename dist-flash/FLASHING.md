@@ -20,19 +20,33 @@ board that happened to be.)
 
 Writes ONLY: bootloader @0x0, partition-table @0x8000, otadata
 @0x10000, app @0x20000. **NVS is never touched: your node's
-identity keys, TOFU pins, WiFi credentials, and settings all
-survive every update.** Peers will keep trusting this node across
-releases - no re-pinning ritual.
+identity keys, approved pins, WiFi credentials, and settings all
+survive every update.** Peers keep trusting this node across
+releases.
 
-## Factory reset (the ONLY time identity changes)
+From 0.74.2-rc8 or older (0.74.2-rc9 approves pins): the first
+rc9 boot keeps the pins the panel had as APPROVED and lists them
+once - `identity: rc9 keeps the pins this panel had as N pins
+approved - review them` - with each fingerprint. Compare each with
+`keys` on that panel; `keys forget <name>` (on the anchor) drops
+one you do not know. A pin of the panel's own key (rc8 pinned its
+own IDENT) is not kept. Until a member runs rc9 it keeps trusting
+by TOFU; flash the anchor first, then `fleet ota`.
+
+## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity
 
-After a factory erase the node mints a NEW identity; every peer
-will then print `identity: MISMATCH ... REJECTED` - that is TOFU
-doing its job. Run `keys forget <name>` on each peer exactly once
-to accept the reborn node. If you didn't erase and see MISMATCH,
-treat it as an alarm, not a chore.
+A new panel - and one after a factory erase, which mints a NEW
+identity - is trusted by no one, and trusts no one: every panel
+lists it as PENDING (`keys`), and a reborn one shows `identity:
+MISMATCH for <name>! ... REJECTED` on the panels that approved its
+old key. On the panel itself: `keys approve <anchor> <fp>`. On the
+anchor: `keys forget <name>` (reborn: the old key goes, the fleet
+gets a new fleet key) then `keys approve <name> <fp>` - the anchor
+tells the fleet and hands the panel its list. Compare each
+fingerprint with `keys` on the panel it names. If you didn't erase
+and see MISMATCH, treat it as an alarm, not a chore.
 
 ## First boot / quick start
 
@@ -44,5 +58,17 @@ Fleet: nodes elect an anchor automatically (`sync` shows status;
 `sync help` for options). Music: `mp3 fleet play <n>`. Media:
 `media play <f.whm>` / browser live-cast at `http://<node>/live`.
 Diagnostics: 1Hz `[A]` ledger during fleet audio (`mp3 diag off`).
+
+## The bench run (whm_bench.py, 0.74.2-rc9)
+
+    python3 whm_bench.py --help        # needs pyserial; SSH optional
+
+With the anchor on USB, it checks every panel (`fleet status
+brief`), the fleet link's door against forged, unsigned, replayed
+and unsealed packets sent from your computer, the HTTP token, SSH,
+the patterns and screens, the walker, the sounds, the OTA's skip
+path and one panel's reboot - and ends with `fleet pattern walker`.
+What only you can judge it prints as LOOK / LISTEN (`--ask` asks).
+Its logs and report go to a folder it names.
 
 Panel power from its own 5V supply, never the logic board's USB.

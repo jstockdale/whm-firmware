@@ -70,7 +70,22 @@
     X(int, whm_sync_nye_send, (const char *, uint16_t, int64_t)) \
     X(void, whm_sync_status_print, (void)) /* (rc7) 'sync status' */ \
     X(void, whm_sync_status_brief, (char *, char *, uint8_t *, char *)) \
-    X(int, whm_sync_peer_iter, (int, char *, char *, uint32_t *, uint8_t *))
+    X(int, whm_sync_peer_iter, (int, char *, char *, uint32_t *, uint8_t *)) \
+    X(int, whm_pin_count, (void)) /* (rc9) the pin store */ \
+    X(int, whm_pend_count, (void)) \
+    X(bool, whm_pin_approved, (const char *)) \
+    X(bool, whm_sync_tunnel_state, (const uint8_t *, int)) /* (rc9) the bridge */ \
+    X(int, whm_sync_tunnel_rx, (const uint8_t *, int, char *, char *)) \
+    X(int, whm_sync_tunnel_line, (const char *, const char *)) \
+    X(void, whm_sync_inject, (const uint8_t *, int, bool)) \
+    X(bool, whm_sync_peer_ok, (uint32_t)) \
+    X(int, hv_sync_key, (uint8_t *)) /* the fleet key's bytes */ \
+    X(void, hv_sync_anchor, (char *)) /* whom it follows */ \
+    X(int64_t, hv_ui_sky_off, (void)) /* the sky clock's offset, s */ \
+    X(int, hv_kv_count, (const char *)) /* NVS keys with a prefix */ \
+    X(int, hv_dj_rx, (void)) /* DJ announces the player took */ \
+    X(uint32_t, hv_ui_nye_seq, (void)) /* NYE joins */ \
+    X(bool, whm_sync_life_edge, (uint8_t, uint8_t, uint8_t *, uint32_t *))
 
 typedef struct {
 #define HV_FIELD(ret, name, args) ret (*name) args;
@@ -130,10 +145,16 @@ extern int g_fres_n[HV_UNITS];      /* (rc7) result lines sent, per panel */
 /* (rc7) every datagram a panel sends while g_txrec_on: its type, length,
    the task that sent it, and (an oracle rung) its step; (rc8) when */
 typedef struct { int u; uint8_t type; int n; uint32_t step; char task[24];
-                 uint8_t b[64]; int64_t t; } txrec_t;
+                 uint8_t b[128]; int64_t t; } txrec_t;   /* (rc9) 128: a keywrap */
 extern txrec_t g_txrec[4096];
 extern int g_ntxrec, g_txrec_on;
 extern uint8_t hv_boot_prio[HV_UNITS]; /* (rc7) election prio set before boot */
+/* (rc9) the identities the harness gives the panels (fixed, by index), and
+   whether each panel has the others pinned as an rc8 fleet would (1, the
+   default: rc9 keeps them approved) or none (0: a fresh fleet) */
+extern int g_hv_seed_pins;
+extern uint8_t g_hv_sk[HV_UNITS][64], g_hv_pk[HV_UNITS][32],
+               g_hv_xsk[HV_UNITS][32], g_hv_xpk[HV_UNITS][32];
 #define HV_T0 (7960187LL * 1000000LL)  /* the sim's first instant (T0_TSF) */
 void sim_fake_server(const char *host, const char *path, const uint8_t *b,
                      size_t n);

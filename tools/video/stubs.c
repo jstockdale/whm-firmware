@@ -264,6 +264,7 @@ int F(putchar)(int c) { fputc(c, out_stream()); return c; }
 /* ---- heap ------------------------------------------------------------ */
 void *F(heap_caps_malloc)(size_t n, uint32_t c) { (void)c; return malloc(n); }
 void *F(heap_caps_calloc)(size_t a, size_t b, uint32_t c) { (void)c; return calloc(a, b); }
+void F(heap_caps_free)(void *p) { free(p); }     /* (rc9) the keys task's job */
 size_t F(heap_caps_get_free_size)(uint32_t c) { (void)c; return 4u << 20; }
 
 /* ---- the panel: HUB75 double buffer (draws hit the back; flip swaps
@@ -330,15 +331,30 @@ esp_err_t F(gpio_config)(const void *c) { (void)c; return ESP_OK; }
 int F(gpio_get_level)(int n) { (void)n; return 1; }       /* released */
 
 /* ---- settings: an in-memory NVS per panel --------------------------- */
-#define KV_N 96
+/* (rc9) A KEY IS 15 CHARACTERS, AS ON A PANEL: the broker every task but
+   itself goes through cuts a longer key to 15 (settings.c, its key[16]) -
+   rc8's pin keys for names of 12-15 characters were cut that way and two
+   names could share one (B-8); the harness now cuts them too */
+#define KV_N 160
 static struct { char k[40]; char s[160]; uint32_t u; int t; } s_kv[KV_N];
-static int kv_find(const char *k, bool make)
+static int kv_find(const char *k0, bool make)
 {
+    char k[16];
+    strlcpy(k, k0, sizeof(k));
     for (int i = 0; i < KV_N; i++) if (s_kv[i].t && !strcmp(s_kv[i].k, k)) return i;
     if (!make) return -1;
     for (int i = 0; i < KV_N; i++)
         if (!s_kv[i].t) { strlcpy(s_kv[i].k, k, sizeof(s_kv[i].k)); return i; }
     return -1;
+}
+/* (rc9) how many keys this panel's NVS holds that start with a prefix (an
+   IDENT flood wrote rc8's pins; rc9 keeps pending ones in RAM) */
+int F(hv_kv_count)(const char *pre)
+{
+    int n = 0;
+    for (int i = 0; i < KV_N; i++)
+        n += s_kv[i].t && !strncmp(s_kv[i].k, pre, strlen(pre));
+    return n;
 }
 esp_err_t F(whm_settings_get_str)(const char *k, char *o, size_t n)
 {
@@ -851,8 +867,12 @@ CHECK(whm_mp3_on_play_pkt);
 void F(whm_mp3_a_on_beacon)(const char *f, int64_t e, int64_t t, int32_t p)
 { (void)f; (void)e; (void)t; (void)p; }
 CHECK(whm_mp3_a_on_beacon);
+/* (rc9) a DJ announce reached the player: counted (an unsealed one from a
+   forger made every rc8 panel tune in) */
+static int s_dj_rx;
+int F(hv_dj_rx)(void) { return s_dj_rx; }
 void F(whm_mp3_b_on_pkt)(const char *f, uint32_t r, uint8_t c, bool p, const char *t)
-{ (void)f; (void)r; (void)c; (void)p; (void)t; }
+{ (void)f; (void)r; (void)c; (void)p; (void)t; s_dj_rx++; }
 CHECK(whm_mp3_b_on_pkt);
 void F(whm_mp3_invalidate)(void) { }
 CHECK(whm_mp3_invalidate);
@@ -873,7 +893,10 @@ CHECK(whm_mp3_progress);
 extern int F(hv_cmd_media)(int argc, char **argv);
 extern int F(hv_cmd_fleet)(int argc, char **argv);
 extern int F(hv_cmd_http)(int argc, char **argv);
+extern int F(hv_cmd_keys)(int argc, char **argv);     /* (rc9) the real verbs */
+extern int F(hv_cmd_secure)(int argc, char **argv);
 extern void F(hv_sync_strict)(int on);
+extern void F(whm_sync_status_print)(void);         /* (rc9) 'sync status' */
 /* ESP-IDF's own splitter (components/console/split_argv.c, compiled in by
    run_video_harness.sh): quotes and escapes split exactly as on a panel */
 size_t hv_split_argv(char *line, char **argv, size_t argv_size);
@@ -892,14 +915,16 @@ static int run_line(const char *line)
         if (!strcmp(argv[1], "off")) { F(whm_ui_pattern_off)(); return 0; }
         return F(whm_ui_pattern_set)(argv[1]) ? 0 : 1;
     }
-    if (!strcmp(argv[0], "secure") && argc > 2) {
-        F(hv_sync_strict)(!strcmp(argv[2], "on"));
-        return 0;
-    }
+    if (!strcmp(argv[0], "keys")) return F(hv_cmd_keys)(argc, argv);
+    if (!strcmp(argv[0], "secure")) return F(hv_cmd_secure)(argc, argv);
     if (!strcmp(argv[0], "sync") && argc > 2 && !strcmp(argv[1], "media"))
         return F(whm_media_sync)(argv[2]) == ESP_OK ? 0 : 1;
     if (!strcmp(argv[0], "sync") && argc == 2 && !strcmp(argv[1], "anchor"))
         return F(whm_sync_anchor)() == ESP_OK ? 0 : 1;      /* (rc7) */
+    if (!strcmp(argv[0], "sync") && argc == 2 && !strcmp(argv[1], "status")) {
+        F(whm_sync_status_print)();          /* (rc9) as cmd_sync does */
+        return 0;
+    }
     char m[240];
     snprintf(m, sizeof(m), "(harness console: '%s' not wired)\n", line);
     hv_log(UNIT, m);

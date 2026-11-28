@@ -3,6 +3,7 @@
  */
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
 #ifdef __cplusplus
@@ -80,6 +81,7 @@ bool        whm_ui_overlay_active(void);
 bool        whm_ui_pattern_set(const char *name);
 void        whm_ui_pattern_off(void);         /* resume prior screen+mode */
 bool        whm_ui_pattern_active(const char **name);
+void        whm_ui_showing(char *out, size_t n);   /* (rc9) "pattern:walker" */
 const char *whm_ui_pattern_names(void);
 
 /* countdown timer (runs across screens; expiry beeps + pulls focus) */

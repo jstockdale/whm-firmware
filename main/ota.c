@@ -99,6 +99,18 @@ static int ota_pull(const char *url, const esp_partition_t *dst,
     int rc = PULL_FATAL;
     do {
         esp_http_client_set_header(h, "X-WHM-FW-Want", "image");
+        /* (rc9, B-16b) a panel serves /fw to a panel of its fleet - one it
+           approved, whose verified announce copy came from the address
+           asking - or to the write token. This panel sends the token, but
+           only to a panel of this fleet (whm_sync_fleet_host): it is the
+           fleet's, and goes nowhere else */
+        {
+            char tok[25], ah[40];
+            if (whm_sync_fleet_host(url) && whm_sync_http_token(tok, sizeof(tok))) {
+                snprintf(ah, sizeof(ah), "Bearer %s", tok);
+                esp_http_client_set_header(h, "Authorization", ah);
+            }
+        }
         if (esp_http_client_open(h, 0) != ESP_OK) {
             printf("ota: connect failed\n");
             strlcpy(why, "CONNECT", whyn);
@@ -122,6 +134,16 @@ static int ota_pull(const char *url, const esp_partition_t *dst,
             printf("ota: the source is busy - it says come back in %d s\n",
                    *again_s);
             strlcpy(why, "BUSY", whyn);
+            rc = PULL_BUSY;
+            break;
+        }
+        if (status == 401) {
+            /* (rc9) the source does not take this panel yet - its verified
+               copy not heard there yet, or another fleet key: try again */
+            *again_s = 5;
+            printf("ota: the source refused this panel (401: not an approved "
+                   "panel there, or another fleet key) - trying again\n");
+            strlcpy(why, "REFUSED", whyn);
             rc = PULL_BUSY;
             break;
         }

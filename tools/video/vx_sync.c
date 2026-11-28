@@ -12,7 +12,30 @@ uint32_t hv_sync_key_fp(void)          /* which key: equal on equal keys */
     return s_kf_have ? h : 0;
 }
 int  hv_sync_role(void) { return (int)s_role; }
-void hv_sync_strict(int on) { sec_load(); s_sec_strict = on != 0; }
+/* (rc9) m: 1 strict, 0 grace (rc9: 'secure strict off'), -1 the default
+   (rc9: auto, strict once keyed; an older tree: grace) */
+void hv_sync_strict(int m)
+{
+    sec_load();
+#if defined(WHM_SEC_MODES)
+    s_sec_mode = m < 0 ? 0 : m == 0 ? 2 : 1;
+    s_sec_strict = s_sec_mode == 1;
+#else
+    s_sec_strict = m == 1;
+#endif
+}
+/* (rc9) the fleet key itself - what an attacker recovering a keywrap must
+   match - and whom this panel follows */
+int hv_sync_key(uint8_t out[32])
+{
+    if (s_kf_have) memcpy(out, s_kf, 32);
+    return s_kf_have;
+}
+void hv_sync_anchor(char out[16])
+{
+    memcpy(out, s_anchor_name, 16);
+    out[15] = 0;
+}
 void hv_sync_t15(uint32_t *rx, uint32_t *door, uint32_t *tx, uint32_t *fail)
 {
 #if !HV_OLD

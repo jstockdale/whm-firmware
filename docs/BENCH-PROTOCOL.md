@@ -370,5 +370,71 @@ Record: a `[W]` and a `[P]` line from each panel at the end of 1, as
 owner and as follower, the `[B]` lines, `walk lat`, `sync`, `walk stats`
 from both.
 
+## T17 – the automated bench run (0.74.2-rc9, three panels, ~20 min)
+All panels on 0.74.2-rc9, One the anchor and on USB (Three on USB too, if
+you can: its log is kept). On the laptop, beside the flash files:
+
+    python3 whm_bench.py --help                      # what it does
+    python3 whm_bench.py --known-hosts ./whm-known_hosts
+    python3 whm_bench.py --ask                       # y/n at each LOOK
+
+It drives One's console (`fleet status brief` brings every panel's
+one-line state back: version, uptime, why it last started, role, anchor,
+fleet key, strict, pins, heap, the timeline, the link, what it shows),
+sends from the laptop what a hostile LAN host could, and reads what the
+panels say and count. Sections (`--only` / `--skip` take the letters):
+- **A** One: `status`, `status brief` (it claims the anchor if it is not),
+  `keys` (every member approved, each exchange key signed), `secure`,
+  the token, `sync status` (both members in the unicast table), stack
+  headroom (`mem tasks`), and 32 read-only verbs answering as they should.
+- **B** the fleet: every panel's brief (rc9, keyed, strict, following
+  One, the TSF locked, no crash reset, pins = the rest of the fleet, heap
+  at worst >= 40 KB - T2's floor - as a warning), the trust lines, the
+  walker's speed alike everywhere, `fleet @Two http token` refused.
+- **C** the door, from the laptop's address: unsigned lines (refused,
+  counted - One drops the one in its own name as its own echo); a line
+  signed by a key nobody approved; one in Two's name with a bad
+  signature; a line One signed minutes ago, replayed (counted), and a
+  copy of one just run (nothing runs twice); forged IDENTs (another
+  exchange key unsigned: ignored, and Two's unchanged in `keys`; a bad
+  signature; Two's name with another key: MISMATCH; a new name 'Bench':
+  pending); 10 s of One's keywraps (to the approved panels, none to
+  Bench); `keys forget Bench` (no new key: the token is the same); a
+  claim to the anchor from 'Mallory' at prio 255 and announces in One's
+  own name (nothing moves, the answers still come to One); unsealed NYE,
+  DJ and walk input (each dropped and said); HTTP - the pages 200, the
+  walker input and frame and upload 401 without the token, 200 with it,
+  /fw 401 to the laptop and One says why, an image with the token; SSH
+  (`status brief`, `keys`, `http token` over ssh). Needs UDP 7777 free on
+  the laptop (to hear the IDENTs, lines and keywraps); without it the
+  checks that need them are skipped.
+- **D** display: 9 patterns and 13 screens, each confirmed on every panel
+  by its brief, `screen auto`, a text, a spanning text, an overlay,
+  `pattern cycle` and `wander`, a life palette on One (put back).
+- **E** walker: `pattern walker`; right, left, jump, stop, to the strip's
+  middle (from the camera in `status`), auto; `fleet walk speed 1.5` and
+  back; `walk lat` (<= 25 ms median), `walk bench` ([B]), the references.
+- **F** media and music: `media list`, `mp3 list`; `--media` plays the
+  first .whm on every panel, `--music` track 1 for 15 s.
+- **G** sound: a tone on One, a tone and the chime on every panel at once,
+  `audio`. LISTEN.
+- **H** `fleet ota @one.local` without force: One is the source, the
+  members are "already at" rc9 - the version check, no download.
+- **I** `fleet @Two reboot`: Two back within 150 s - `rst=sw`, its fleet
+  key, strict and pins as before; One heard nothing wrong of it
+  (`--no-reboot` skips).
+- **K** always, even after a failure or Ctrl-C: text cleared, walker on
+  auto at the speed found, `fleet pattern walker` on every panel, every
+  panel's uptime (an unexpected reboot fails), the trust counts over the
+  run, and no crash, panic or watchdog line on any watched console.
+
+PASS: report.txt ends `FAIL 0` (exit 0). WARNs are worth a look; each LOOK
+and LISTEN is listed with its time at the end, for the camera or your
+eyes. The folder holds one.log (and each watched console's), udp.log
+(what the laptop heard, by type and size) and report.txt; the write
+token is kept out of the logs. The bench's own checks are tested without
+hardware: `python3 tools/bench/test_bench.py` runs it against a model of
+the fleet and 12 planted faults (a release gate).
+
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

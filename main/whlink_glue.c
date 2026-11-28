@@ -178,7 +178,12 @@ static void wl_status_send(void);
  * carries the state a wrist renders. Sealed-only: an unsealed
  * CONSOLE is dropped with a log line. Runs in its own small task
  * (internal stack - console commands touch flash). */
-typedef struct { char line[200]; uint16_t corr; } wl_cmd_t;
+typedef struct {
+    char line[200];
+    uint16_t corr;
+    uint8_t kind;                  /* (rc9) 0 CONSOLE; 1 a tunneled fleet line */
+    char target[16];               /* (rc9) its target ("" = every panel) */
+} wl_cmd_t;
 static QueueHandle_t s_cmd_q;
 
 static void wl_exec_task(void *arg)
@@ -191,6 +196,10 @@ static void wl_exec_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_cmd_q, &c, portMAX_DELAY) != pdTRUE)
             continue;
+        if (c.kind == 1) {             /* (rc9) signed here, then sent */
+            whm_sync_tunnel_line(c.target[0] ? c.target : NULL, c.line);
+            continue;
+        }
         printf("whlink: console <- '%s'\n", c.line);
         int ret = 0;
         esp_err_t e = esp_console_run(c.line, &ret);
@@ -255,7 +264,42 @@ static void cb_on_message(void *user, const wh_msg *m)
         }
         if (m->len < 8 || memcmp(m->payload, "WHML", 4) != 0)
             break;                 /* not family - ignore */
-        whm_sync_inject(m->payload, (int)m->len, true);
+        /* (rc9) THE BRIDGE SIGNS AND SEALS (the owner: "the bridge signs
+           and seals for an authorized app" - this link is paired, its
+           frames sealed). Until rc9 the watch's datagram went on the LAN as
+           it came: unsealed, and a fleet line unsigned - the form every
+           panel now refuses. A walk input is sealed with the fleet key and
+           sent; a fleet line is signed by this panel (the verbs the watch's
+           lines could always run) on the console task - its signed send
+           waits between copies, which the BLE host task must not; nothing
+           else the watch sends is put on the LAN (sync.c,
+           whm_sync_tunnel_*; docs/TO-WATCH-AGENT-10.md) */
+        /* the sorting is sync.c's (whm_sync_tunnel_rx: a self-signed line
+           or self-sealed input goes on as it is, an unsealed input sealed,
+           nothing else); here only the line it hands back is queued */
+        static wl_cmd_t c3;                /* the BLE host task's own */
+        memset(&c3, 0, sizeof(c3));
+        switch (whm_sync_tunnel_rx(m->payload, (int)m->len, c3.target,
+                                   c3.line)) {
+        case WHM_TUN_VERBATIM:
+        case WHM_TUN_SEALED:
+            break;
+        case WHM_TUN_LINE:
+            c3.kind = 1;
+            if (!s_cmd_q || xQueueSend(s_cmd_q, &c3, 0) != pdTRUE)
+                printf("whlink: the watch's fleet line dropped - the console "
+                       "queue is full\n");
+            break;
+        case WHM_TUN_BADSIZE:
+            printf("whlink: a walk input of %u B from the watch - not 36 "
+                   "or 44 B, dropped\n", (unsigned)m->len);
+            break;
+        default:
+            printf("whlink: a type-%u datagram from the watch not forwarded - "
+                   "the tunnel carries walk inputs (11) and fleet lines (3)\n",
+                   (unsigned)m->payload[5]);
+            break;
+        }
         break;
     }
     case WH_MSG_ANNOUNCE: {

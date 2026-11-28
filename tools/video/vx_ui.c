@@ -60,3 +60,8 @@ void hv_ui_reset_wander_cache(void) { s_w_loaded = false; s_w_idx = 0; s_w_n = 1
    nothing takes them: the count only grows, to the queue's 32) */
 int hv_ui_wkq_n(void) { return (int)s_wkq_n; }
 #endif
+/* (rc9) the fleet sky clock's offset (UTC - TSF, whole seconds; INT64_MIN
+   unset): a spoofed announce set it on rc8 */
+int64_t hv_ui_sky_off(void) { return s_sky_off_s; }
+/* (rc9) the NYE takeover's join count: a forged one moved it on rc8 */
+uint32_t hv_ui_nye_seq(void) { return s_nyex.seq; }

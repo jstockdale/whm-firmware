@@ -1195,11 +1195,6 @@ static int cmd_fleet(int argc, char **argv)
 /* ---------------------------------------------------------------- clock */
 
 
-static void keys_cb(const char *n, const uint8_t *pk)
-{
-    char fp[17]; whm_id_fp(pk, fp);
-    printf("  pin: %-14s fp %s\n", n, fp);
-}
 /* the verb lives with the player (whm_media.c, 0.74.1): play/stop/live
    only post to the UI task, 'fleet media play' starts from the line's
    shared deadline (uploads take the write token - 'http token')  */
@@ -1208,20 +1203,49 @@ static int cmd_media(int argc, char **argv)
     return whm_media_cmd(argc, argv);
 }
 
+/* (rc9) strict is auto unless set: sealed state only, once this panel has
+   the fleet key (sync.c, sec_strict_now); 'secure rekey' mints a new key
+   on the anchor and wraps it to the approved panels at once */
 static int cmd_secure(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "strict") == 0) {
-        bool on = strcmp(argv[2], "on") == 0;
-        whm_sync_secure_strict(on);
-        printf("secure: strict %s (persisted)\n",
-               on ? "ON - unsigned state DROPPED"
-                  : "off - grace warnings");
+        int m = !strcmp(argv[2], "on") ? 1 : !strcmp(argv[2], "off") ? 2
+              : !strcmp(argv[2], "auto") ? 0 : -1;
+        if (m < 0) {
+            printf("usage: secure strict on|off|auto\n");
+            return 1;
+        }
+        whm_sync_secure_set_mode(m);
+        printf("secure: strict %s (saved)\n",
+               m == 1 ? "ON - unsealed state packets dropped, key or not"
+               : m == 2 ? "OFF - unsealed state packets taken, even with the "
+                          "fleet key ('secure strict auto' to undo)"
+                        : "auto - unsealed state packets dropped once this "
+                          "panel has the fleet key (the default)");
         return 0;
     }
+    if (argc >= 2 && strcmp(argv[1], "rekey") == 0) {
+        if (whm_sync_rekey("secure rekey") != ESP_OK) {
+            printf("secure rekey: only the anchor mints the fleet key - run "
+                   "it there\n");
+            return 1;
+        }
+        return 0;
+    }
+    if (argc >= 2) {
+        printf("usage: secure [strict on|off|auto] [rekey]\n");
+        return 1;
+    }
     bool st; bool kf = whm_sync_secure_status(&st);
-    printf("secure: fleet key %s | strict %s\n",
-           kf ? "PRESENT" : "absent (anchor mints; wraps every 3s)",
-           st ? "ON" : "off (grace)");
+    int m = whm_sync_secure_mode();
+    printf("secure: fleet key %s | strict %s%s\n",
+           kf ? "PRESENT" : "absent (the anchor mints; keywraps go to the "
+                            "panels it approved)",
+           m == 1 ? "ON" : m == 2 ? "OFF (grace, by 'secure strict off')"
+                    : "auto", m == 0 ? (st ? " - on (keyed)"
+                                           : " - off until the key comes") : "");
+    printf("        fleet lines: signed by an approved panel, or refused "
+           "('keys')\n");
     return 0;
 }
 
@@ -1280,23 +1304,205 @@ static int cmd_http(int argc, char **argv)
     return 0;
 }
 
+/* THE APPROVED PINS (0.74.2-rc9; crypto_id.c). 'keys' lists this panel's
+   identity, the pins it approved and the identities it heard but does not
+   trust. Approving, at a console - USB, SSH, or the paired watch's
+   CONSOLE - trusts a name's key on this panel; on the anchor it also tells
+   the fleet, as signed lines every member runs only from its own anchor
+   (the owner: "for now anchor only"), and hands the newly approved panel
+   the rest of the list. Forgetting an approved pin on the anchor tells the
+   fleet too, and mints a new fleet key that only the panels still approved
+   receive (a name only pending never had the key: no new one). A new
+   panel approves its anchor itself, first: until then it trusts no one's
+   lines or keywraps. */
+static void keys_own_name(char *me, size_t n)
+{
+    me[0] = 0;
+    whm_settings_get_str("node", me, n);
+    if (!me[0]) strlcpy(me, "whm", n);
+}
+/* the anchor passes a change on (sync.c, whm_sync_keys_tell: the signed
+   lines go out from a task of their own) */
+static void keys_tell(int verb, const char *name, const uint8_t *pk,
+                      const char *to)
+{
+    if (whm_sync_keys_tell(verb, name, pk, to) != ESP_OK)
+        printf("keys: could not tell the fleet (no memory, or sync off) - "
+               "'keys push' to try again\n");
+}
 static int cmd_keys(int argc, char **argv)
 {
-    char fp[17]; whm_id_fp(whm_id_pk(), fp);
-    if (argc >= 3 && strcmp(argv[1], "forget") == 0) {
-        printf(whm_pin_del(argv[2]) ? "forgotten: %s\n"
-                                    : "no pin: %s\n", argv[2]);
+    if (!whm_id_ready()) {
+        printf("keys: the identity is not loaded yet (booting)\n");
+        return 1;
+    }
+    char me[17];
+    keys_own_name(me, sizeof(me));
+    char org[17] = "";
+    bool fleet = whm_sync_exec_ctx(org, sizeof(org), NULL);
+    bool change = argc >= 3 && (!strcmp(argv[1], "approve") ||
+                                !strcmp(argv[1], "forget"));
+    if (fleet && (change || (argc >= 2 && !strcmp(argv[1], "push")))) {
+        /* over the fleet: only from this panel's anchor (and push not) */
+        if (!change || !whm_sync_exec_from_anchor()) {
+            printf("keys: refused - over the fleet a '%s' runs only from "
+                   "this panel's anchor (%s sent it; the anchor is %s)\n",
+                   argv[1], org, whm_sync_anchor_name());
+            return 1;
+        }
+    }
+    bool anchor = !fleet && whm_sync_role() == WHM_SYNC_CONDUCTOR;
+    if (change && !strcmp(argv[1], "approve")) {
+        const char *nm = argv[2], *key = argc >= 4 ? argv[3] : NULL;
+        if (!strcasecmp(nm, me)) {
+            printf("keys: %s is this panel (nothing to approve)\n", nm);
+            return 0;
+        }
+        uint8_t pk[32];
+        int r = whm_pin_approve(nm, key, fleet, pk,
+                                fleet ? " - by the anchor" : "");
+        if (r < 0) return 1;
+        if (anchor && r == 0) {           /* the fleet, then the newcomer */
+            printf("keys: telling the fleet, and handing %s this panel's list "
+                   "(signed lines; a member takes them from its anchor - %s "
+                   "takes them once it has approved this panel: 'keys approve "
+                   "%s <fp>' there, then 'keys push @%s' here)\n", nm, nm, me,
+                   nm);
+            keys_tell(1, nm, pk, NULL);
+        }
         return 0;
     }
-    printf("me: fp %s\npk: ", fp);
-    for (int i = 0; i < 32; i++) printf("%02x", whm_id_pk()[i]);
-    printf("\npinned (%d):\n", 0 * 0 + whm_pin_list(keys_cb));
+    if (change && !strcmp(argv[1], "forget")) {
+        const char *nm = argv[2];
+        if (fleet && !strcasecmp(nm, org)) {
+            printf("keys: refused - the anchor cannot make this panel forget "
+                   "the anchor itself over the fleet ('keys forget %s' here, "
+                   "at a console)\n", nm);
+            return 1;
+        }
+        /* (rc9) a name only heard - pending, never approved here - was
+           never given the fleet key: dropping it mints no new one (a new
+           key changes the fleet's HTTP token too) */
+        int was = whm_pin_forget(nm);
+        const char *by = fleet ? " - by the anchor" : "";
+        if (was == WHM_FORGOT_NONE)
+            printf("keys: no pin or pending identity named %s\n", nm);
+        else if (was == WHM_FORGOT_PENDING)
+            printf("keys: %s dropped from pending%s - heard, never approved "
+                   "here, so it never had the fleet key: no new key (it "
+                   "comes back while it keeps announcing)\n", nm, by);
+        else
+            printf("keys: %s forgotten%s\n", nm, by);
+        if (anchor && was == WHM_FORGOT_APPROVED && strcasecmp(nm, me)) {
+            printf("keys: a new fleet key for the panels still approved, and "
+                   "telling the fleet\n");
+            whm_sync_rekey("keys forget");        /* first: the key goes */
+            keys_tell(2, nm, NULL, NULL);
+        }
+        return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "push")) {
+        if (!anchor) {
+            printf("keys push: only the anchor hands out its list - run it "
+                   "there\n");
+            return 1;
+        }
+        const char *to = argc >= 3 ? argv[2] : NULL;
+        if (to && to[0] == '@') to++;
+        keys_tell(3, NULL, NULL, to && to[0] ? to : NULL);
+        return 0;
+    }
+    if (argc >= 2) {
+        printf("usage: keys [approve <name> [fp|key]] [forget <name>] "
+               "[push [@name]]\n");
+        return 1;
+    }
+    char fp[17], hx[65];
+    whm_id_fp(whm_id_pk(), fp);
+    whm_id_hex(whm_id_pk(), hx);
+    printf("me: %s fp %s\npk: %s\n", me, fp, hx);
+    printf("approved (%d of %d) - their signed lines run here; keywraps go "
+           "to and come from them:\n", whm_pin_count(), WHM_PIN_MAX);
+    whm_pin_info_t pi;
+    for (int i = 0; whm_pin_at(i, &pi); i++) {
+        whm_id_fp(pi.pk, fp);
+        printf("  %-15s fp %s  exchange key: %s\n", pi.name, fp,
+               !pi.x ? "none yet (its next signed IDENT brings it)"
+               : pi.xs ? "signed" : "stored (rc8; its signed IDENT "
+                                    "confirms it)");
+    }
+    printf("pending (%d) - heard, NOT trusted; compare each fp with 'keys' "
+           "on that panel itself:\n", whm_pend_count());
+    int64_t now = esp_timer_get_time();
+    whm_pend_info_t pe;
+    for (int i = 0; whm_pend_at(i, &pe); i++) {
+        whm_id_fp(pe.pk, fp);
+        printf("  %-15s fp %s  heard %lux, last %lds ago, %s\n"
+               "      keys approve %s %s\n", pe.name, fp,
+               (unsigned long)pe.heard,
+               (long)((now - pe.last_us) / 1000000),
+               pe.xst == WHM_XS_SIGNED ? "signed"
+               : pe.xst == WHM_XS_DISPUTED
+                   ? "unsigned, exchange keys DISAGREE"
+                   : "unsigned (rc8)", pe.name, fp);
+    }
+    return 0;
+}
+
+/* (rc9) ONE LINE, FOR THE BENCH. A fleet line's answer is the last line
+   the panel printed (sync.c, THE RESULT LINE: 159 characters at most), so
+   'fleet status brief' brings back, from every panel: its version, uptime
+   in seconds, why it last started (upper case: a crash or a power fault),
+   its role and whom it follows, the fleet key and strict mode, its pins
+   (approved/pending), its internal heap now and at worst (KB), the
+   timeline, the link, and what it shows - key=value, the most needed
+   first, so a long anchor name cuts the end, not the version */
+static const char *rst_word(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:    return "power";
+    case ESP_RST_EXT:        return "pin";
+    case ESP_RST_SW:         return "sw";
+    case ESP_RST_PANIC:      return "PANIC";
+    case ESP_RST_INT_WDT:    return "INT-WDT";
+    case ESP_RST_TASK_WDT:   return "TASK-WDT";
+    case ESP_RST_WDT:        return "WDT";
+    case ESP_RST_DEEPSLEEP:  return "sleep";
+    case ESP_RST_BROWNOUT:   return "BROWNOUT";
+    case ESP_RST_SDIO:       return "sdio";
+    case ESP_RST_USB:        return "usb";
+    case ESP_RST_JTAG:       return "jtag";
+    case ESP_RST_EFUSE:      return "EFUSE";
+    case ESP_RST_PWR_GLITCH: return "GLITCH";
+    case ESP_RST_CPU_LOCKUP: return "LOCKUP";
+    default:                 return "unknown";
+    }
+}
+static int __attribute__((noinline)) status_brief(void)
+{
+    char mo[16], ro[16], an[16], sh[24];
+    uint8_t pr;
+    bool st;
+    whm_sync_status_brief(mo, ro, &pr, an);
+    bool kf = whm_sync_secure_status(&st);
+    whm_ui_showing(sh, sizeof(sh));
+    printf("brief: fw=%.16s up=%lld rst=%s role=%s anchor=%s key=%d "
+           "strict=%d pins=%d/%d heap=%u/%u tsf=%d rssi=%d show=%s\n",
+           esp_app_get_description()->version,
+           (long long)(esp_timer_get_time() / 1000000),
+           rst_word(esp_reset_reason()), ro, an, kf ? 1 : 0, st ? 1 : 0,
+           whm_pin_count(), whm_pend_count(),
+           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+           (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)
+                      / 1024),
+           whm_wifi_tsf_now() > 0 ? 1 : 0, whm_wifi_rssi(), sh);
     return 0;
 }
 
 static int cmd_status(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    /* any other word prints the whole status, as before rc9 */
+    if (argc >= 2 && strcmp(argv[1], "brief") == 0) return status_brief();
     const esp_app_desc_t *ad = esp_app_get_description();
     int64_t up = esp_timer_get_time() / 1000000;
     printf("status: %s | fw %s | up %lldh%02lldm\n",
@@ -1347,10 +1553,9 @@ static int cmd_status(int argc, char **argv)
     {
         char fp2[17]; whm_id_fp(whm_id_pk(), fp2);
         bool st9; bool kf9 = whm_sync_secure_status(&st9);
-        printf("ident:  fp %s | pins %d | seal %s%s\n", fp2,
-               whm_pin_list(NULL) * 0 + whm_pin_count(),
-               kf9 ? "keyed" : "unkeyed",
-               st9 ? " STRICT" : "");
+        printf("ident:  fp %s | pins %d approved, %d pending | seal %s%s\n",
+               fp2, whm_pin_count(), whm_pend_count(),
+               kf9 ? "keyed" : "unkeyed", st9 ? " STRICT" : "");
     }
     {
         char nowp[64];
@@ -2091,9 +2296,9 @@ static const cmd_ent_t k_cmds[] = {
     { "fleet",      "fleet [@node] <console line>",   "run a command fleet-wide or on one node",   cmd_fleet },
     { "media",      "media list|status|play <f> [loop|once]|stop|live", "P1: .whm player, live lane", cmd_media },
     { "http",       "http [token [new]]",             "HTTP: the write token (casts, uploads)", cmd_http },
-    { "secure",     "secure [strict on|off]",         "state-plane seal status/enforce", cmd_secure },
-    { "keys",       "keys [forget <name>]",           "identity + TOFU pins", cmd_keys },
-    { "status",     "status",                         "fleet + software state (see sysinfo for hw)", cmd_status },
+    { "secure",     "secure [strict on|off|auto] [rekey]", "state-plane seal status/enforce", cmd_secure },
+    { "keys",       "keys [approve <name> [fp]] [forget <name>] [push [@name]]", "identity, approved pins, pending", cmd_keys },
+    { "status",     "status [brief]",                 "fleet + software state (see sysinfo for hw); brief: one line", cmd_status },
     { "clock",      "clock label <..> | 12|24",       "clock label / 12-24h display",    cmd_clock },
     { "vol",        "vol [1-100]",                    "beep/chime/tone volume",        cmd_vol },
                 { "hud",        "hud [on|off]", "strip corner tags 1/2 2/2", cmd_hud },

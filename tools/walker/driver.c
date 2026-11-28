@@ -621,8 +621,9 @@ static const input_t k_in_glide[] = {         /* 8: hands on the glide (rc8) */
                               glide: what is left to close changes mid-glide */
     { 299.0, 0, 0, 0 },    /* walk auto, from A, in its last second */
     { 897.5, 1, 4, 0 },    /* walk jump, from B, inside the second turn's -
-                              USER mode: the glide and the curtain stand
-                              down (by design, rc6/rc7) and the turn jumps */
+                              USER mode: until rc9 the glide and the curtain
+                              stood down and that turn jumped; (rc9) the
+                              curtain wins near the turn: it lands too */
     { 898.8, 0, 2, 0 },    /* walk right, from A */
     { -1, 0, 0, 0 },
 };
@@ -1233,9 +1234,10 @@ static int report(const scen_t *c, int seed, const res_t *r)
     }
     /* HANDS ON THE GLIDE (rc8): both turns seen; the first - a speed change
        and 'walk auto' inside its glide - lands on the next window's start
-       (no glide: ~144 px); the second, USER mode inside its glide, jumps
-       (the glide stands down there by design) - lockstep is what counts */
-    int glide = c->inputs != 8 || (r->turns >= 2 && r->land[0] < 1.0);
+       (no glide: ~144 px); (rc9) and so does the second, USER mode inside
+       its glide - until rc9 the glide stood down there (83.8 px) */
+    int glide = c->inputs != 8 || (r->turns >= 2 && r->land[0] < 1.0 &&
+                                   r->land[1] < 1.0);
     int ok = lock && pix && egg && three && glide && g_snap_outside == 0 &&
              odiv == 0 && cs == 0 && hand > 0 && r->or_ok > 0 && unexp == 0;
     printf("%s seed %d | frames %ld | out of step %ld (camera %ld, pose %ld; "
@@ -1280,9 +1282,9 @@ static int report(const scen_t *c, int seed, const res_t *r)
                    egg ? "" : " (ASKS NOT TAKEN)");
     }
     if (c->inputs == 8)
-        printf(" | turns %d: the camera's jump at the 1st %.3f px%s, at the 2nd (USER "
-               "mode) %.3f px", r->turns, r->land[0],
-               glide ? "" : " (NO GLIDE ONTO THE NEXT WINDOW)", r->land[1]);
+        printf(" | turns %d: the camera's jump at the 1st %.3f px, at the 2nd (USER "
+               "mode) %.3f px%s", r->turns, r->land[0], r->land[1],
+               glide ? "" : " (NO GLIDE ONTO THE NEXT WINDOW)");
     printf(" | unpainted %ld", r->unpainted_max);
     if (r->unp_first_s >= 0)
         printf(" (first @%.2fs %c at %d,%d)", r->unp_first_s,
@@ -1427,6 +1429,7 @@ typedef struct {
 extern void u0_hx_cur_open(int64_t, hcur_t *);
 extern void u0_hx_cur_run(uint32_t, hcur_t *);
 extern void u0_hx_cur_speed(float);
+extern void u0_hx_cur_input(uint8_t, uint32_t, float) __attribute__((weak));
 extern void u0_hx_render_strip(int, int64_t, int);
 static int his_px(int n, int64_t t)   /* his pixels on the glass at t */
 {
@@ -1464,7 +1467,19 @@ static int his_px(int n, int64_t t)   /* his pixels on the glass at t */
     return tot;
 }
 typedef struct { const char *what; int n; int64_t a0; int64_t wall0_s; int nwin;
-                 int spd_set; float spd; } ccase_t;
+                 int spd_set; float spd; int user; } ccase_t;
+/* (rc9) THE CURTAIN WINS NEAR THE TURN (the owner's choice): in each window
+   of a 'user' case, walk inputs at these steps before its end - steering
+   in the wind-down, a jump in the exit, steering and 'walk to' inside the
+   glide. Until rc9 USER mode (10 s after any input) stood the curtain and
+   the glide down: he was on the glass at the turn, and it jumped. */
+static const struct { uint32_t before; uint8_t act; float arg; } k_cur_user[] = {
+    { 450, 5, -0.5f },    /* walk to the glass's middle, 14.9 s before the turn */
+    { 240, 3, 0 },        /* walk stop, 7.9 s: in the exit */
+    { 150, 4, 0 },        /* walk jump, 5.0 s */
+    { 90, 5, -0.5f },     /* walk to the middle again, 3.0 s: inside the glide */
+    { 30, 3, 0 },         /* walk stop, 1.0 s: he would stand there */
+};
 /* (rc7) THE GLIDE's promise, past the land an even camera has at a turn
    (0.04-0.07 px): none - it lands on the next window's start - unless the
    gap is beyond the 1,060 px it closes (106 steps at 10 px: a walk speed
@@ -1497,6 +1512,15 @@ static int curtain_one(const ccase_t *c)
         int po = his_px(c->n, o.t_open);
         u0_hx_cur_run(o.win / 2, &o);
         int pm = his_px(c->n, o.t_mid);
+        if (c->user) {
+            if (!u0_hx_cur_input) { printf("CURTAIN %s: this tree has no input hook\n",
+                                           c->what); return 0; }
+            for (unsigned k = 0; k < sizeof(k_cur_user) / sizeof(k_cur_user[0]); k++) {
+                uint32_t at = o.win - k_cur_user[k].before;
+                u0_hx_cur_run(at - 3, &o);          /* it arrives 3 steps early */
+                u0_hx_cur_input(k_cur_user[k].act, at, k_cur_user[k].arg);
+            }
+        }
         u0_hx_cur_run(o.win, &o);
         int pe = his_px(c->n, o.t_last);
         /* where the next starts, less where this ends, less an even
@@ -1573,6 +1597,11 @@ static int curtain_test(void)
         { "the world stands (speed 0)", 2, 13266, 9 * 3600 + 40 * 60, 5, 1, 0.0f },
         { "backward at -0.5",           2, 13266, 9 * 3600 + 40 * 60, 5, 1, -0.5f },
         { "backward at -2",             2, 13266, 9 * 3600 + 40 * 60, 4, 1, -2.0f },
+        /* (rc9) a user driving him into every turn: the curtain wins */
+        { "USER mode into the turn, 2 panels", 2, 13266, 9 * 3600 + 40 * 60, 8, 0, 0, 1 },
+        { "USER mode into the turn, 3, dusk", 3, 13266, 19 * 3600 + 40 * 60, 8, 0, 0, 1 },
+        { "USER mode into the turn, 8 panels", 8, 13266, 21 * 3600, 6, 0, 0, 1 },
+        { "USER mode, walking at 0.5", 2, 13266, 9 * 3600 + 40 * 60, 5, 1, 0.5f, 1 },
     };
     int ok = 1;
     for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {

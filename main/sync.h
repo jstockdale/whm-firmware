@@ -96,12 +96,14 @@ void      whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
    unverified name until one expires - never more than two - and never
    moves or evicts a verified entry. So a LAN host WITHOUT THE FLEET KEY
    can add a destination (a name the fleet has not verified) but cannot
-   take a verified panel off the table. The key is not hard to get yet
-   (0.74.2 review #1): the anchor wraps it to any newly pinned name (B-3,
-   open until the 0.76.0 security round), so a host that pins itself can
-   forge verified copies too. Use the table to send what would otherwise
-   be a broadcast (held for DTIM, no ACK, basic rate) to each panel
-   directly - not as a trust boundary. */
+   take a verified panel off the table. Until rc9 the key was not hard to
+   get (0.74.2 review #1): the anchor wrapped it to any newly pinned name
+   (B-3). Since 0.74.2-rc9 it wraps the key only to pins a person approved
+   (crypto_id.c), so a verified entry is a panel holding the fleet key; a
+   verified entry whose name is an approved pin is what /fw serves without
+   the token (whm_sync_peer_ok). Use the table to send what would
+   otherwise be a broadcast (held for DTIM, no ACK, basic rate) to each
+   panel directly. */
 #define WHM_SYNC_UPEER_TTL_MS 20000
 typedef struct {
     char     name[16];
@@ -112,8 +114,17 @@ int       whm_sync_upeers(whm_sync_upeer_t *out, int max);  /* fresh ones */
 /* send buf to every fresh peer by unicast, or once by broadcast when none
    is known; returns the unicast count (0 = broadcast) or -1 on failure */
 int       whm_sync_sendto_peers(const void *buf, int len);
-bool whm_sync_secure_status(bool *strict);
-void whm_sync_secure_strict(bool on);
+bool whm_sync_secure_status(bool *strict);   /* keyed? *strict: as it is now */
+int  whm_sync_secure_mode(void);             /* (rc9) 0 auto, 1 on, 2 off */
+void whm_sync_secure_set_mode(int m);
+/* (rc9) a new fleet key, on the anchor only (keys forget, secure rekey) */
+esp_err_t whm_sync_rekey(const char *why);
+/* (rc9) the peer at this IPv4 (network order) holds the fleet key (its
+   verified announce copy came from there) and is an approved pin: /fw */
+bool whm_sync_peer_ok(uint32_t ip4);
+/* (rc9) host ("one.local", "One", "192.168.1.20") is a panel of this
+   fleet: ota sends it the write token */
+bool whm_sync_fleet_host(const char *host);
 int whm_sync_peer_iter(int i, char n16[16], char f12[12],
                        uint32_t *age_ms, uint8_t *role);
 void whm_sync_brief(int *role, int *fresh, int *stale,
@@ -121,6 +132,33 @@ void whm_sync_brief(int *role, int *fresh, int *stale,
 void whm_sync_set_tap(void (*cb)(const uint8_t *, int));
 void whm_sync_inject(const uint8_t *buf, int len, bool rebroadcast);
 esp_err_t whm_sync_fleet_send_to(const char *target, const char *line);
+/* (rc9) the same line, signed and sent, but not run here (an approval the
+   anchor passes on) */
+esp_err_t whm_sync_fleet_send_others(const char *target, const char *line);
+/* (rc9) THE BRIDGE: a fleet line the paired watch tunneled, signed by this
+   panel when it is one the watch could always send (shows, plays, reads),
+   then sent; ESP_ERR_NOT_ALLOWED otherwise */
+esp_err_t whm_sync_tunnel_line(const char *target, const char *line);
+/* (rc9) a state packet the paired watch tunneled (a walk input, type 11),
+   sealed with the fleet key, then injected here and broadcast */
+bool whm_sync_tunnel_state(const uint8_t *buf, int len);
+/* (rc9) THE TUNNEL'S DOOR: one datagram from the paired watch (a WHMCAST
+   frame's payload), sorted and sent on - or not. WHM_TUN_LINE: an unsigned
+   fleet line, its target and line copied out for the caller to sign on
+   the console task (whm_sync_tunnel_line) */
+enum { WHM_TUN_NOT = -1,         /* not forwarded: not a type the tunnel carries */
+       WHM_TUN_VERBATIM = 0,     /* signed (284 B) or sealed (52/60 B): sent as is */
+       WHM_TUN_SEALED = 1,       /* an unsealed walk input: sealed here, sent */
+       WHM_TUN_LINE = 2,         /* an unsigned line: for the caller to sign */
+       WHM_TUN_BADSIZE = 3 };    /* a walk input of another size: dropped */
+int whm_sync_tunnel_rx(const uint8_t *p, int len, char target[16], char line[160]);
+/* (rc9) inside a fleet line: it came signed from this panel's anchor */
+bool whm_sync_exec_from_anchor(void);
+/* (rc9) the anchor passes a pin change on: 1 approve (name, pk; then the
+   rest of the list to that panel), 2 forget (name), 3 push the list (to a
+   panel, or NULL: every panel) - signed lines, from a task of their own */
+esp_err_t whm_sync_keys_tell(int verb, const char *name, const uint8_t *pk,
+                             const char *to);
 uint32_t  whm_sync_lead_ms(void);          /* the configured lead */
 void      whm_sync_set_lead_ms(uint32_t ms);
 void      whm_sync_set_lead_adapt(bool on);  /* adaptive lead (0.74.2) */

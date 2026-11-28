@@ -15,6 +15,7 @@
 #include <dirent.h>
 #include <arpa/inet.h>
 #include "sim.h"
+#include "monocypher.h"     /* (rc9) the harness signs and seals as a forger */
 #if !HV_OLD          /* a tree that has the contract: it must be OURS */
 #include "whm_media.h"
 #include "sync.h"
@@ -138,7 +139,10 @@ static int conductor(void)
     for (int u = 0; u < g_nunits; u++) if (U[u].hv_sync_role && U[u].hv_sync_role() == 1) return u;
     return 0;
 }
-static void boot(int n)
+/* ready: wait until every panel holds the one fleet key and knows its
+   peers (a fleet whose panels approved each other - the default, seeded
+   pins); false: a fleet that trusts nobody yet (g_hv_seed_pins = 0) */
+static void boot_ex(int n, bool ready)
 {
     char d[600];
     snprintf(d, sizeof(d), "%s/%d", getenv("HV_SD") ? getenv("HV_SD") : "/tmp/hv", (int)getpid());
@@ -147,11 +151,17 @@ static void boot(int n)
     if (system(cmd)) {}
     sim_reset(n, d);
     sim_boot_units();
+    if (!ready) {
+        sim_run_for(2000000);
+        printf("  fleet: %d panels up (not waiting for a key)\n", n);
+        return;
+    }
     bool ok = sim_run_until(all_ready, 40000000);
     printf("  fleet: %d panels up, keyed + peers known: %s (t+%.1f s), conductor %s\n",
            n, ok ? "yes" : "NO", (g_now - 7960187LL * 1000000LL) / 1e6, k_names[conductor()]);
     if (!ok) g_fail = 1;
 }
+static void boot(int n) { boot_ex(n, true); }
 
 /* --------------------------------------------------------- the caster */
 typedef struct {
@@ -1082,11 +1092,14 @@ static void s_hostile(void)
     for (int i = 0; i < 4; i++) if (m.len[i] > HV_LIVE_FRAG_PAY) { printf("  test bug: frame > 1 fragment\n"); g_fail = 1; return; }
     uint8_t b[1700];
     uint32_t evil = htonl(0xC0A80163u);                    /* 192.168.1.99 */
-    struct { const char *what; int strict, seal; } pol[] = {
-        { "H1a unsealed, grace (policy: honoured with a SEAL warning)", 0, 0 },
-        { "H1a unsealed, 'secure strict on'", 1, 0 },
-        { "bad seal tag", 0, 2 } };
-    for (int k = 0; k < 3; k++) {
+    /* (rc9) strict is auto: on once keyed (the fleet here is) - an unsealed
+       fragment is drawn only after 'secure strict off' */
+    struct { const char *what; int strict, seal, lit; } pol[] = {
+        { "H1a unsealed, 'secure strict off' (grace: honoured with a SEAL warning)", 0, 0, 1 },
+        { "H1a unsealed, 'secure strict on'", 1, 0, 0 },
+        { "H1a unsealed, the default (rc9: strict once keyed)", -1, 0, 0 },
+        { "bad seal tag", 0, 2, 0 } };
+    for (int k = 0; k < 4; k++) {
         U[1].hv_sync_strict(pol[k].strict);
         sim_log_clear(1);
         int64_t t = g_now;
@@ -1096,11 +1109,11 @@ static void s_hostile(void)
         sim_inject(1, evil, b, n);
         sim_run_for(HV_LIVE_DUE_MS * 1000LL + 600000);
         int lit = lit_frames(1, t);
-        bool expect_lit = pol[k].strict == 0 && pol[k].seal == 0;
+        bool expect_lit = pol[k].lit;
         CHECK(expect_lit ? lit > 0 : lit == 0, "%s: %s", pol[k].what, lit ? "drawn" : "never drawn");
         sim_run_for((HV_LIVE_IDLE_MS + 500) * 1000LL);
     }
-    U[1].hv_sync_strict(0);
+    U[1].hv_sync_strict(-1);
     /* the door and the frame law, sealed with the fleet's own key (a keyed
        member can do this; the shape checks must hold anyway) */
     struct { const char *what; int fi, fn, plen, w, h; int64_t dd; uint32_t tot; int lver; int cut; int rc; } c[] = {
@@ -1586,13 +1599,18 @@ static void s_walker_in(void)
 {
     boot(2);
     if (!U[1].hv_ui_wkq_n) { CHECK(0, "this tree has no walker input queue to watch"); return; }
-    static const struct { int len, sealed; const char *what; } t[4] = {
-        { 36, 0, "v2 (36 B, a 0.74.1 panel)" },
-        { 36, 1, "v2 sealed (52 B, a keyed 0.74.1 panel)" },
-        { 44, 0, "v3 (44 B)" },
-        { 44, 1, "v3 sealed (60 B)" },
+    /* (rc9) a keyed panel takes sealed inputs only (strict once keyed); the
+       unsealed forms reach it again with 'secure strict off' (rows 4-5) */
+    static const struct { int len, sealed, reach, grace; const char *what; } t[6] = {
+        { 36, 0, 0, 0, "v2 (36 B, unsealed) is refused by a keyed panel" },
+        { 36, 1, 1, 0, "v2 sealed (52 B, a keyed 0.74.1 panel) reaches the walker" },
+        { 44, 0, 0, 0, "v3 (44 B, unsealed) is refused by a keyed panel" },
+        { 44, 1, 1, 0, "v3 sealed (60 B) reaches the walker" },
+        { 36, 0, 1, 1, "v2 unsealed reaches it after 'secure strict off'" },
+        { 44, 0, 1, 1, "v3 unsealed reaches it after 'secure strict off'" },
     };
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 6; k++) {
+        U[1].hv_sync_strict(t[k].grace ? 0 : -1);
         uint8_t b[44 + 16];
         memset(b, 0, sizeof(b));
         memcpy(b, "WHML", 4); b[4] = 2; b[5] = 11; b[6] = 4;    /* jump */
@@ -1606,9 +1624,10 @@ static void s_walker_in(void)
         sim_inject(1, sim_ip(0), b, n);
         sim_run_for(50000);
         int q1 = U[1].hv_ui_wkq_n();
-        CHECK(n == t[k].len + 16 * t[k].sealed && q1 > q0,
-              "%s reaches the walker (%d B on the wire)", t[k].what, n);
+        CHECK(n == t[k].len + 16 * t[k].sealed && (t[k].reach ? q1 > q0 : q1 == q0),
+              "%s (%d B on the wire)", t[k].what, n);
     }
+    U[1].hv_sync_strict(-1);
 }
 
 /* SIGNED LINES AFTER A ROUTER REBOOT (0.74.2 review #4): the TSF restarts
@@ -1917,6 +1936,12 @@ static void s_media_pull(void)
    'secure strict off', a 'fleet ...' the panel then SIGNED and sent on.
    Now only what shows, plays or reads runs unsigned; a signed line from a
    panel's own console still runs anything. */
+static int count(const char *s, const char *w)
+{
+    int n = 0;
+    for (const char *q = s; (q = strstr(q, w)); q++) n++;
+    return n;
+}
 static int mk_cmd(uint8_t *b, const char *from, const char *target, int64_t at,
                   const char *line, uint32_t seq)
 {
@@ -1941,6 +1966,27 @@ static int media_files(int u)
     closedir(dp);
     return n;
 }
+/* (rc9) a fleet line signed with a key the harness holds: a panel's own
+   (g_hv_sk, the seeded identities) or a forger's. nonce: the send TSF, as a
+   panel stamps it - distinct per line (a copy of an accepted nonce is a
+   silent duplicate) */
+static int mk_signed(uint8_t *b, const char *from, const uint8_t sk[64],
+                     const char *target, int64_t at, const char *line,
+                     uint32_t seq, int64_t nonce)
+{
+    mk_cmd(b, from, target, at, line, seq);
+    memcpy(b + 212, &nonce, 8);
+    crypto_eddsa_sign(b + 220, sk, b, 220);
+    return 284;
+}
+/* SIGNED OR NOTHING (0.74.2-rc9; the owner: "make sure we sign all of the
+   fleet commands and yes we absolutely should not let just any udp packet
+   change settings"). rc7 ran an unsigned line when it only showed, played
+   or read (B-2, interim) - 'pattern walker', 'sync', 'mp3 vol 0' from any
+   host on the LAN. Now no unsigned line runs: each is refused at the door,
+   counted, said once per 10 s, and answered with nothing (its sender is
+   whoever it claims to be). A signed line from a panel's console still
+   runs anything; a captured one replayed later is a replay. */
 static void s_unsigned(void)
 {
     boot(3);
@@ -1953,51 +1999,56 @@ static void s_unsigned(void)
     }
     sim_run_for(500000);
     uint32_t evil = htonl(0xC0A80163u);       /* 192.168.1.99, nobody's panel */
-    uint8_t b[212];
+    uint8_t b[284];
     int base1 = media_files(1);
-    struct { const char *line; int run; const char *what; } c[] = {
-        { "pattern walker",          1, "'pattern walker' (it shows something) runs" },
-        { "sync media @one.local",   0, "'sync media @one.local' is refused - no file pulled" },
-        { "secure strict off",       0, "'secure strict off' is refused" },
-        { "fleet ota @evil.local force", 0, "'fleet ota ...' is refused - Two signs and sends nothing" },
-        { "Wifi join evil pass",     0, "'Wifi join ...' is refused (any case)" },
-        { "screen bootmode clock",   0, "'screen bootmode' (a setting) is refused" },
-        { "sync",                    1, "'sync' (it only reads) runs" },
-    };
+    static const char *const ln[] = {
+        "pattern walker", "sync", "mp3 vol 0", "sync media @one.local",
+        "secure strict off", "fleet ota @evil.local force", "Wifi join evil pass",
+        "screen bootmode clock", "keys approve Mallory 0123456789abcdef" };
+    const int nl = (int)(sizeof(ln) / sizeof(ln[0]));
     uint32_t seq = 0x5eed0000u;
-    for (size_t k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
-        sim_log_clear(1);
-        mk_cmd(b, "Ghost", "Two", sim_tsf(1) + 300000, c[k].line, ++seq);
-        sim_inject(1, evil, b, 212);
-        sim_run_for(3000000);
-        const char *lg = sim_log(1);
-        char ex[200], rf[200];
-        snprintf(ex, sizeof(ex), "fleet: exec '%s'", c[k].line);
-        snprintf(rf, sizeof(rf), "fleet: REFUSED '%s' from Ghost", c[k].line);
-        bool ran = strstr(lg, ex) != NULL, refused = strstr(lg, rf) != NULL;
-        bool ok = c[k].run ? ran && !refused : !ran && refused;
-        if (k == 1) ok = ok && media_files(1) == base1;
-        if (k == 3) ok = ok && !strstr(lg, "fleet: tx ");
-        if (getenv("HV_DEBUG") || !ok) printf("    Two's log:\n%s\n", lg);
-        CHECK(ok, "an unsigned line: %s", c[k].what);
-    }
-    /* a refused line from a panel that can hear the answer: rc 77, and
-       'sync status' counts every refusal */
+    sim_log_clear(1);
     int snd = conductor() == 1 ? 0 : conductor();
-    sim_log_clear(snd);
-    mk_cmd(b, k_names[snd], "Two", sim_tsf(1) + 300000, "secure strict off", ++seq);
-    sim_inject(1, sim_ip(snd), b, 212);
-    sim_run_for(3000000);
-    char w77[200];
-    snprintf(w77, sizeof(w77), "[Two] secure strict off -> rc 77: refused - it came unsigned; "
-             "only show, play and read lines run unsigned");
-    if (getenv("HV_DEBUG") || !strstr(sim_log(snd), w77))
-        printf("    %s's log:\n%s\n", k_names[snd], sim_log(snd));
-    CHECK(strstr(sim_log(snd), w77) != NULL, "%s, the sender, hears it: '%s'", k_names[snd], w77);
+    for (int k = 0; k < nl; k++) {
+        /* from a stranger's address, and as a panel from that panel's own */
+        mk_cmd(b, k % 2 ? k_names[snd] : "Ghost", "Two", sim_tsf(1) + 300000, ln[k], ++seq);
+        sim_inject(1, k % 2 ? sim_ip(snd) : evil, b, 212);
+        sim_run_for(600000);
+    }
+    sim_run_for(2000000);
+    const char *lg = sim_log(1);
+    int ran = 0, queued = 0;
+    for (int k = 0; k < nl; k++) {
+        char ex[200], q[200];
+        snprintf(ex, sizeof(ex), "fleet: exec '%s'", ln[k]);
+        snprintf(q, sizeof(q), "fleet: queued '%s'", ln[k]);
+        ran += strstr(lg, ex) != NULL;
+        queued += strstr(lg, q) != NULL;
+    }
+    if (getenv("HV_DEBUG") || ran || queued) printf("    Two's log:\n%s\n", lg);
+    CHECK(!ran && !queued, "%d unsigned lines - shows, reads and settings, from a stranger "
+          "and as a panel - none queued, none run (%d queued, %d ran)", nl, queued, ran);
+    CHECK(media_files(1) == base1 && !strstr(lg, "fleet: tx "), "nothing came of them: no "
+          "file pulled, nothing signed and sent on");
+    CHECK(strstr(lg, "fleet: REFUSED an unsigned line from 'Ghost' at 192.168.1.99") != NULL &&
+          strstr(lg, "every fleet line runs signed") != NULL,
+          "the refusal says who and where it came from");
+    CHECK(count(lg, "fleet: REFUSED an unsigned line") <= 1, "said at most once in the 10 s "
+          "(%d; a forger sets no rate here)", count(lg, "fleet: REFUSED an unsigned line"));
+    char w[64];
+    snprintf(w, sizeof(w), "[Two] ");
+    CHECK(!strstr(sim_log(snd), w), "no answer goes back to the panel it named (%s heard "
+          "nothing from Two)", k_names[snd]);
     sim_log_clear(1);
     if (U[1].whm_sync_status_print) U[1].whm_sync_status_print();
-    CHECK(strstr(sim_log(1), "refused unsigned=6\n") != NULL, "'sync status' on Two counts "
-          "the six refusals ('refused unsigned=6')");
+    char rw[48];
+    snprintf(rw, sizeof(rw), "refused unsigned=%d\n", nl);
+    CHECK(strstr(sim_log(1), rw) != NULL, "'sync status' on Two counts every one ('%.*s')",
+          (int)strlen(rw) - 1, rw);
+    char rw2[48];
+    snprintf(rw2, sizeof(rw2), "trust:  unsigned=%d ", nl);
+    CHECK(strstr(sim_log(1), rw2) != NULL, "and its last line says it too - the line a fleet "
+          "query brings back ('%s')", rw2);
     /* the same verb, signed: a panel's own console signs its fleet lines */
     int cnd = conductor();
     if (cnd == 1) cnd = 0;
@@ -2007,6 +2058,26 @@ static void s_unsigned(void)
     CHECK(media_files(1) == base1 + 3 && strstr(sim_log(1), "fleet: exec 'sync media @one.local'"),
           "a signed line from %s's console runs it: three files on Two (%d of 3)",
           k_names[cnd], media_files(1) - base1);
+    /* (rc9) the bench's view: the anchor asks Two, and Two's trust line
+       comes back as its answer (the last line 'sync status' prints) */
+    sim_log_clear(cnd);
+    sim_console(cnd, "fleet @Two sync status");
+    sim_run_for(3000000);
+    snprintf(w, sizeof(w), "[Two] sync status -> trust:  unsigned=%d ", nl);
+    CHECK(strstr(sim_log(cnd), w) != NULL, "'fleet @Two sync status' on %s: Two's trust line "
+          "comes back ('%s')", k_names[cnd], w);
+    /* a line its sender signed 12.5 s ago - a copy kept and sent again -
+       is outside the 10 s window: a replay, dropped and counted */
+    sim_log_clear(1);
+    uint8_t rp[284];
+    mk_signed(rp, k_names[cnd], g_hv_sk[cnd], "Two", sim_tsf(1) + 300000,
+              "pattern life", 0x77770001u, sim_tsf(1) - 12500000);
+    sim_inject(1, sim_ip(cnd), rp, 284);
+    sim_run_for(2000000);
+    CHECK(!strstr(sim_log(1), "fleet: exec 'pattern life'") &&
+          strstr(sim_log(1), "REPLAY/EXPIRED") != NULL,
+          "a line signed 12.5 s ago (its nonce outside the 10 s window) is dropped as a "
+          "replay");
 }
 
 /* THE WALKER API TAKES THE TOKEN (0.74.2-rc7). GET /walk/<verb> steered
@@ -2050,12 +2121,6 @@ static void s_walk_token(void)
    Wi-Fi not up yet - made itself anchor and minted a fleet key; when it
    joined it outranked the anchor it found, which threw its key away, and
    the fleet logged BAD TAG for seconds. */
-static int count(const char *s, const char *w)
-{
-    int n = 0;
-    for (const char *q = s; (q = strstr(q, w)); q++) n++;
-    return n;
-}
 static void s_boot_net(void)
 {
     hv_boot_prio[2] = 200;                    /* Three, as One on the bench */
@@ -2349,12 +2414,13 @@ static void s_dropped(void)
     /* five lines from the conductor, due 2 s on, on the wire at once (a
        console line takes the harness 120 ms - five would not fit in one
        lead) */
-    uint8_t b[212];
+    uint8_t b[284];                       /* (rc9) signed, as a panel sends */
     uint32_t seq = 0xd7090000u;
     int64_t due = sim_tsf(tgt) + 2000000;
     for (int i = 0; i < 5; i++) {
-        mk_cmd(b, k_names[cnd], k_names[tgt], due, ln[i], ++seq);
-        sim_inject(tgt, sim_ip(cnd), b, 212);
+        mk_signed(b, k_names[cnd], g_hv_sk[cnd], k_names[tgt], due, ln[i], ++seq,
+                  sim_tsf(tgt) + i);
+        sim_inject(tgt, sim_ip(cnd), b, 284);
     }
     sim_run_for(4000000);
     const char *lt = sim_log(tgt), *lc = sim_log(cnd);
@@ -2424,6 +2490,683 @@ static void s_status(void)
           k_names[u], ro, an);
 }
 
+/* ===================== rc9: trust - approved identities, the sealed state
+   plane, the fleet's firmware, the watch's bridge. Each scenario plays one
+   attack against a fleet the harness boots as an upgraded one (each panel
+   has the others pinned in rc8's form: rc9 keeps them approved); each fails
+   on rc8 (93bacd3) and passes on rc9. The forger is the harness: it holds
+   the panels' public keys (anyone on the LAN hears them) and keys of its
+   own, never a panel's secret or the fleet key. */
+static uint32_t g_evil = 0;
+static uint32_t evil_ip(void) { return htonl(0xC0A80163u); }   /* .1.99 */
+static void forger_keys(uint32_t tag, uint8_t sk[64], uint8_t pk[32],
+                        uint8_t xsk[32], uint8_t xpk[32])
+{
+    uint8_t seed[32];
+    for (int i = 0; i < 32; i++) seed[i] = (uint8_t)(tag * 131 + i * 17 + 3);
+    crypto_eddsa_key_pair(sk, pk, seed);
+    for (int i = 0; i < 32; i++) xsk[i] = (uint8_t)(tag * 71 + i * 29 + 1);
+    crypto_x25519_public_key(xpk, xsk);
+}
+/* an IDENT: rc8's 88 B (sk NULL), or rc9's 152 B signed by sk */
+static int mk_ident(uint8_t *b, const char *name, const uint8_t pk[32],
+                    const uint8_t xpk[32], const uint8_t *sk)
+{
+    memset(b, 0, 152);
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 13;
+    strncpy((char *)b + 8, name, 15);
+    memcpy(b + 24, pk, 32);
+    memcpy(b + 56, xpk, 32);
+    if (!sk) return 88;
+    crypto_eddsa_sign(b + 88, sk, b, 88);
+    return 152;
+}
+/* a bare announce (62 B): role byte, prio, the clock pair */
+static int mk_ann(uint8_t *a, const char *name, uint8_t role, uint8_t prio,
+                  int64_t epoch_us, int64_t tsf_us, uint16_t seq)
+{
+    memset(a, 0, 62);
+    memcpy(a, "WHML", 4); a[4] = 1; a[5] = 1; a[6] = role; a[7] = prio;
+    memcpy(a + 8, &seq, 2);
+    strncpy((char *)a + 10, name, 15);
+    strcpy((char *)a + 26, "0.74.2-rc9");
+    memcpy(a + 38, &epoch_us, 8);
+    memcpy(a + 46, &tsf_us, 8);
+    return 62;
+}
+static void inject_all(const void *b, int n, uint32_t ip)
+{
+    for (int u = 0; u < g_nunits; u++) sim_inject(u, ip, b, n);
+}
+/* every keywrap one panel sent to a name since the recorder started, and
+   how many of them open with the exchange key a forger holds */
+static void wraps_to(int from, const char *to, const uint8_t xsk[32],
+                     const uint8_t their_xpk[32], const uint8_t key[32],
+                     int *nw, int *opened)
+{
+    *nw = *opened = 0;
+    uint8_t kp[32], out[32];
+    crypto_x25519(kp, xsk, their_xpk);
+    for (int i = 0; i < g_ntxrec; i++) {
+        txrec_t *r = &g_txrec[i];
+        if (r->u != from || r->type != 14 || r->n != 112 ||
+            strncmp((char *)r->b + 24, to, 16)) continue;
+        (*nw)++;
+        if (crypto_aead_unlock(out, r->b + 96, kp, r->b + 40, NULL, 0, r->b + 64, 32) == 0 &&
+            !memcmp(out, key, 32))
+            (*opened)++;
+    }
+}
+
+/* THE EXCHANGE KEY, SWAPPED (rc8's hole, found writing rc9). rc8 took any
+   IDENT carrying a pinned name's Ed25519 key - public, on the air every few
+   seconds - as that name's, and replaced its X25519 key with the one it
+   carried. So: (1) the forger's key under Two's name at the anchor, and the
+   anchor's next keywrap to Two opened with the forger's key - the fleet
+   key; (2) the forger's key under the anchor's name at Two, and a wrap
+   "from the anchor" made with it was adopted - every seal Two made after
+   was the forger's. rc9: an approved pin's exchange key changes only by a
+   signed IDENT from its own key. */
+static void s_xpk_swap(void)
+{
+    boot(3);
+    int cnd = conductor(), vic = cnd == 1 ? 2 : 1;
+    uint8_t fsk[64], fpk[32], fxsk[32], fxpk[32], b[160];
+    forger_keys(1, fsk, fpk, fxsk, fxpk);
+    int n = mk_ident(b, k_names[vic], g_hv_pk[vic], fxpk, NULL);
+    g_ntxrec = 0;
+    g_txrec_on = 1;
+    for (int k = 0; k < 8; k++) {
+        sim_inject(cnd, evil_ip(), b, n);
+        sim_run_for(1000000);
+    }
+    g_txrec_on = 0;
+    uint8_t key[32];
+    int keyed = U[cnd].hv_sync_key(key), nw, op;
+    wraps_to(cnd, k_names[vic], fxsk, g_hv_xpk[cnd], key, &nw, &op);
+    CHECK(keyed && nw > 0, "the anchor (%s) went on wrapping the fleet key to %s (%d wraps in 8 s)",
+          k_names[cnd], k_names[vic], nw);
+    CHECK(op == 0, "an unsigned IDENT with %s's key and the forger's exchange key: none of "
+          "the anchor's wraps to %s opens with the forger's (%d of %d did - the fleet key)",
+          k_names[vic], k_names[vic], op, nw);
+    if (getenv("HV_DEBUG") || op) printf("    %s's log:\n%s\n", k_names[cnd], sim_log(cnd));
+    CHECK(strstr(sim_log(cnd), "carries an exchange key") != NULL ||
+          strstr(sim_log(cnd), "carries another exchange key") != NULL,
+          "and the anchor says it ignored it");
+    /* (2) the anchor's exchange key, swapped at the victim; then a wrap
+       "from the anchor" with the forger's key */
+    n = mk_ident(b, k_names[cnd], g_hv_pk[cnd], fxpk, NULL);
+    sim_inject(vic, evil_ip(), b, n);
+    sim_run_for(200000);
+    uint8_t w[112], kp[32], evilk[32];
+    memset(w, 0, sizeof(w));
+    memcpy(w, "WHML", 4); w[4] = 2; w[5] = 14;
+    strncpy((char *)w + 8, k_names[cnd], 15);
+    strncpy((char *)w + 24, k_names[vic], 15);
+    for (int i = 0; i < 24; i++) w[40 + i] = (uint8_t)(i * 13 + 7);
+    for (int i = 0; i < 32; i++) evilk[i] = (uint8_t)(0xE0 ^ i);
+    crypto_x25519(kp, fxsk, g_hv_xpk[vic]);
+    crypto_aead_lock(w + 64, w + 96, kp, w + 40, NULL, 0, evilk, 32);
+    sim_inject(vic, evil_ip(), w, sizeof(w));
+    sim_run_for(200000);
+    uint8_t vk[32];
+    U[vic].hv_sync_key(vk);
+    CHECK(memcmp(vk, evilk, 32) != 0, "a wrap 'from the anchor' made with the forger's key, "
+          "after an unsigned IDENT gave the anchor's name the forger's exchange key: %s "
+          "keeps the fleet's key", k_names[vic]);
+    CHECK(U[vic].hv_sync_key_fp() == U[cnd].hv_sync_key_fp(), "and %s still shares the "
+          "anchor's key", k_names[vic]);
+}
+
+/* A NEW NAME, TRUSTED ON SIGHT (B-3). rc8 pinned the first IDENT heard for
+   any name: one IDENT and one announce as "Mallory", and within 3 s the
+   anchor wrapped the fleet key to it, and a line Mallory signed ran on every
+   panel. rc9: Mallory is pending until a person approves it; nothing is
+   wrapped to it, and its signed line is dropped. */
+static void s_tofu_name(void)
+{
+    boot(3);
+    int cnd = conductor(), m = (cnd + 1) % 3;
+    uint8_t msk[64], mpk[32], mxsk[32], mxpk[32], b[160], a[62];
+    forger_keys(2, msk, mpk, mxsk, mxpk);
+    g_ntxrec = 0;
+    g_txrec_on = 1;
+    for (int k = 0; k < 8; k++) {
+        int n = mk_ident(b, "Mallory", mpk, mxpk, NULL);
+        inject_all(b, n, evil_ip());
+        n = mk_ident(b, "Mallory", mpk, mxpk, msk);
+        inject_all(b, n, evil_ip());
+        mk_ann(a, "Mallory", WHM_SYNC_MEMBER, 100, 0, sim_tsf(0), (uint16_t)k);
+        inject_all(a, 62, evil_ip());
+        sim_run_for(1000000);
+    }
+    g_txrec_on = 0;
+    uint8_t key[32];
+    U[cnd].hv_sync_key(key);
+    int nw, op;
+    wraps_to(cnd, "Mallory", mxsk, g_hv_xpk[cnd], key, &nw, &op);
+    CHECK(op == 0 && nw == 0, "IDENTs and announces as 'Mallory' for 8 s: the anchor wraps "
+          "the fleet key to it %d times (%d opened by Mallory)", nw, op);
+    CHECK(U[cnd].whm_pin_approved && !U[cnd].whm_pin_approved("Mallory") &&
+          U[cnd].whm_pend_count && U[cnd].whm_pend_count() >= 1,
+          "Mallory is pending on the anchor, not approved");
+    sim_log_clear(m);
+    uint8_t c[284];
+    mk_signed(c, "Mallory", msk, "", sim_tsf(m) + 300000, "pattern life", 0x4d410001u,
+              sim_tsf(m));
+    sim_inject(m, evil_ip(), c, 284);
+    sim_run_for(2000000);
+    CHECK(!strstr(sim_log(m), "fleet: exec 'pattern life'") &&
+          strstr(sim_log(m), "Mallory is not approved here") != NULL,
+          "a line Mallory signed is dropped on %s, which says why", k_names[m]);
+}
+
+/* WHO IS THE ANCHOR (B-4). rc8 elected from bare announces: one naming a
+   panel that does not exist "anchor", prio 255, made every member follow
+   it - and the real anchor step down. rc9: a keyed panel takes claims from
+   verified copies alone (sealed over the announce and its sender's
+   address). */
+static void s_claim_spoof(void)
+{
+    boot(3);
+    int cnd = conductor();
+    uint8_t a[62];
+    for (int k = 0; k < 12; k++) {
+        mk_ann(a, "Zed", 0x80 | WHM_SYNC_CONDUCTOR, 255, 0, sim_tsf(0), (uint16_t)(900 + k));
+        inject_all(a, 62, evil_ip());
+        sim_run_for(1000000);
+    }
+    int follow = 0, still = U[cnd].hv_sync_role() == WHM_SYNC_CONDUCTOR;
+    for (int u = 0; u < 3; u++) {
+        if (u == cnd) continue;
+        char an[16];
+        U[u].hv_sync_anchor(an);
+        follow += !strcmp(an, k_names[cnd]);
+        if (getenv("HV_DEBUG")) printf("    %s follows '%s'\n", k_names[u], an);
+    }
+    CHECK(still, "12 s of announces from 'Zed' claiming the anchor at prio 255: %s is still "
+          "the anchor", k_names[cnd]);
+    CHECK(follow == 2, "and both members still follow it (%d of 2)", follow);
+}
+
+/* THE FLEET'S CLOCK (B-4, and an rc8 defect found writing rc9). A member
+   takes the sky clock - the walker's world time - from its anchor's
+   announce. rc8 took it from any bare announce in the anchor's name with
+   the plain conductor role byte: an hour-off epoch moved it. And it never
+   took it from the anchor itself: an elected anchor's role byte carries
+   bit 7, and rc8 compared the whole byte. rc9: from the anchor's verified
+   copy, the role's low bits. */
+static void s_clock_spoof(void)
+{
+    boot(2);
+    int cnd = conductor(), m = cnd ^ 1;
+    sim_run_for(3000000);
+    int64_t mine = U[m].hv_ui_sky_off(), anch = U[cnd].hv_ui_sky_off();
+    CHECK(mine != INT64_MIN && mine == anch, "the member takes its anchor's sky clock "
+          "(member %lld s, anchor %lld s)", (long long)mine, (long long)anch);
+    uint8_t a[62];
+    int64_t tsf = sim_tsf(m);
+    int64_t epoch = hv_wall_us(m) + 3600LL * 1000000;           /* an hour on */
+    for (int k = 0; k < 3; k++) {
+        mk_ann(a, k_names[cnd], WHM_SYNC_CONDUCTOR, 200, epoch, tsf, (uint16_t)(700 + k));
+        sim_inject(m, evil_ip(), a, 62);
+        sim_run_for(300000);
+    }
+    int64_t after = U[m].hv_ui_sky_off();
+    CHECK(after == mine, "a bare announce in the anchor's name, an hour off: the member's sky "
+          "clock does not move (%lld s -> %lld s)", (long long)mine, (long long)after);
+}
+
+/* THE STATE PLANE, SEALED (S3, S4). rc8 took unsealed state packets
+   unless 'secure strict on' was set, and four types were never sealed: a
+   life edge (another panel's cells written into this one's board), the DJ
+   announce (every panel tunes in), the NYE takeover (every panel's
+   display). rc9: strict once keyed; all four sealed by their senders. */
+static void s_state_sealed(void)
+{
+    boot(2);
+    int cnd = conductor(), m = cnd ^ 1;
+    uint8_t b[160];
+    /* a walk input, v3 */
+    int q0 = U[m].hv_ui_wkq_n ? U[m].hv_ui_wkq_n() : 0;
+    memset(b, 0, sizeof(b));
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 11; b[6] = 4;
+    uint32_t ex = 50, sq = 0x6000;
+    memcpy(b + 8, &ex, 4); memcpy(b + 12, &sq, 4);
+    strcpy((char *)b + 16, "Ghost");
+    int64_t an = 5;
+    memcpy(b + 36, &an, 8);
+    sim_inject(m, evil_ip(), b, 44);
+    sim_run_for(100000);
+    int q1 = U[m].hv_ui_wkq_n ? U[m].hv_ui_wkq_n() : 0;
+    CHECK(q1 == q0, "an unsealed walk input from a stranger: refused (queue %d -> %d)", q0, q1);
+    /* a life edge into strip 6 */
+    memset(b, 0, sizeof(b));
+    memcpy(b, "WHML", 4); b[4] = 1; b[5] = 2; b[6] = 6; b[7] = 1;
+    uint32_t gen = 777;
+    memcpy(b + 8, &gen, 4);
+    memset(b + 12, 9, 64);                 /* whm_life_edge_t: 76 B */
+    sim_inject(m, evil_ip(), b, 76);
+    sim_run_for(100000);
+    uint8_t cells[64];
+    uint32_t g2 = 0;
+    bool got = U[m].whm_sync_life_edge && U[m].whm_sync_life_edge(6, 1, cells, &g2);
+    CHECK(!got, "an unsealed life edge: not stored (rc8 wrote it into the board)");
+    int n = U[cnd].hv_sync_seal(b, 76);
+    sim_log_clear(m);
+    sim_inject(m, sim_ip(cnd), b, n);
+    sim_run_for(100000);
+    got = U[m].whm_sync_life_edge && U[m].whm_sync_life_edge(6, 1, cells, &g2);
+    if (getenv("HV_DEBUG") || !got) printf("    %s's log:\n%s\n", k_names[m], sim_log(m));
+    CHECK(n == 92 && got && g2 == 777, "the same edge sealed with the fleet key: stored (%d B)", n);
+    /* the NYE takeover */
+    uint32_t y0 = U[m].hv_ui_nye_seq();
+    memset(b, 0, sizeof(b));
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 7;
+    uint16_t yr = 2027;
+    memcpy(b + 6, &yr, 2);
+    uint32_t nsq = 0x7000;
+    memcpy(b + 8, &nsq, 4);
+    strcpy((char *)b + 12, "Ghost");
+    strcpy((char *)b + 28, "UTC");
+    int64_t st = sim_tsf(m) + 1000000;
+    memcpy(b + 36, &st, 8);
+    sim_inject(m, evil_ip(), b, 44);
+    sim_run_for(100000);
+    uint32_t y1 = U[m].hv_ui_nye_seq();
+    CHECK(y1 == y0, "an unsealed NYE takeover: refused (joins %u -> %u)", y0, y1);
+    /* the DJ announce */
+    int d0 = U[m].hv_dj_rx();
+    memset(b, 0, sizeof(b));
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 6; b[6] = 1; b[7] = 2;
+    uint32_t dsq = 0x8000, rate = 44100;
+    memcpy(b + 8, &dsq, 4); memcpy(b + 12, &rate, 4);
+    strcpy((char *)b + 16, "Ghost");
+    strcpy((char *)b + 32, "tune in");
+    sim_inject(m, evil_ip(), b, 96);
+    sim_run_for(100000);
+    int d1 = U[m].hv_dj_rx();
+    CHECK(d1 == d0, "an unsealed DJ announce: refused (the player took %d)", d1 - d0);
+    /* the senders seal their own: the anchor's NYE and life edge on the air */
+    g_ntxrec = 0;
+    g_txrec_on = 1;
+    if (U[cnd].whm_sync_nye_send) U[cnd].whm_sync_nye_send("UTC", 2027, sim_tsf(cnd) + 5000000);
+    sim_run_for(300000);
+    g_txrec_on = 0;
+    int nye_n = 0, nye_sealed = 0;
+    for (int i = 0; i < g_ntxrec; i++)
+        if (g_txrec[i].u == cnd && g_txrec[i].type == 7) {
+            nye_n++;
+            nye_sealed += g_txrec[i].n == 44 + 16;
+        }
+    CHECK(nye_n > 0 && nye_sealed == nye_n, "the anchor's own NYE beacon goes out sealed "
+          "(%d of %d copies)", nye_sealed, nye_n);
+    CHECK(U[m].hv_ui_nye_seq() != y1, "and the member takes it");
+}
+
+/* THE FLEET'S FIRMWARE (B-16b). /fw served the panel's image to anyone on
+   the LAN - and the image holds what was compiled into it (the SoftAP's
+   password among it). rc9: to an approved panel whose verified copy came
+   from the asking address, or to the write token. */
+static void s_fw_auth(void)
+{
+    boot(2);
+    static uint8_t img[65536];
+    for (int i = 0; i < (int)sizeof(img); i++) img[i] = (uint8_t)(i * 7 + 1);
+    img[0] = 0xE9;
+    hv_fw.b = img; hv_fw.size = sizeof(img); hv_fw.image_len = sizeof(img);
+    sim_fw_rx_t r;
+    sim_http_auth("");
+    g_fw_client_ip = evil_ip();
+    sim_http_fw(0, "/fw", "image", &r);
+    CHECK(r.status == 401, "a LAN host without the token asks for /fw: %d (%zu B; rc8 "
+          "served it the image)", r.status, r.n);
+    free(r.body);
+    sim_http_auth("Bearer 0123456789abcdef01234567");
+    sim_http_fw(0, "/fw", "image", &r);
+    CHECK(r.status == 401, "with a wrong token: %d", r.status);
+    free(r.body);
+    sim_http_auth("auto");
+    sim_http_fw(0, "/fw", "image", &r);
+    CHECK(r.status == 200 && r.n == sizeof(img), "with the write token: %d (%zu B)", r.status, r.n);
+    free(r.body);
+    sim_run_for(6000000);                    /* Two's next verified copy (5 s) */
+    sim_http_auth("");
+    g_fw_client_ip = sim_ip(1);              /* Two: approved, verified */
+    if (getenv("HV_DEBUG")) {
+        printf("    peer_ok(Two) = %d, approved(Two) = %d\n",
+               U[0].whm_sync_peer_ok(sim_ip(1)), U[0].whm_pin_approved("Two"));
+        U[0].whm_sync_status_print();
+        printf("%s\n", sim_log(0));
+    }
+    sim_http_fw(0, "/fw", "image", &r);
+    CHECK(r.status == 200 && r.n == sizeof(img), "from Two's own address, no token (an rc8 "
+          "panel pulling during the upgrade sends none): %d (%zu B)", r.status, r.n);
+    free(r.body);
+    sim_http_auth("auto");
+    g_fw_client_ip = 0;
+    hv_fw.b = NULL; hv_fw.size = 0;
+}
+
+/* THE WATCH'S BRIDGE (S6). The paired watch reaches the fleet through its
+   panel; rc8 put its datagrams on the LAN as they came - an unsealed walk
+   input, an unsigned line - the forms rc9 refuses everywhere. rc9: the
+   panel seals the watch's inputs with the fleet key and signs its lines
+   (the verbs they could always run). */
+static void s_bridge(void)
+{
+    boot(3);
+    int cnd = conductor(), br = cnd == 1 ? 2 : 1, o = 3 - cnd - br;
+    uint8_t b[64];
+    memset(b, 0, sizeof(b));
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 11; b[6] = 5;    /* SEEK */
+    uint32_t ex = 0, sq = 7;
+    memcpy(b + 8, &ex, 4); memcpy(b + 12, &sq, 4);
+    strcpy((char *)b + 16, "watch");
+    float x = 144.0f;
+    memcpy(b + 32, &x, 4);
+    int q0 = U[o].hv_ui_wkq_n ? U[o].hv_ui_wkq_n() : 0;
+    g_ntxrec = 0;
+    g_txrec_on = 1;
+    /* the tunnel's door (whm_sync_tunnel_rx, what whlink_glue.c hands each
+       WHMCAST datagram to); an older tree: what its glue did */
+    char tg[16] = "", ln9[160] = "";
+    int tr = 99;
+    if (U[br].whm_sync_tunnel_rx) tr = U[br].whm_sync_tunnel_rx(b, 36, tg, ln9);
+    else if (U[br].whm_sync_tunnel_state) U[br].whm_sync_tunnel_state(b, 36);
+    else U[br].whm_sync_inject(b, 36, true);      /* what rc8's bridge did */
+    sim_run_for(200000);
+    g_txrec_on = 0;
+    int on_air = 0, sealed = 0;
+    for (int i = 0; i < g_ntxrec; i++)
+        if (g_txrec[i].u == br && g_txrec[i].type == 11) {
+            on_air++;
+            sealed += g_txrec[i].n == 36 + 16;
+        }
+    int q1 = U[o].hv_ui_wkq_n ? U[o].hv_ui_wkq_n() : 0;
+    CHECK(on_air > 0 && sealed == on_air && tr == 1, "the watch's walk input, through the "
+          "tunnel's door, goes on the LAN sealed by its panel (%d of %d datagrams; door %d)",
+          sealed, on_air, tr);
+    CHECK(q1 > q0, "and reaches another panel's walker (queue %d -> %d)", q0, q1);
+    bool fn = U[br].whm_sync_tunnel_line != NULL;
+    CHECK(fn, "the bridge signs the watch's lines (whm_sync_tunnel_line)");
+    if (!fn) return;
+    sim_log_clear(o);
+    U[br].whm_sync_tunnel_line(NULL, "pattern walker");
+    sim_run_for(2000000);
+    CHECK(strstr(sim_log(o), "fleet: exec 'pattern walker'") != NULL, "the watch's "
+          "'pattern walker', signed by %s, runs on %s", k_names[br], k_names[o]);
+    sim_log_clear(o);
+    int rc = U[br].whm_sync_tunnel_line(NULL, "secure strict off");
+    sim_run_for(2000000);
+    CHECK(rc != 0 && !strstr(sim_log(o), "fleet: exec 'secure strict off'"), "its 'secure "
+          "strict off' is refused at the bridge - over the tunnel it shows, plays or reads");
+    if (!U[br].whm_sync_tunnel_rx) {
+        CHECK(0, "the tunnel's door sorts what the watch sends (whm_sync_tunnel_rx)");
+        return;
+    }
+    /* the door, each kind: an unsigned line comes back to be signed; a
+       walk input of another size, an IDENT, anything else: not sent on */
+    uint8_t c[212];
+    memset(c, 0, sizeof(c));
+    memcpy(c, "WHML", 4); c[4] = 2; c[5] = 3;
+    strcpy((char *)c + 12, "watch");
+    strcpy((char *)c + 28, k_names[o]);
+    strcpy((char *)c + 52, "pattern walker");
+    memset(tg, 0, sizeof(tg)); memset(ln9, 0, sizeof(ln9));
+    int t1 = U[br].whm_sync_tunnel_rx(c, 212, tg, ln9);
+    CHECK(t1 == 2 && !strcmp(tg, k_names[o]) && !strcmp(ln9, "pattern walker"), "an unsigned "
+          "line comes back from the door to be signed, its target and line whole (door %d, "
+          "'%s' '%s')", t1, tg, ln9);
+    uint8_t id[152];
+    memset(id, 0, sizeof(id));
+    memcpy(id, "WHML", 4); id[4] = 2; id[5] = 13;
+    strcpy((char *)id + 8, "watch");
+    g_ntxrec = 0;
+    g_txrec_on = 1;
+    int t2 = U[br].whm_sync_tunnel_rx(id, 152, tg, ln9);
+    int t3 = U[br].whm_sync_tunnel_rx(b, 40, tg, ln9);
+    int t4 = U[br].whm_sync_tunnel_rx(c, 100, tg, ln9);
+    sim_run_for(200000);
+    g_txrec_on = 0;
+    int sent = 0;
+    for (int i = 0; i < g_ntxrec; i++) sent += g_txrec[i].u == br;
+    CHECK(t2 == -1 && t3 == 3 && t4 == -1 && sent == 0, "an IDENT, a 40 B walk input, a 100 B "
+          "line: none sent on (door %d %d %d; %d datagrams)", t2, t3, t4, sent);
+}
+
+/* THE PINS A PERSON APPROVES (S2), end to end on a fleet that trusts
+   nobody yet: each member approves its anchor; the anchor approves each
+   member, tells the fleet, and hands each the rest of the list; keywraps
+   follow. A member's 'keys forget' over the fleet is refused; the anchor's
+   'keys forget' tells the fleet and gives the others a new key, which the
+   forgotten panel does not get. */
+static void s_keys(void)
+{
+    g_hv_seed_pins = 0;
+    boot_ex(3, false);
+    if (!ufn_have(0, "whm_pin_approved (approved pins)", (void *)U[0].whm_pin_approved)) {
+        g_fail = 1;
+        g_hv_seed_pins = 1;
+        return;
+    }
+    sim_run_for(17000000);                 /* every IDENT heard (15 s) */
+    int cnd = conductor(), m1 = (cnd + 1) % 3, m2 = (cnd + 2) % 3;
+    CHECK(!U[m1].hv_sync_keyed() && !U[m2].hv_sync_keyed(), "nobody approved: the members "
+          "have no fleet key (%d %d)", U[m1].hv_sync_keyed(), U[m2].hv_sync_keyed());
+    char ln[96];
+    snprintf(ln, sizeof(ln), "keys approve %s", k_names[cnd]);
+    int r1 = sim_console(m1, ln), r2 = sim_console(m2, ln);
+    CHECK(r1 == 0 && r2 == 0, "each member approves its anchor ('%s': rc %d, %d)", ln, r1, r2);
+    sim_log_clear(cnd);
+    snprintf(ln, sizeof(ln), "keys approve %s", k_names[m1]);
+    int r3 = sim_console(cnd, ln);
+    sim_run_for(3000000);
+    snprintf(ln, sizeof(ln), "keys approve %s", k_names[m2]);
+    int r4 = sim_console(cnd, ln);
+    sim_run_for(6000000);
+    CHECK(r3 == 0 && r4 == 0 && strstr(sim_log(cnd), "telling the fleet"), "the anchor "
+          "approves each member and tells the fleet (rc %d, %d)", r3, r4);
+    bool ready = sim_run_until(all_ready, 10000000);
+    CHECK(ready, "then every panel holds the one fleet key");
+    bool m1m2 = U[m1].whm_pin_approved && U[m1].whm_pin_approved(k_names[m2]) &&
+                U[m2].whm_pin_approved(k_names[m1]);
+    CHECK(m1m2, "and the members approved each other from their anchor's lines (the list "
+          "it handed out)");
+    /* a member's 'keys forget' over the fleet: refused */
+    uint8_t c[284];
+    snprintf(ln, sizeof(ln), "keys forget %s", k_names[cnd]);
+    sim_log_clear(m2);
+    mk_signed(c, k_names[m1], g_hv_sk[m1], k_names[m2], sim_tsf(m2) + 300000, ln,
+              0x6b650001u, sim_tsf(m2));
+    sim_inject(m2, sim_ip(m1), c, 284);
+    sim_run_for(2000000);
+    CHECK(U[m2].whm_pin_approved(k_names[cnd]) &&
+          strstr(sim_log(m2), "runs only from this panel's anchor") != NULL,
+          "%s's signed '%s' is refused on %s: only the anchor's lines change the pins",
+          k_names[m1], ln, k_names[m2]);
+    /* (rc9) a name the anchor only heard - pending, never approved, never
+       given the key: 'keys forget' drops it and mints NO new key (a new
+       key changes the fleet's HTTP token too) */
+    {
+        uint8_t ssk[64], spk[32], sxsk[32], sxpk[32], ib[160];
+        forger_keys(77, ssk, spk, sxsk, sxpk);
+        int ni = mk_ident(ib, "Stray", spk, sxpk, ssk);
+        sim_inject(cnd, evil_ip(), ib, ni);
+        sim_run_for(300000);
+        uint32_t f0 = U[cnd].hv_sync_key_fp();
+        int pc0 = U[cnd].whm_pend_count();
+        sim_log_clear(cnd);
+        int rs = sim_console(cnd, "keys forget Stray");
+        sim_run_for(3000000);
+        CHECK(pc0 >= 1 && rs == 0 && U[cnd].whm_pend_count() == pc0 - 1 &&
+              U[cnd].hv_sync_key_fp() == f0 && U[m1].hv_sync_key_fp() == f0 &&
+              !strstr(sim_log(cnd), "a new fleet key"),
+              "'keys forget Stray' (only pending) on the anchor: dropped (pending %d -> %d), "
+              "the fleet key unchanged (%s)", pc0, U[cnd].whm_pend_count(),
+              U[cnd].hv_sync_key_fp() == f0 ? "same" : "NEW");
+    }
+    /* the anchor forgets m2 */
+    uint32_t fp0 = U[cnd].hv_sync_key_fp();
+    snprintf(ln, sizeof(ln), "keys forget %s", k_names[m2]);
+    int r5 = sim_console(cnd, ln);
+    sim_run_for(4000000);
+    uint32_t fpa = U[cnd].hv_sync_key_fp(), fp1 = U[m1].hv_sync_key_fp(),
+             fp2 = U[m2].hv_sync_key_fp();
+    CHECK(r5 == 0 && fpa != fp0 && fp1 == fpa && fp2 == fp0, "'%s' on the anchor: a new key, "
+          "%s has it, %s keeps the old one", ln, k_names[m1], k_names[m2]);
+    CHECK(!U[m1].whm_pin_approved(k_names[m2]), "and %s forgot %s too (the anchor's line)",
+          k_names[m1], k_names[m2]);
+    /* the forgotten panel's sealed input: the members' tags fail */
+    uint8_t b[64];
+    memset(b, 0, sizeof(b));
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 11; b[6] = 4;
+    uint32_t ex = 9, sq = 0x6600;
+    memcpy(b + 8, &ex, 4); memcpy(b + 12, &sq, 4);
+    strcpy((char *)b + 16, k_names[m2]);
+    int64_t an = 5;
+    memcpy(b + 36, &an, 8);
+    int n = U[m2].hv_sync_seal(b, 44);
+    int q0 = U[m1].hv_ui_wkq_n ? U[m1].hv_ui_wkq_n() : 0;
+    sim_inject(m1, sim_ip(m2), b, n);
+    sim_run_for(100000);
+    int q1 = U[m1].hv_ui_wkq_n ? U[m1].hv_ui_wkq_n() : 0;
+    CHECK(q1 == q0, "a walk input %s seals with the old key: refused on %s (BAD TAG)",
+          k_names[m2], k_names[m1]);
+    g_hv_seed_pins = 1;
+}
+
+/* AN IDENT FLOOD (B-7), AND A FLOOD OF SIGNATURES. rc8 pinned every new
+   name it heard - in NVS: 60 IDENTs, 120 flash writes, and the registry
+   grew until it no longer fit the broker. rc9 keeps pending identities in
+   RAM, 8 at most. And a check of each signature costs the receiver
+   milliseconds: 10 a second, 20 at once - past that a datagram that needs
+   one is dropped and counted, and a real line still runs after. */
+static void s_flood(void)
+{
+    boot(2);
+    int cnd = conductor(), m = cnd ^ 1;
+    int kv0 = U[m].hv_kv_count("pin") + U[m].hv_kv_count("p#") + U[m].hv_kv_count("x#");
+    uint8_t b[160];
+    for (int k = 0; k < 60; k++) {
+        uint8_t sk[64], pk[32], xsk[32], xpk[32];
+        forger_keys(100 + (uint32_t)k, sk, pk, xsk, xpk);
+        char nm[16];
+        snprintf(nm, sizeof(nm), "Bot%02d", k);
+        int n = mk_ident(b, nm, pk, xpk, NULL);
+        sim_inject(m, evil_ip(), b, n);
+        if (k % 5 == 4) sim_run_for(50000);
+    }
+    sim_run_for(500000);
+    int kv1 = U[m].hv_kv_count("pin") + U[m].hv_kv_count("p#") + U[m].hv_kv_count("x#");
+    CHECK(kv1 == kv0, "60 IDENTs from new names write nothing to the panel's NVS (%d keys "
+          "before, %d after)", kv0, kv1);
+    int pend = U[m].whm_pend_count ? U[m].whm_pend_count() : -1;
+    CHECK(pend == 8, "8 of them are pending, in RAM (%d)", pend);
+    /* 100 lines in the anchor's name, garbage signatures, at once */
+    sim_run_for(3000000);
+    sim_log_clear(m);
+    uint8_t c[284];
+    for (int k = 0; k < 100; k++) {        /* 10 ms apart: the sim's UDP */
+        mk_cmd(c, k_names[cnd], "", sim_tsf(m) + 300000,   /* mailbox is 6 */
+               "pattern life", 0x666600u + (uint32_t)k);    /* deep, as lwIP's */
+        int64_t nonce = sim_tsf(m) + k;
+        memcpy(c + 212, &nonce, 8);
+        memset(c + 220, 0x5a ^ k, 64);
+        sim_inject(m, evil_ip(), c, 284);
+        sim_run_for(10000);
+    }
+    sim_run_for(100000);
+    if (U[m].whm_sync_status_print) U[m].whm_sync_status_print();
+    const char *lg = sim_log(m);
+    const char *t = strstr(lg, "trust:  unsigned=");
+    int us = -1, na = -1, bad = -1, rep = -1, unc = -1;
+    if (t) sscanf(t, "trust:  unsigned=%d not approved=%d bad signature=%d replay=%d "
+                  "unchecked (flood)=%d", &us, &na, &bad, &rep, &unc);
+    CHECK(t && bad + unc == 100 && bad >= 20 && bad <= 35 && unc >= 65, "100 forged "
+          "signatures in 1 s: %d checked (and refused), %d dropped unchecked", bad, unc);
+    sim_run_for(3000000);
+    sim_log_clear(m);
+    mk_signed(c, k_names[cnd], g_hv_sk[cnd], "", sim_tsf(m) + 300000, "pattern life",
+              0x77880001u, sim_tsf(m));
+    sim_inject(m, sim_ip(cnd), c, 284);
+    sim_run_for(2000000);
+    CHECK(strstr(sim_log(m), "fleet: exec 'pattern life'") != NULL, "3 s later the anchor's "
+          "real line runs");
+}
+
+/* LONG NAMES (B-8). An NVS key is 15 characters, and rc8 kept a pin at
+   "pin." + its name - cut to 15 by the broker. Two panels named
+   "Livingroom-12" and "Livingroom-13" shared one key: the second's key
+   replaced the first's, and the second could sign as the first. rc9 keeps
+   each pin at a key of its own (a hash of the name). */
+static void s_long_names(void)
+{
+    boot(2);
+    int cnd = conductor(), m = cnd ^ 1;
+    uint8_t ska[64], pka[32], xska[32], xpka[32], skb[64], pkb[32], xskb[32], xpkb[32];
+    forger_keys(41, ska, pka, xska, xpka);
+    forger_keys(42, skb, pkb, xskb, xpkb);
+    const char *na = "Livingroom-12", *nb = "Livingroom-13";
+    uint8_t b[160];
+    /* their IDENTs (rc8 pins on sight); then a person approves both (rc9) */
+    int n = mk_ident(b, na, pka, xpka, NULL);
+    sim_inject(m, htonl(0xC0A80170u), b, n);
+    sim_run_for(100000);
+    n = mk_ident(b, nb, pkb, xpkb, NULL);
+    sim_inject(m, htonl(0xC0A80171u), b, n);
+    sim_run_for(100000);
+    char hx[65], ln[120];
+    for (int i = 0; i < 32; i++) sprintf(hx + 2 * i, "%02x", pka[i]);
+    snprintf(ln, sizeof(ln), "keys approve %s %s", na, hx);
+    sim_console(m, ln);
+    for (int i = 0; i < 32; i++) sprintf(hx + 2 * i, "%02x", pkb[i]);
+    snprintf(ln, sizeof(ln), "keys approve %s %s", nb, hx);
+    sim_console(m, ln);
+    /* rc8 pinned the first at the shared key and refused the second as a
+       MISMATCH: the first's key then stood for both names */
+    sim_log_clear(m);
+    uint8_t c[284];
+    mk_signed(c, nb, ska, "", sim_tsf(m) + 300000, "pattern life", 0x4c420001u, sim_tsf(m));
+    sim_inject(m, htonl(0xC0A80170u), c, 284);
+    sim_run_for(2000000);
+    CHECK(!strstr(sim_log(m), "fleet: exec 'pattern life'"), "a line signed by '%s' but "
+          "sent as '%s': it does not run", na, nb);
+    sim_log_clear(m);
+    mk_signed(c, nb, skb, "", sim_tsf(m) + 300000, "pattern clock", 0x4c410001u, sim_tsf(m));
+    sim_inject(m, htonl(0xC0A80171u), c, 284);
+    sim_run_for(2000000);
+    CHECK(strstr(sim_log(m), "fleet: exec 'pattern clock'") != NULL, "'%s''s own line runs",
+          nb);
+    sim_log_clear(m);
+    mk_signed(c, na, ska, "", sim_tsf(m) + 300000, "pattern rain", 0x4c410002u, sim_tsf(m) + 1);
+    sim_inject(m, htonl(0xC0A80170u), c, 284);
+    sim_run_for(2000000);
+    CHECK(strstr(sim_log(m), "fleet: exec 'pattern rain'") != NULL, "and '%s''s own line "
+          "runs", na);
+    (void)cnd;
+}
+
+/* A NEW FLEET KEY ON DEMAND (rc9: 'secure rekey'). On the anchor: every
+   approved panel has the new key within a second or two, and the write
+   token changes with it. On a member: refused. */
+static void s_rekey(void)
+{
+    boot(3);
+    int cnd = conductor(), m = (cnd + 1) % 3;
+    uint32_t fp0 = U[cnd].hv_sync_key_fp();
+    char t0[40] = "", t1[40] = "";
+    U[cnd].whm_sync_http_token(t0, sizeof(t0));
+    int rm = sim_console(m, "secure rekey");
+    int rc = sim_console(cnd, "secure rekey");
+    bool ok = sim_run_until(all_ready, 5000000);
+    U[cnd].whm_sync_http_token(t1, sizeof(t1));
+    CHECK(rm != 0, "'secure rekey' on a member is refused (rc %d)", rm);
+    CHECK(rc == 0 && ok && U[cnd].hv_sync_key_fp() != fp0, "on the anchor: a new key, every "
+          "panel has it (rc %d, one key: %s)", rc, ok ? "yes" : "NO");
+    CHECK(t0[0] && t1[0] && strcmp(t0, t1), "the write token changed with it");
+}
+
 /* ================================================== the scenario table */
 typedef struct { const char *name, *group; void (*fn)(void); const char *what; } scen_t;
 static const scen_t k_scen[] = {
@@ -2462,6 +3205,17 @@ static const scen_t k_scen[] = {
     { "sender",      "e2e", s_sender,     "the display task's packets leave from a sender task (rc7)" },
     { "dropped",     "e2e", s_dropped,    "a full fleet queue drops the line, says so, tells its sender (rc7)" },
     { "status",      "e2e", s_status,     "'status': a peer's whole version; the anchor names itself (rc7)" },
+    { "xpk-swap",    "e2e", s_xpk_swap,   "an unsigned IDENT swaps a pinned name's exchange key (rc9)" },
+    { "tofu-name",   "e2e", s_tofu_name,  "a new name is trusted on sight: keywrap, signed lines (rc9, B-3)" },
+    { "claim-spoof", "e2e", s_claim_spoof, "a bare announce claims the anchor (rc9, B-4)" },
+    { "clock-spoof", "e2e", s_clock_spoof, "a bare announce moves the fleet's clock; the anchor's verified one does (rc9)" },
+    { "state-sealed", "e2e", s_state_sealed, "unsealed walk input, life edge, NYE, DJ refused once keyed (rc9)" },
+    { "fw-auth",     "e2e", s_fw_auth,    "/fw: an approved panel's address or the token (rc9, B-16b)" },
+    { "bridge",      "e2e", s_bridge,     "the watch's input sealed, its line signed, by its panel (rc9)" },
+    { "keys",        "e2e", s_keys,       "approve, propagate, forget and rekey on a fleet that trusts nobody (rc9)" },
+    { "flood",       "e2e", s_flood,      "60 IDENTs write no flash; 100 forged signatures checked at 10/s (rc9, B-7)" },
+    { "long-names",  "e2e", s_long_names, "two 13-character names on one rc8 key (rc9, B-8)" },
+    { "rekey",       "e2e", s_rekey,      "'secure rekey' on the anchor; refused on a member (rc9)" },
     { "hostile",     "asan", s_hostile,   "crafted type-15 at the door (#1, #10, #14, H1-H5)" },
     { "races",       "asan", s_races,     "forced interleavings of #4 and #9" },
     { "parser",      "asan", s_parser,    ".whm header/size validation, fuzz (#17)" },

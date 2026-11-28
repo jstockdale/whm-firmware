@@ -22,7 +22,7 @@ or Stonehenge, depending on where his panel believes it lives.
 | Telemetry | 1Hz `[W]` ledger per unit; UTC-stamped SNAP tapes and ORACLE confessions; passive browser fleet viewer (tools/) - any number of silent observers ride the broadcast for free |
 | Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
 | Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; one lane fleet-wide; writes (casts, uploads) need the fleet's write token (`http token`) - docs/MEDIA.md |
-| Security | Ed25519 identity + TOFU pins (type-13); signed command envelope (284B, replay-windowed); X25519 fleet keywrap (type-14); keyed-BLAKE2b tags on the state plane (the Seal; types 1, 2, 6 and 7 still ride unsealed - docs/SEAL.md); `secure strict` |
+| Security | EdDSA identity (edwards25519 + BLAKE2b, Monocypher) + APPROVED pins (0.74.2-rc9: a person approves each panel, `keys approve`; a heard identity is pending until then); signed IDENTs; signed command envelope (284B, replay-windowed) - only an approved panel's runs, never an unsigned one; X25519 fleet keywrap (type-14) to approved panels only; keyed-BLAKE2b tags on the state plane (the Seal; strict once keyed; only the bare announce rides unsealed - docs/SEAL.md, docs/SECURITY.md); `secure strict`, `secure rekey` |
 | Ops | OTA (self-judging; the source feeds three panels at once, a panel retries - 0.74.2-rc6), HTTP media replicate + sidecar hash cache (the source logs each file it sends), a fleet line's result line back on the console that sent it (rc6), console over USB-JTAG, status/keys/secure/audio diagnostics |
 
 - SSH remote console — wolfSSH, public-key only, per-device NVS host
@@ -44,9 +44,10 @@ Or flash a release tarball (bootloader + partition table + app included):
     # see FLASHING.md inside; then:
     python3 -m serial.tools.miniterm /dev/ttyACM0 115200
 
-First boot: the panel mints an Ed25519+X25519 identity and comes up with
-fleet sync OFF - it hears the fleet (and pins what it hears), but sends
-nothing, so the fleet does not see it and it gets no fleet key.
+First boot: the panel mints an EdDSA+X25519 identity and comes up with
+fleet sync OFF - it hears the fleet (each identity it hears is PENDING:
+listed, not trusted), but sends nothing, so the fleet does not see it and
+it gets no fleet key.
 
 Adding a panel (each line is saved; on its USB console):
 
@@ -56,9 +57,14 @@ Adding a panel (each line is saved; on its USB console):
     sync auto                        # join: announces, IDENT, elections
     wander 2 3                       # its strip: position (0 = left), of N
 
-After `sync auto` it and its peers TOFU-pin each other (~15 s) and the
-anchor wraps the fleet key to it (`SEAL: fleet key received from <anchor>`;
-`status` says `seal keyed`). Tell every panel the new size from the
+After `sync auto` it and its peers hear each other's IDENTs (~15 s) -
+pending on both sides. Approve, comparing fingerprints (`keys` on each
+panel prints its own): on the NEW panel `keys approve <anchor> <fp>`,
+then on the anchor `keys approve <new> <fp>` - the anchor tells the fleet
+and hands the new panel its list (0.74.2-rc9; until rc8 the first IDENT
+heard was trusted). The anchor then wraps the fleet key to it (`SEAL:
+fleet key received from <anchor>`; `status` says `seal keyed STRICT`).
+Tell every panel the new size from the
 anchor's console - `fleet` runs only on the anchor (`sync anchor` makes a
 panel the anchor; another console answers "this node is a follower"):
 `wander <its index> 3` for the anchor itself, `fleet @Two wander 1 3` for
@@ -84,8 +90,11 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
     mp3 fleet next|prev|pause|resume|stop   # the whole show
     mp3 fleet vol <0-100>   # every unit's volume, one deadline (saved)
     mp3 diag off            # silence the 1Hz [A] ledger
-    keys [forget <name>]    # identity + TOFU pin management
-    secure [strict on|off]  # the Seal: state-plane enforcement
+    keys                    # this panel's fp + key; approved; pending
+    keys approve <name> [fp]  # trust a panel (anchor: the fleet too)
+    keys forget <name>      # anchor: fleet-wide, and a new fleet key
+    secure [strict on|off|auto] [rekey]  # the Seal (auto: strict once keyed)
+    status brief            # one line: 'fleet status brief' asks every panel
     screen next|auto        # music/oracle/home; oracle shake
     media play <f.whm>      # this panel; 'fleet media play <f>' = every panel
     media stop|status       # back to the screen; lane + file counters
@@ -234,24 +243,25 @@ golden-hash lock lands with RSK M2.
 | Type | Size | Purpose |
 |---|---|---|
 | 1 | ann (62) / 82 verified | announce/election + telemetry; a keyed panel also sends a verified copy: ann + 4 B (its one-way delay p95) + a tag over both and its own IPv4 address - only that copy moves a name in the unicast peer table (0.74.2) |
-| 3 | 212 / **284 signed** | fleet command (deadline-exec; Ed25519 + nonce); unicast to every peer, then 3 broadcasts |
+| 3 | **284 signed** (212: refused) | fleet command (deadline-exec; EdDSA + nonce, an approved signer only); unicast to every peer, then 3 broadcasts |
 | 4 | 172 +16 sealed | Mode-A show session (conductor, epoch, start position, track + sha; STOP / PAUSE flags) |
-| 6 | 96 | Mode-B DJ announce (playing, rate, channels, sender, title) |
-| 7 | 44 | NYE fleet takeover (sender, tz, year, show start TSF) |
+| 6 | 96 +16 sealed | Mode-B DJ announce (playing, rate, channels, sender, title); sealed since rc9 |
+| 7 | 44 +16 sealed | NYE fleet takeover (sender, tz, year, show start TSF); sealed since rc9 |
 | 8 | 52 +16 sealed | Mode-A conductor beacon (epoch, tsf, smoothed phase) |
 | 9 | +16 sealed | walker keyframe (30Hz; ownership, diagnostics); unicast to every peer, a broadcast every 30th |
 | 10 | +16 sealed | wkparams (anchor, cam position, scroll Q8) - for viewers; panels no longer correct from it (the camera belt retired in 0.74.2: WORLD carries the camera exactly) |
 | 11 | 36 / 44 v3, +16 sealed | walker input; v3 names its window (anchor) and step; unicast + one broadcast |
-| 13 | 88 | IDENT (name + ed25519 + x25519 pks; TOFU) |
-| 14 | 112 | KEYWRAP (fleet key, per-peer X25519 AEAD) |
+| 13 | 152 signed (88: rc8) | IDENT (name + EdDSA + X25519 keys, signed by its key; pending until approved - rc9) |
+| 14 | 112 | KEYWRAP (fleet key, per-peer X25519 AEAD; to approved panels only) |
 | 15 | 52 + payload, +16 sealed | live video fragment, layout 3 (sender, frame seq, fragment i/n, w, h, total, due TSF, pts; <=1400 B payload); unicast to each peer, broadcast when none is known (0.74.1, docs/MEDIA.md) |
 | 16 | 24 / 40 sealed | oracle rung (anchor byte, step, core h64, soft h16); rx gates obey sizeof - the only law |
 | 17 | 12 +16 sealed | dayclock: the anchor's daylight and minute of day (the fleet sky's zone) |
 | 18 | 20 + record, +16 sealed | WORLD: the owner's complete walker world at a step (anchor, owner strip, inputs held); unicast + one broadcast (0.74.2) |
 | 33 | 28 +16 sealed | display-mode beacon (sender, mode, seq; deduped); unicast + two broadcasts |
 
-Sealed = 16-byte keyed-BLAKE2b tag; unsigned rides a grace warning until
-`secure strict on`.
+Sealed = 16-byte keyed-BLAKE2b tag; a panel with the fleet key drops an
+unsealed state packet (rc9: strict auto; `secure strict off` reopens the
+grace window on one panel).
 
 ## Repository
 

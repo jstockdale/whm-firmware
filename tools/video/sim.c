@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <arpa/inet.h>
 #include "sim.h"
+#include "monocypher.h"         /* (rc9) the seeded identities */
 
 /* ------------------------------------------------------- unit tables */
 #define HV_DECL(ret, name, args) \
@@ -268,7 +269,7 @@ static void taprec(int u, const uint8_t *b, size_t n)
     txrec_t *r = &g_txrec[g_ntxrec++];
     r->u = u; r->type = b[5]; r->n = (int)n; r->step = 0; r->t = g_now;
     if (b[5] == 16 && n >= 12) memcpy(&r->step, b + 8, 4);
-    memcpy(r->b, b, n < 64 ? n : 64);
+    memcpy(r->b, b, n < sizeof(r->b) ? n : sizeof(r->b));
     snprintf(r->task, sizeof(r->task), "%s", sim_cur_name());
 }
 static void tap19(int u, const uint8_t *b, size_t n)
@@ -567,6 +568,13 @@ int sim_http_fw(int u, const char *uri, const char *want, sim_fw_rx_t *o)
     strlcpy(r->uri, uri, sizeof(r->uri));
     if (want) strlcpy(r->want, want, sizeof(r->want));
     r->client_ip = g_fw_client_ip;      /* (rc7) the source logs who it fed */
+    if (!strcmp(g_auth, "auto")) {      /* (rc9) /fw takes the token too */
+        char t[40];
+        if (U[u].whm_sync_http_token && U[u].whm_sync_http_token(t, sizeof(t)))
+            snprintf(r->auth, sizeof(r->auth), "Bearer %s", t);
+    } else {
+        snprintf(r->auth, sizeof(r->auth), "%s", g_auth);
+    }
     r->waiter = g_cur;
     o->t_ask = g_now;
     if (g_hqn[u] == 32) die("http queue full");
@@ -689,8 +697,52 @@ void sim_reset(int n, const char *sdroot)
         mkd(p);
     }
 }
+/* (rc9) THE FLEET THE HARNESS BOOTS: an upgraded one. Each panel's
+   identity is fixed (seeded from its index) and each has the others pinned
+   in rc8's own form - what an rc8 fleet's NVS holds after its TOFU - so rc9
+   keeps them as approved (its first boot's rule) and an older tree finds
+   them pinned, as before. g_hv_seed_pins = 0: the identities alone, a
+   fleet whose panels trust nobody until a person approves. */
+int g_hv_seed_pins = 1;
+uint8_t g_hv_sk[HV_UNITS][64], g_hv_pk[HV_UNITS][32], g_hv_xsk[HV_UNITS][32],
+        g_hv_xpk[HV_UNITS][32];
+static void hexs(const uint8_t *b, int n, char *o)
+{
+    for (int i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", b[i]);
+    o[2 * n] = 0;
+}
+static void seed_ids(void)
+{
+    char h[160];
+    for (int u = 0; u < g_nunits; u++) {
+        uint8_t seed[32];
+        for (int i = 0; i < 32; i++) seed[i] = (uint8_t)(u * 37 + i * 11 + 5);
+        crypto_eddsa_key_pair(g_hv_sk[u], g_hv_pk[u], seed);
+        for (int i = 0; i < 32; i++) g_hv_xsk[u][i] = (uint8_t)(u * 53 + i * 7 + 9);
+        crypto_x25519_public_key(g_hv_xpk[u], g_hv_xsk[u]);
+        hexs(g_hv_sk[u], 64, h); U[u].whm_settings_set_str("cid.sk", h);
+        hexs(g_hv_pk[u], 32, h); U[u].whm_settings_set_str("cid.pk", h);
+        hexs(g_hv_xsk[u], 32, h); U[u].whm_settings_set_str("cid.xsk", h);
+        hexs(g_hv_xpk[u], 32, h); U[u].whm_settings_set_str("cid.xpk", h);
+    }
+    if (!g_hv_seed_pins) return;
+    for (int u = 0; u < g_nunits; u++) {
+        char reg[160] = "", k[40];
+        for (int v = 0; v < g_nunits; v++) {
+            if (v == u) continue;
+            snprintf(reg + strlen(reg), sizeof(reg) - strlen(reg), "%s%s",
+                     reg[0] ? "," : "", k_names[v]);
+            snprintf(k, sizeof(k), "pin.%s", k_names[v]);
+            hexs(g_hv_pk[v], 32, h); U[u].whm_settings_set_str(k, h);
+            snprintf(k, sizeof(k), "pinx.%s", k_names[v]);
+            hexs(g_hv_xpk[v], 32, h); U[u].whm_settings_set_str(k, h);
+        }
+        U[u].whm_settings_set_str("pin.idx", reg);
+    }
+}
 void sim_boot_units(void)
 {
+    seed_ids();
     for (int u = 0; u < g_nunits; u++) {
         U[u].hv_unit_init();
         U[u].whm_settings_set_str("node", k_names[u]);

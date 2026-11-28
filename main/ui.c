@@ -1444,15 +1444,19 @@ EXT_RAM_BSS_ATTR static wk_world_t s_wk_shadow_sv;   /* the shadow's saved
    most 300 px/s (10 px a step: 1,060 px over the 3.5 s; a gap beyond
    that, from a walk speed below -0.77, still jumps by the rest: at -2,
    740 px). He is carried along: his x moves with the camera, so the glide
-   never brings him back into view. Exempt as the curtain is: a show, USER
-   mode. Pure f(step, the world, the sky clock), as the curtain is: the
-   camera and his x are both in the world. */
+   never brings him back into view. Exempt as the curtain is: a show.
+   (rc9) Not USER mode any more: the curtain's exit now wins over a walker
+   the user is driving (wk_curtain), so the stage is empty for the glide
+   whoever has him - until rc9 a 'walk' input in the last 3.5 s stood the
+   glide down and that turn jumped (83.8 px on the rc8 harness). Pure
+   f(step, the world, the sky clock), as the curtain is: the camera and his
+   x are both in the world. */
 #define WK_GLIDE_US  3500000LL
 #define WK_GLIDE_MAX 10.0
 static int64_t wk_end_ui(int64_t a);
 static double wk_cam_glide(uint32_t k)
 {
-    if (s_wk_anchor < 0 || s_wkc.mode == 1 || s_wks.kind || s_fw_hold)
+    if (s_wk_anchor < 0 || s_wks.kind || s_fw_hold)
         return 0.0;
     /* no window ends before its own 600 s: most steps stop here */
     if ((int64_t)k * WK_TICK_US + WK_GLIDE_US + WK_TICK_US < WK_ANCHOR_US)
@@ -1873,8 +1877,9 @@ static void wk_step(int64_t t, uint8_t n)
     float center = wk_cam(t) + (float)n * 32.0f;
     switch (s_wk.st) {
     case WK_WALK: {
-        if (s_wkc.mode == 1) {           /* USER: instant heel-turn,
-                                            autonomy suspended */
+        /* USER: instant heel-turn, autonomy suspended - (rc9) until the
+           curtain's exit, which wins (wk_curtain): he walks off below */
+        if (s_wkc.mode == 1 && cur != WK_CUR_EXIT) {
             if (s_wkc.seek) {
                 float dx2 = s_wkc.seekx - s_wk.x;
                 if (fabsf(dx2) < 1.0f) {
@@ -3471,7 +3476,14 @@ static int64_t wk_show_hold(int64_t a)        /* any task: the shared sky */
    Pure f(step, anchor, the sky clock): every panel, replay and rebuild
    decides the same - no field was added to the world. Exempt: a show (it
    holds the window past the turn and leaves the curtain its time after,
-   wk_hold_of) and a user-driven walker (USER mode: the user has him). */
+   wk_hold_of). THE CURTAIN WINS NEAR THE TURN (0.74.2-rc9; the owner's
+   choice): a user-driven walker (USER mode, 10 s after any 'walk' input)
+   was exempt until rc9 - an input in a window's last ~20 s kept him on the
+   glass through the turn, and the respawn and the camera's jump happened in
+   plain sight. Now both phases run whoever has him: in the wind-down the
+   user still steers him (WK_WALK's USER branch; a ritual he is in wraps up,
+   as always), and from the exit on the curtain walks him off - the user's
+   steering, jumps and 'walk to' wait for the next window. */
 static int64_t wk_exit_us(uint8_t n)  /* half the glass at a walk + pad */
 {
     int64_t steps = ((int64_t)n * 32 + 10) * 10 / 7 + WK_EXIT_PAD_STEPS;
@@ -3498,14 +3510,15 @@ static int64_t wk_end_ui(int64_t a)
 }
 static int wk_curtain(int64_t ts, uint8_t n)
 {
-    if (s_wkc.mode == 1 || s_wks.kind || s_fw_hold || s_wk_anchor < 0)
+    if (s_wks.kind || s_fw_hold || s_wk_anchor < 0)
         return WK_CUR_NONE;
     int64_t ex = wk_exit_us(n), wind = ex + WK_WIND_US;
     if (ts + wind < (s_wk_anchor + 1) * WK_ANCHOR_US)
         return WK_CUR_NONE;           /* no window ends before its turn */
     int64_t end = wk_end_ui(s_wk_anchor);
     if (ts + wind < end) return WK_CUR_NONE;
-    return ts + ex >= end ? WK_CUR_EXIT : WK_CUR_WIND;
+    return ts + ex >= end ? WK_CUR_EXIT : WK_CUR_WIND;   /* (rc9) whoever
+                                                           has him */
 }
 
 static int32_t wks_ms(int64_t t)        /* ms into the running show at t */
@@ -6481,6 +6494,26 @@ bool whm_ui_pattern_active(const char **name)
     bool act = (s_mode == M_PAT_HOLD || s_mode == M_PAT_CYCLE);
     if (name) *name = act ? k_pat_names[s_pattern] : NULL;
     return act;
+}
+
+/* (rc9) what this panel shows, in a word or two, for 'status brief' (the
+   bench reads it back from every panel: "pattern:walker", "screen:clock",
+   "auto:home", "text", "ota", "boot") */
+void whm_ui_showing(char *out, size_t n)
+{
+    ui_mode_t m = s_mode;
+    screen_t sc = s_screen;
+    pattern_t pt = s_pattern;
+    if (whm_ui_ota_active())
+        snprintf(out, n, "ota");
+    else if (m == M_PAT_HOLD || m == M_PAT_CYCLE)
+        snprintf(out, n, "pattern:%s",
+                 (unsigned)pt < P_COUNT ? k_pat_names[pt] : "?");
+    else if (m == M_SCR_AUTO || m == M_SCR_HOLD)
+        snprintf(out, n, "%s:%s", m == M_SCR_AUTO ? "auto" : "screen",
+                 (unsigned)sc < SCR_COUNT ? k_scr_names[sc] : "?");
+    else
+        snprintf(out, n, "%s", m == M_TEXT ? "text" : "boot");
 }
 
 /* the strip index from NVS before anyone crops by it (0.74.1, #12: media

@@ -51,6 +51,8 @@ TASKS = [
     # rc7: the sender - the display task's packets, sealed and sent here
     ("net_tx_task",     "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(net_tx_task,\s*"whm_net_tx",\s*(\w+)'),
     ("announce_task",   "main/sync.c",       r'xTaskCreateWithCaps\(announce_task,\s*"whm_sync_tx",\s*(\w+)'),
+    # rc9: the anchor's signed 'keys' lines, from a task of their own
+    ("keys_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(keys_tx_task,\s*"whm_keys_tx",\s*(\w+)'),
 ]
 # the httpd task: IDF's server loop up to the handler call (httpd_uri calls
 # uri->handler), then each handler http_svc.c registers

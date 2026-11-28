@@ -346,6 +346,18 @@ void hx_cur_run(uint32_t to, hx_cur_t *o)
     o->land_nat = o->org_next - (double)s_org_abs -
                   (double)(o->win - 1u) * WK_CAM_PX;
 }
+/* (rc9) a walk input in this window's log at its step, as one from the wire
+   arrives (USER mode near the turn: the curtain wins). act 5 (walk to):
+   arg is px right of the glass's left edge - or, negative, that fraction
+   of the glass's width - made world-x here */
+void hx_cur_input(uint8_t act, uint32_t step, float arg)
+{
+    if (act == 5)
+        arg = (float)(wk_cam_abs() + (arg < 0 ? -(double)arg * 64.0 * s_w_n
+                                              : (double)arg));
+    whm_ui_walk_input_rx2(act, s_wk_anchor, step, arg);
+    wk_inputs_drain();
+}
 /* (rc7) the walk speed in force from this window on: as an input at its
    step 0 would set it (act 6), and a turn carries it on */
 void hx_cur_speed(float v)
