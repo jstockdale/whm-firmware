@@ -797,7 +797,8 @@ esp_err_t F(esp_partition_mmap)(const esp_partition_t *p, size_t off, size_t siz
                                 esp_partition_mmap_handle_t *h)
 {
     (void)p; (void)m;
-    if (!hv_fw.size || off > hv_fw.size || size > hv_fw.size - off) return ESP_FAIL;
+    if (!hv_fw.size || hv_fw.no_map || off > hv_fw.size || size > hv_fw.size - off)
+        return ESP_FAIL;
     *out = hv_fw.b + off;
     *h = 1;
     return ESP_OK;

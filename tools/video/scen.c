@@ -1706,6 +1706,15 @@ static void s_fw_serve(void)
     hv_fw.b = g_fw_slot; hv_fw.size = FW_SLOT; hv_fw.image_len = FW_IMG;
     hv_send_us = 1000;
     sim_fw_rx_t a, b;
+    /* the image will not map: the old way, on the server's task, still
+       serves it (and the image alone when asked) */
+    hv_fw.no_map = 1;
+    sim_http_fw(0, "/fw", "image", &a);
+    CHECK(a.status == 200 && a.n == FW_IMG && !memcmp(a.body, g_fw_slot, FW_IMG) &&
+          atol(a.x_len) == (long)FW_IMG && strstr(sim_log(0), "the old way"),
+          "no map: served the old way, the image alone (%d, %zu B)", a.status, a.n);
+    free(a.body);
+    hv_fw.no_map = 0;
     sim_http_fw(0, "/fw", "image", &a);
     bool img_ok = a.status == 200 && a.n == FW_IMG &&
                   !memcmp(a.body, g_fw_slot, FW_IMG) && atol(a.x_len) == (long)FW_IMG;

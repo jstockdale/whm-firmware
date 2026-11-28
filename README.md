@@ -23,7 +23,7 @@ or Stonehenge, depending on where his panel believes it lives.
 | Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
 | Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; one lane fleet-wide; writes (casts, uploads) need the fleet's write token (`http token`) - docs/MEDIA.md |
 | Security | Ed25519 identity + TOFU pins (type-13); signed command envelope (284B, replay-windowed); X25519 fleet keywrap (type-14); keyed-BLAKE2b tags on the state plane (the Seal; types 1, 2, 6 and 7 still ride unsealed - docs/SEAL.md); `secure strict` |
-| Ops | OTA (self-judging), HTTP media replicate + sidecar hash cache, console over USB-JTAG, status/keys/secure/audio diagnostics |
+| Ops | OTA (self-judging; the source feeds three panels at once, a panel retries - 0.74.2-rc6), HTTP media replicate + sidecar hash cache (the source logs each file it sends), a fleet line's result line back on the console that sent it (rc6), console over USB-JTAG, status/keys/secure/audio diagnostics |
 
 - SSH remote console — wolfSSH, public-key only, per-device NVS host
   key (fail-closed); the FULL fleet console over the channel plus the
@@ -84,6 +84,13 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
     http token              # the write token for casts and uploads
                             # (from a computer: ssh <panel> http token)
     walk lat | walk stats   # input latency + one-way delay; states seen
+    fleet [@<panel>] <line> # every panel (or one) runs it at one deadline;
+                            # each answers here with its last output line:
+                            # [Three] sync media @one.local -> sync media:
+                            # 5 pulled, ... (rc6; a failed line adds rc N)
+    fleet ota @one.local force   # every panel pulls One's image (three at
+                            # once, the rest retry); 'force': even the same
+                            # version; One prints 'fw: served ... to <ip>'
 
   ssh                     server status; addkey [sd] / rmkey / keys / newkey
   mem [tasks]             heap pools + per-task stack high-water

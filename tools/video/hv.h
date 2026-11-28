@@ -68,7 +68,7 @@ typedef struct hv_req {
 /* rc6: the running slot the firmware serves at /fw (size 0: none, as
    before - esp_ota_get_running_partition() is NULL), and the sim time one
    httpd_resp_send_chunk() takes (0: none) */
-typedef struct { const uint8_t *b; uint32_t size, image_len; } hv_fw_t;
+typedef struct { const uint8_t *b; uint32_t size, image_len; int no_map; } hv_fw_t;
 extern hv_fw_t hv_fw;
 extern int64_t hv_send_us;
 hv_req_t *hv_httpd_wait(int u);           /* the httpd task blocks here */

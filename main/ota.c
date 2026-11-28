@@ -306,8 +306,8 @@ esp_err_t whm_ota_from_url(const char *arg)
     }
     printf("ota: staged %s on %s - validated, rebooting\n", d.version,
            dst->label);
-    ESP_LOGI(TAG, "staged %s on %s", d.version, dst->label);
     whm_sync_fleet_result_now(0);       /* (rc6) the sender hears it now */
+    ESP_LOGI(TAG, "staged %s on %s", d.version, dst->label);
     for (int cd = 5; cd >= 1; cd--) {   /* the panel says REBOOTING; make
                                            it true (owner's premiere photos) */
         whm_ui_ota_count((uint8_t)cd);

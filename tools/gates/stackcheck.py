@@ -58,7 +58,10 @@ EXTRA = {   # function-pointer edges, from the sources
     "es8311_write_reg": ["_i2c_ctrl_write_reg"],
     "es8311_read_reg": ["_i2c_ctrl_read_reg"],
     "_write_r": ["esp_vfs_write"],
-    "__sfvwrite_r": ["__swrite"],
+    # an unbuffered stream's write (and a write the size of a full buffer)
+    # goes straight to the stream's writer: fcwriter for a cookie stream -
+    # the SSH channels are unbuffered (rc6; until then only the flush path)
+    "__sfvwrite_r": ["__swrite", "fcwriter"],
     "__swrite": ["_write_r"],
     "__sprint_r": ["__sfvwrite_r"],
     # the console's command table: EVERY verb (0.74.2 review #9 - this was
@@ -117,12 +120,22 @@ WRITERS = {"whm_ui_task": ["dq_write"],
            "fleet_exec_task": ["fres_write"]}
 DEAD = {"__assert_func", "abort", "esp_system_abort", "panic_abort",
         "esp_panic_handler", "__stack_chk_fail", "_esp_error_check_failed",
-        # newlib's UNBUFFERED-stream printf (a 2nd formatter on the stack).
-        # Unreachable here: the console VFS fstat reports S_IFCHR
-        # (usb_serial_jtag_vfs.c), so __smakebuf_r makes stdout/stderr
-        # LINE-buffered; SD files are fully buffered; the only setvbuf in
-        # the tree is stdin _IONBF (input). Checked against IDF 5.5.2.
+        # newlib's printf for an UNBUFFERED stream with a file descriptor
+        # (a 2nd formatter and its 1 KB buffer on the stack): _vfprintf_r
+        # calls it only when the stream is written unbuffered AND its _file
+        # is >= 0 (rc6, in the linked image: l16si _file, bltz - before the
+        # call). None is: IDF fopen()s stdout and stderr and __smakebuf_r
+        # buffers them at their first write, at boot (LINE-buffered: the
+        # console VFS fstat reports S_IFCHR, usb_serial_jtag_vfs.c); SD
+        # files are fully buffered; stdin is _IONBF but only read; the SSH
+        # channels (wh_ssh.c) are _IONBF fopencookie streams, whose _file is
+        # -1 (_fopencookie_r stores it). ionbf_check() fails the gate on any
+        # other _IONBF or setbuf in main/ or components/. Until rc6 this
+        # said stdin was the only _IONBF in the tree. IDF 5.5.2, esp-14.2.0.
         "__sbprintf"}
+# every _IONBF in main/ and components/, by file and line text (rc6)
+IONBF_OK = {("main/console.c", "setvbuf(stdin, NULL, _IONBF, 0);"),
+            ("components/whssh/wh_ssh.c", "setvbuf(chan, NULL, _IONBF, 0);")}
 
 HDR = re.compile(r"^([0-9a-f]{8}) <([^>]+)>:$")
 ENT = re.compile(r"^\s*[0-9a-f]+:\s+entry\s+a1,\s*(0x[0-9a-f]+|\d+)")
@@ -132,6 +145,29 @@ EXP = re.compile(r"R_XTENSA_ASM_EXPAND\s+([A-Za-z_.$][\w.$]*)")
 def die(msg):
     print("STACKCHECK: " + msg)
     sys.exit(2)
+
+
+def ionbf_check(root="."):
+    """DEAD's __sbprintf holds while no stream written through a file
+    descriptor is unbuffered: an _IONBF or setbuf() not in IONBF_OK fails"""
+    srcs = []
+    for d in ("main", "components"):
+        srcs += glob.glob(os.path.join(root, d, "**", "*.[ch]"), recursive=True)
+    for path in sorted(srcs):
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        with open(path, errors="replace") as f:
+            for i, line in enumerate(f, 1):
+                t = line.strip()
+                if ("_IONBF" in t and (rel, t) not in IONBF_OK) or \
+                        re.search(r"\bsetbuf(fer)?\s*\(", t):
+                    die(f"{rel}:{i}: '{t}' - an unbuffered stream: newlib's "
+                        "__sbprintf (DEAD) is live for one written through a "
+                        "file descriptor; measure it, or name it in IONBF_OK")
+    ssh = open(os.path.join(root, "components/whssh/wh_ssh.c")).read()
+    n = ssh.count("setvbuf(chan, NULL, _IONBF, 0);")
+    if n != ssh.count("FILE *chan = fopencookie(ssh, \"w\","):
+        die("wh_ssh.c: an unbuffered 'chan' that is not a fopencookie stream")
+    return n
 
 
 def find_objdump():
@@ -252,6 +288,7 @@ def console_verbs():
 
 
 def main():
+    ionbf_check()
     objdump = find_objdump()
     fr, calls = parse(objdump, archives())
     verbs = console_verbs()

@@ -117,6 +117,26 @@ GOCHAIR, SETUP, SIT, PACK (the camping quartet).
   the lip is reached first); the jump winds up wherever something
   holds him, a platform too (it needed ground level). A press
   made while he is not walking waits for his next walking step.
+- THE CURTAIN (0.74.2-rc6): every window turn respawns him from
+  scratch (the Cold Open), and it now happens with him offstage.
+  exit = (n*32 + 10) * 10/7 + 150 steps before the window's end (half
+  the glass at a walk, + ~5 s for falls and long jumps; 20 s at most);
+  wind-down = exit + 10 s. In the wind-down nothing new begins (no
+  ritual, ride, door, shimmy, ladder, slide, climb or hop up; a
+  'walk ride'/'walk base' ask waits) and a ritual in progress ends
+  through its own ending (SETUP/SIT -> PACK, FIRES -> FIRED, HAMI ->
+  HAMD; the walks to them are dropped). From the exit he walks off
+  the nearest edge of the glass (the way he faces unless the other is
+  nearer by 24 px) at 0.75 px/step and keeps going, by the world's
+  rules only (an open gap's lip is the long jump, nothing underfoot a
+  fall); a ride heads off the same way, without its edge turn; a
+  pause ends. The respawn puts him 12 px off the glass, stage left,
+  facing right; whenever he is off the glass in autonomous WALK (the
+  wings) he walks on with no decisions. Pure f(step, anchor, the sky
+  clock); exempt: a show, and USER mode. A show's held window ends at
+  the first turn at least 30 s after the show (it ended at the first
+  turn after it), so the curtain always has its time after the
+  hand-back.
 
 ## 5. Layers + draw order (pat_walker, painter's)
 

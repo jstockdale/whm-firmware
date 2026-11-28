@@ -238,6 +238,10 @@ static int had_phase(int p) { for (int i = 0; i < g_nph; i++) if (g_phase[i] == 
 
 int main(void)
 {
+    /* line by line: rc5's client leaves its HTTP client and buffer to the
+       reboot (here a longjmp), LeakSanitizer ends the run at exit with
+       _exit(), and a fully buffered stdout lost the last cases' lines */
+    setvbuf(stdout, NULL, _IOLBF, 0);
     g_slot = malloc(SLOT);
     out_t o;
     printf("OTA CLIENT (rc6): main/ota.c against a scripted source\n");

@@ -2388,7 +2388,7 @@ bool whm_sync_exec_signed(void)
    task's stdout is a tee - every byte still goes to this console, and the
    last line printed is kept for the answer */
 typedef struct { FILE *out; char cur[160]; size_t cn; char last[160];
-                 bool sent; char lb[160]; } fres_cap_t;
+                 bool sent, esc; char lb[160]; } fres_cap_t;
 static fres_cap_t *s_fres_cap;          /* the line running now (exec task) */
 static char s_fres_line[160];
 static uint32_t s_fres_seq;
@@ -2398,6 +2398,12 @@ static ssize_t fres_write(void *ck, const char *b, size_t n)
     if (c->out) fwrite(b, 1, n, c->out);
     for (size_t i = 0; i < n; i++) {
         unsigned char ch = (unsigned char)b[i];
+        if (c->esc) {                     /* an ESC [ ... m colour code */
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))
+                c->esc = false;
+            continue;
+        }
+        if (ch == 0x1b) { c->esc = true; continue; }
         if (ch == '\n' || ch == '\r') {
             size_t e = c->cn;
             while (e && c->cur[e - 1] == ' ') e--;
@@ -2474,9 +2480,9 @@ static void fleet_exec_task(void *arg)
                 tee = fopencookie(&cap, "w", (cookie_io_functions_t){
                                   .write = fres_write });
                 if (tee) {
-                    /* line-buffered, as the console itself: an unbuffered
-                       stream puts newlib's second formatter (__sbprintf,
-                       a 1 KB frame) under every printf (stackcheck.py) */
+                    /* line-buffered, as the console itself: the tee is
+                       handed whole lines (up to 160 B), not each piece of
+                       every printf */
                     setvbuf(tee, cap.lb, _IOLBF, sizeof(cap.lb));
                     strlcpy(s_fres_line, fl, sizeof(s_fres_line));
                     s_fres_cap = &cap;

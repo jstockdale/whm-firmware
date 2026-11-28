@@ -983,30 +983,72 @@ static uint32_t s_fw_img;                    /* the image's length */
 static const uint8_t k_fw_ff[4096] = { [0 ... 4095] = 0xFF };
 typedef struct { httpd_req_t *r; bool image; } fw_job_t;
 
-static bool fw_prepare(void)          /* the server's task: reads flash */
+/* the server's task (it reads flash): the image's length, and its map -
+   false without the map (fw_serve_here then serves the old way) */
+static bool fw_prepare(void)
 {
     if (s_fw_map) return true;
     const esp_partition_t *run = esp_ota_get_running_partition();
     if (!run) return false;
+    s_fw_part = run;
     esp_partition_pos_t pos = { .offset = run->address, .size = run->size };
     esp_image_metadata_t md;
     if (esp_image_get_metadata(&pos, &md) != ESP_OK || md.image_len < 4096 ||
         md.image_len > run->size) {
-        printf("fw: the running image's length is unreadable - not serving\n");
+        printf("fw: the running image's length is unreadable - serving the "
+               "whole slot, one panel at a time\n");
+        s_fw_img = 0;
         return false;
     }
+    s_fw_img = md.image_len;
     const void *p = NULL;
     esp_partition_mmap_handle_t mh;
     if (esp_partition_mmap(run, 0, md.image_len, ESP_PARTITION_MMAP_DATA, &p,
                            &mh) != ESP_OK || !p) {
-        printf("fw: the running image could not be mapped - not serving\n");
+        printf("fw: the running image could not be mapped - serving it one "
+               "panel at a time\n");
         return false;
     }
-    s_fw_part = run;                 /* kept mapped: the running slot never
+    s_fw_map = p;                    /* kept mapped: the running slot never
                                         changes while it runs */
-    s_fw_img = md.image_len;
-    s_fw_map = p;
     return true;
+}
+
+/* THE OLD WAY, KEPT AS THE FALLBACK: no map, so the bytes are read on the
+   server's own task (internal stack: a flash read is allowed there) and it
+   serves this panel to the end before the next - as rc5 did, the image
+   alone when asked and its length is known */
+static esp_err_t fw_serve_here(httpd_req_t *r, bool image)
+{
+    const esp_partition_t *run = s_fw_part;
+    if (!run) return httpd_resp_send_500(r);
+    uint32_t total = image && s_fw_img ? s_fw_img : (uint32_t)run->size;
+    char len[12];
+    httpd_resp_set_type(r, "application/octet-stream");
+    httpd_resp_set_hdr(r, "X-WHM-FW", WHM_VERSION_STR);
+    if (total < run->size) {
+        snprintf(len, sizeof(len), "%lu", (unsigned long)total);
+        httpd_resp_set_hdr(r, "X-WHM-FW-Len", len);
+    }
+    char *buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = malloc(4096);
+    if (!buf) return httpd_resp_send_500(r);
+    uint32_t off = 0;
+    esp_err_t err = ESP_OK;
+    while (off < total) {
+        uint32_t n = total - off > 4096 ? 4096 : total - off;
+        if (esp_partition_read(run, off, buf, n) != ESP_OK ||
+            httpd_resp_send_chunk(r, buf, (ssize_t)n) != ESP_OK) {
+            err = ESP_FAIL;
+            break;
+        }
+        off += n;
+    }
+    free(buf);
+    if (err == ESP_OK) httpd_resp_send_chunk(r, NULL, 0);
+    printf("fw: %s %lu KB here, the old way\n", err == ESP_OK ? "served"
+           : "send FAILED at", (unsigned long)(off / 1024));
+    return ESP_OK;
 }
 
 static void fw_release(void)
@@ -1066,7 +1108,7 @@ static esp_err_t h_fw(httpd_req_t *r)
     bool image = httpd_req_get_hdr_value_str(r, "X-WHM-FW-Want", want,
                                              sizeof(want)) == ESP_OK &&
                  !strcmp(want, "image");
-    if (!fw_prepare()) return httpd_resp_send_500(r);
+    if (!fw_prepare()) return fw_serve_here(r, image);
     portENTER_CRITICAL(&s_fw_mux);
     bool room = s_fw_busy < FW_STREAMS;
     if (room) s_fw_busy++;

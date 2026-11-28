@@ -153,6 +153,7 @@ Coverage – which packets carry the SEAL (call sites):
 | 16   | oracle rung     | rx type-16      | judged only at its step, final rungs only (0.74.2) |
 | 17   | dayclock        | rx type-17      | latest wins (a minute of day, idempotent) |
 | 18   | WORLD (0.74.2)  | rx type-18      | compared with this panel's own world at its step (byte for byte); a different one is adopted only from the panel it holds as owner (or while it holds none), and not while this panel holds a newer input the owner hasn't applied yet (~2 s) |
+| 19   | fleet result (0.74.2-rc6) | rx type-19 | for this console only (`to`); 8-slot (from,seq) dedupe ring; printed, nothing else - the panel's last output line and return code for a fleet line this console sent |
 | 1v   | announce, verified copy (0.74.2) | rx `n == ANNV_LEN + 16` | its own tag construction (below); moves a name in the unicast peer table, nothing else |
 
 Deliberately outside the SEAL: type 3 (its own signed plane, below);
