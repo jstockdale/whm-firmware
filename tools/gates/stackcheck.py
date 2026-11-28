@@ -37,6 +37,8 @@ TASKS = [
     ("whm_ui_task",     "main/bringup_main.c", r'xTaskCreatePinnedToCore\(whm_ui_task,\s*"whm_ui",\s*(\w+)'),
     ("recv_task",       "main/sync.c",       r'xTaskCreatePinnedToCore\(recv_task,\s*"whm_sync_rx",\s*(\w+)'),
     ("dq_task",         "main/whm_defer.c",  r'xTaskCreateWithCaps\(dq_task,\s*"whm_cout",\s*(\w+)'),
+    # rc6: the fleet's firmware, one stream task per pulling panel
+    ("fw_stream_task",  "main/http_svc.c",   r'xTaskCreatePinnedToCoreWithCaps\(fw_stream_task,\s*"fw_tx",\s*(\w+)'),
 ]
 # the httpd task: IDF's server loop up to the handler call (httpd_uri calls
 # uri->handler), then each handler http_svc.c registers
@@ -92,6 +94,19 @@ EXTRA = {   # function-pointer edges, from the sources
     "esp_log_va": ["vprintf", "tee_vprintf"],
     "esp_log_writev": ["vprintf", "tee_vprintf"],
     "esp_log_write": ["esp_log_writev"],
+    # rc6: esp_http_client's transport is called through the transport's
+    # own pointers (tcp_transport/transport_ssl.c) - until rc6 nothing past
+    # esp_transport_connect/read/write was counted: 'sync media', 'ota',
+    # the mp3 pulls - every HTTP client path ended there. Plain TCP only:
+    # every URL the firmware builds is http://, and 'ota' refuses https
+    # (rc6) - TLS's certificate checks measured 4,432 B on fleet_exec
+    "esp_transport_connect": ["tcp_connect"],
+    "esp_transport_read": ["tcp_read"],
+    "esp_transport_write": ["tcp_write"],
+    "esp_transport_poll_read": ["base_poll_read"],
+    "esp_transport_poll_write": ["base_poll_write"],
+    "esp_transport_close": ["base_close"],
+    "esp_transport_destroy": ["base_destroy"],
 }
 # the cookie writers a task's own streams have: the display task's deferred
 # stdout (whm_defer.c), the SSH session's channel (wh_ssh.c - an exec'd or

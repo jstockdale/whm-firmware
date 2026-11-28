@@ -105,6 +105,16 @@ int  sim_console(int u, const char *line);      /* runs it, returns rc */
 int  sim_http(int u, int method, const char *uri, const uint8_t *body,
               size_t len, uint32_t client_ip, char *resp, size_t rn);
 void sim_http_auth(const char *a);   /* "auto" (default), "" none, or literal */
+/* rc6: GET /fw-style - X-WHM-FW-Want sent, the binary body and the answer's
+   X-WHM-FW-Len / Retry-After kept, with the sim times it took */
+typedef struct {
+    int status;
+    uint8_t *body;                   /* malloc'd; the caller frees */
+    size_t n;
+    char x_len[16], x_retry[8];
+    int64_t t_ask, t_first, t_last, t_done;
+} sim_fw_rx_t;
+int  sim_http_fw(int u, const char *uri, const char *want, sim_fw_rx_t *o);
 void sim_fake_server(const char *host, const char *path, const uint8_t *b,
                      size_t n);
 void sim_set_hook(void (*fn)(int u, const char *op));

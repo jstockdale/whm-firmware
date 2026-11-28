@@ -2652,7 +2652,7 @@ static struct {
     volatile bool active;
     volatile uint32_t got_kb, total_kb;
     volatile uint8_t phase;      /* 0 pull, 1 verify, 2 boot, 3 fail,
-                                    4 erase */
+                                    4 erase, 5 retry (rc6) */
     volatile uint8_t count;      /* reboot countdown seconds */
     char from[8], to[8], why[20];
     int64_t fail_at;
@@ -2848,6 +2848,7 @@ static __attribute__((noinline)) void wk_inputs_drain(void)
 }
 
 void whm_ui_ota_progress(uint32_t kb) { s_otui.got_kb = kb; }
+void whm_ui_ota_total(uint32_t kb) { if (kb) s_otui.total_kb = kb; }
 
 void whm_ui_mx_net(uint8_t mode)
 {
@@ -2980,7 +2981,10 @@ static bool ota_screen(int64_t t)
              160);
     if (s_otui.phase == 4)
         ota_text("ERASING", 18, 55, 238, 180, 60);
-    else if (s_otui.phase == 0)
+    else if (s_otui.phase == 5) {        /* rc6: waiting to try again */
+        ota_text("RETRY", 22, 55, 238, 180, 60);
+        ota_text(s_otui.why, 2, 21, 238, 180, 60);
+    } else if (s_otui.phase == 0)
         ota_text("PULL", 24, 55, 150, 170, 220);
     else if (s_otui.phase == 1)
         ota_text("VERIFYING", 14, 55, 240, 200, 90);

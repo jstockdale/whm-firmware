@@ -50,6 +50,8 @@ net_stats_t g_ns;
 int hv_mask_host;
 int hv_card_free_mb[HV_UNITS];
 int hv_in_draw[HV_UNITS];
+hv_fw_t hv_fw;                       /* rc6: the slot /fw serves */
+int64_t hv_send_us;                  /* rc6: one chunk's time on the link */
 /* the client's Authorization header (0.74.2 write token): "auto" sends
    "Bearer <the serving panel's own token>" - an operator who ran 'http
    token' there; "" sends none; anything else is sent as typed */
@@ -448,6 +450,8 @@ hv_req_t *hv_httpd_wait(int u)
 void hv_httpd_done(hv_req_t *r) { r->done = true; wake(r->waiter); }
 void hv_resp_append(hv_req_t *r, const void *b, size_t n)
 {
+    if (n && !r->resp_len) r->t_first = g_now;
+    if (n) r->t_last = g_now;
     if (r->resp_len + n + 1 > r->resp_cap) r->resp = realloc(r->resp, r->resp_cap = (r->resp_len + n + 1) * 2);
     memcpy(r->resp + r->resp_len, b, n);
     r->resp_len += n;
@@ -488,6 +492,37 @@ int sim_http(int u, int method, const char *uri, const uint8_t *body, size_t len
     free(r);
     return st;
 }
+/* rc6: a GET with the firmware source's request header and a binary
+   answer - the body (malloc'd, *body), the answer headers h_fw sets, and
+   when the body's first and last bytes arrived (sim time) */
+int sim_http_fw(int u, const char *uri, const char *want, sim_fw_rx_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    hv_req_t *r = calloc(1, sizeof(*r));
+    r->unit = u; r->method = 1;
+    strlcpy(r->uri, uri, sizeof(r->uri));
+    if (want) strlcpy(r->want, want, sizeof(r->want));
+    r->waiter = g_cur;
+    o->t_ask = g_now;
+    if (g_hqn[u] == 32) die("http queue full");
+    g_hq[u][g_hqn[u]++] = r;
+    wake(g_hw[u]);
+    if (g_cur) { while (!r->done) block(); }
+    else {
+        int64_t end = g_now + 120000000;
+        while (!r->done && g_now < end) sim_run(g_now + 1000);
+    }
+    o->status = r->done ? r->status : -2;
+    o->body = r->resp;
+    o->n = r->resp_len;
+    o->t_first = r->t_first;
+    o->t_last = r->t_last;
+    o->t_done = g_now;
+    strlcpy(o->x_len, r->x_len, sizeof(o->x_len));
+    strlcpy(o->x_retry, r->x_retry, sizeof(o->x_retry));
+    free(r);
+    return o->status;
+}
 static struct { char host[32], path[128]; uint8_t *b; size_t n; } g_fake[16];
 static int g_nfake;
 void sim_fake_server(const char *host, const char *path, const uint8_t *b, size_t n)
@@ -516,7 +551,15 @@ int hv_http_fetch(int u, const char *url, const char *range, hv_req_t *out)
         out->unit = v; out->method = 1;
         strlcpy(out->uri, path, sizeof(out->uri));
         if (range) strlcpy(out->range, range, sizeof(out->range));
+        out->waiter = g_cur;
         g_disp[v](out);
+        if (out->async) {              /* rc6: a task of the server's answers */
+            if (g_cur) { while (!out->done) block(); }
+            else {
+                int64_t end = g_now + 120000000;
+                while (!out->done && g_now < end) sim_run(g_now + 1000);
+            }
+        }
         return out->status;
     }
     for (int i = 0; i < g_nfake; i++) {

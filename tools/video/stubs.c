@@ -24,6 +24,8 @@
 #include "esp_http_server.h"
 #include "esp_http_client.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_image_format.h"
 #include "mbedtls/sha256.h"
 #include "mdns.h"
 #include "nvs.h"
@@ -191,6 +193,15 @@ BaseType_t F(xTaskCreateWithCaps)(TaskFunction_t f, const char *n,
     (void)caps;
     return F(xTaskCreate)(f, n, st, a, pr, h);
 }
+BaseType_t F(xTaskCreatePinnedToCoreWithCaps)(TaskFunction_t f, const char *n,
+                                              uint32_t st, void *a, UBaseType_t pr,
+                                              TaskHandle_t *h, BaseType_t core,
+                                              uint32_t caps)
+{
+    (void)core; (void)caps;
+    return F(xTaskCreate)(f, n, st, a, pr, h);
+}
+void F(vTaskDeleteWithCaps)(TaskHandle_t t) { F(vTaskDelete)(t); }
 void F(hv_crit_enter)(portMUX_TYPE *m) { (void)m; hv_crit(UNIT, 1); }
 void F(hv_crit_exit)(portMUX_TYPE *m) { (void)m; hv_crit(UNIT, -1); }
 uint32_t F(esp_random)(void) { return hv_rand(UNIT); }
@@ -567,7 +578,12 @@ esp_err_t F(httpd_resp_set_status)(httpd_req_t *r, const char *s)
     return ESP_OK;
 }
 esp_err_t F(httpd_resp_set_hdr)(httpd_req_t *r, const char *f, const char *v)
-{ (void)r; (void)f; (void)v; return ESP_OK; }
+{
+    /* rc6: the firmware source's answer headers, kept for the check */
+    if (!strcasecmp(f, "X-WHM-FW-Len")) strlcpy(R(r)->x_len, v, sizeof(R(r)->x_len));
+    else if (!strcasecmp(f, "Retry-After")) strlcpy(R(r)->x_retry, v, sizeof(R(r)->x_retry));
+    return ESP_OK;
+}
 esp_err_t F(httpd_resp_send)(httpd_req_t *r, const char *b, ssize_t n)
 {
     if (!R(r)->status) R(r)->status = 200;
@@ -579,9 +595,30 @@ esp_err_t F(httpd_resp_sendstr)(httpd_req_t *r, const char *s)
 esp_err_t F(httpd_resp_send_chunk)(httpd_req_t *r, const char *b, ssize_t n)
 {
     if (!R(r)->status) R(r)->status = 200;
+    if (b && n && hv_send_us) hv_sleep(UNIT, hv_send_us);   /* rc6: the link */
     if (b && n) hv_resp_append(R(r), b, n < 0 ? strlen(b) : (size_t)n);
     return ESP_OK;
 }
+/* rc6: esp_http_server's async request - a copy another task answers; the
+   request is done when that task completes it */
+esp_err_t F(httpd_req_async_handler_begin)(httpd_req_t *r, httpd_req_t **out)
+{
+    httpd_req_t *c = malloc(sizeof(*c));
+    if (!c) return ESP_ERR_NO_MEM;
+    *c = *r;
+    R(c)->async = true;
+    *out = c;
+    return ESP_OK;
+}
+CHECK(httpd_req_async_handler_begin);
+esp_err_t F(httpd_req_async_handler_complete)(httpd_req_t *r)
+{
+    hv_req_t *q = R(r);
+    free(r);
+    hv_httpd_done(q);
+    return ESP_OK;
+}
+CHECK(httpd_req_async_handler_complete);
 esp_err_t F(httpd_resp_send_err)(httpd_req_t *r, httpd_err_code_t e, const char *m)
 {
     static const int k[] = { 500, 400, 404, 408 };
@@ -629,7 +666,8 @@ esp_err_t F(httpd_query_key_value)(const char *q, const char *k, char *v, size_t
 esp_err_t F(httpd_req_get_hdr_value_str)(httpd_req_t *r, const char *f, char *v, size_t n)
 {
     const char *x = !strcasecmp(f, "Range") ? R(r)->range
-                  : !strcasecmp(f, "Authorization") ? R(r)->auth : "";
+                  : !strcasecmp(f, "Authorization") ? R(r)->auth
+                  : !strcasecmp(f, "X-WHM-FW-Want") ? R(r)->want : "";
     if (!x[0]) return ESP_ERR_NOT_FOUND;
     if (strlen(x) >= n) return ESP_ERR_HTTPD_RESULT_TRUNC;
     strlcpy(v, x, n);
@@ -654,6 +692,7 @@ void F(hv_dispatch)(hv_req_t *q)
                            !strncmp(s_uris[i].uri, q->uri, pl);
         if (!m) continue;
         esp_err_t e = s_uris[i].handler(&r);
+        if (q->async) return;          /* rc6: its task answers */
         if (!q->status) q->status = e == ESP_OK ? 200 : -1;
         /* ESP_FAIL closes the socket; with body bytes still unread lwIP
            RESETS it, and the reset destroys any reply already written
@@ -701,9 +740,42 @@ esp_err_t F(esp_http_client_cleanup)(esp_http_client_handle_t h)
     free(h);
     return ESP_OK;
 }
-const esp_partition_t *F(esp_ota_get_running_partition)(void) { return NULL; }
+/* rc6: the running slot - none unless a scenario set hv_fw (then the bytes
+   are hv_fw.b, as a mapping or as reads: an older tree's /fw reads) */
+static esp_partition_t s_run_part;
+const esp_partition_t *F(esp_ota_get_running_partition)(void)
+{
+    if (!hv_fw.size) return NULL;
+    s_run_part.address = 0x20000;
+    s_run_part.size = hv_fw.size;
+    return &s_run_part;
+}
 esp_err_t F(esp_partition_read)(const esp_partition_t *p, size_t o, void *d, size_t n)
-{ (void)p; (void)o; (void)d; (void)n; return ESP_FAIL; }
+{
+    (void)p;
+    if (!hv_fw.size || o > hv_fw.size || n > hv_fw.size - o) return ESP_FAIL;
+    memcpy(d, hv_fw.b + o, n);
+    return ESP_OK;
+}
+esp_err_t F(esp_image_get_metadata)(const esp_partition_pos_t *pos,
+                                    esp_image_metadata_t *md)
+{
+    if (!hv_fw.size || !pos || pos->size != hv_fw.size) return ESP_FAIL;
+    memset(md, 0, sizeof(*md));
+    md->start_addr = pos->offset;
+    md->image_len = hv_fw.image_len;
+    return ESP_OK;
+}
+esp_err_t F(esp_partition_mmap)(const esp_partition_t *p, size_t off, size_t size,
+                                esp_partition_mmap_memory_t m, const void **out,
+                                esp_partition_mmap_handle_t *h)
+{
+    (void)p; (void)m;
+    if (!hv_fw.size || off > hv_fw.size || size > hv_fw.size - off) return ESP_FAIL;
+    *out = hv_fw.b + off;
+    *h = 1;
+    return ESP_OK;
+}
 
 /* not crypto: equal bytes -> equal digest is all the manifest needs here */
 void F(mbedtls_sha256_init)(mbedtls_sha256_context *c) { memset(c, 0, sizeof(*c)); }
@@ -806,7 +878,7 @@ void F(hv_httpd_loop)(void *arg)
     for (;;) {
         hv_req_t *q = hv_httpd_wait(UNIT);
         F(hv_dispatch)(q);
-        hv_httpd_done(q);
+        if (!q->async) hv_httpd_done(q);   /* rc6: an async one, its task */
     }
 }
 void F(hv_unit_init)(void) { hv_register_dispatch(UNIT, F(hv_dispatch)); }

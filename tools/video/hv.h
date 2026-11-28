@@ -58,7 +58,19 @@ typedef struct hv_req {
     size_t resp_len, resp_cap;
     bool done;
     void *waiter;               /* the task waiting for it */
+    /* rc6: the fleet's firmware (h_fw) */
+    bool async;                 /* handed to a task: it completes it */
+    char want[16];              /* request X-WHM-FW-Want: */
+    char x_len[16];             /* answer X-WHM-FW-Len: */
+    char x_retry[8];            /* answer Retry-After: */
+    int64_t t_first, t_last;    /* sim time of the first / last body byte */
 } hv_req_t;
+/* rc6: the running slot the firmware serves at /fw (size 0: none, as
+   before - esp_ota_get_running_partition() is NULL), and the sim time one
+   httpd_resp_send_chunk() takes (0: none) */
+typedef struct { const uint8_t *b; uint32_t size, image_len; } hv_fw_t;
+extern hv_fw_t hv_fw;
+extern int64_t hv_send_us;
 hv_req_t *hv_httpd_wait(int u);           /* the httpd task blocks here */
 void      hv_httpd_done(hv_req_t *r);
 void      hv_resp_append(hv_req_t *r, const void *b, size_t n);

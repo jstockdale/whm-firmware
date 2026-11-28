@@ -1674,6 +1674,160 @@ static void s_lead_loss(void)
           "late, worst %+d ms; %d started apart)", nlate, tries, worst, diff);
 }
 
+/* THE FLEET'S FIRMWARE (0.74.2-rc6; the owner, 19:06: "when we run the
+   ota against just one unit in the fleet it works but when we run two one
+   of them times out"). One's /fw streamed the whole slot on the HTTP
+   server's one task: a second panel waited behind the first stream and
+   gave up. Here the slot is 3 MB, the image in it 2,024,832 B (rc5's), the
+   rest stale bytes; one chunk takes 1 ms on the link (~0.5 s an image).
+   rc6: the image alone to a panel that asks, the whole slot (0xFF past
+   the image) to one that doesn't; four panels at once - three stream
+   together, the fourth is told 503 + Retry-After and gets it on its next
+   try; and while they stream the server still answers at once. */
+#define FW_SLOT (3u << 20)
+#define FW_IMG 2024832u
+static uint8_t *g_fw_slot;
+static sim_fw_rx_t g_fwr[5];
+static int g_fwd;
+static void fw_pull_task(void *arg)
+{
+    int i = (int)(intptr_t)arg;
+    sim_http_fw(0, "/fw", i == 4 ? NULL : "image", &g_fwr[i]);
+    g_fwd++;
+}
+static bool fw_all_done(void) { return g_fwd >= 5; }
+static void s_fw_serve(void)
+{
+    boot(2);
+    g_fw_slot = malloc(FW_SLOT);
+    for (uint32_t i = 0; i < FW_SLOT; i++)
+        g_fw_slot[i] = i < FW_IMG ? (uint8_t)h32(i * 2654435761u + 7) : 0xA5;
+    g_fw_slot[0] = 0xE9;                     /* an image starts like one */
+    hv_fw.b = g_fw_slot; hv_fw.size = FW_SLOT; hv_fw.image_len = FW_IMG;
+    hv_send_us = 1000;
+    sim_fw_rx_t a, b;
+    sim_http_fw(0, "/fw", "image", &a);
+    bool img_ok = a.status == 200 && a.n == FW_IMG &&
+                  !memcmp(a.body, g_fw_slot, FW_IMG) && atol(a.x_len) == (long)FW_IMG;
+    CHECK(img_ok, "a panel that asks gets the image alone, its length said (%d, %zu B, "
+          "X-WHM-FW-Len '%s')", a.status, a.n, a.x_len);
+    sim_http_fw(0, "/fw", NULL, &b);
+    bool ff = b.n == FW_SLOT;
+    for (uint32_t i = FW_IMG; ff && i < FW_SLOT; i++) ff = b.body[i] == 0xFF;
+    bool slot_ok = b.status == 200 && b.n == FW_SLOT && !b.x_len[0] &&
+                   !memcmp(b.body, g_fw_slot, FW_IMG) && ff;
+    CHECK(slot_ok, "a panel up to rc5 (no ask) gets the whole slot: the image, then 0xFF "
+          "(%d, %zu B)", b.status, b.n);
+    free(a.body); free(b.body);
+    /* four panels at once (their erase ended together), and a fifth, an
+       old one, a moment later; then the server's page while they stream */
+    g_fwd = 0;
+    for (int i = 0; i < 5; i++) {
+        sim_spawn("fw_pull", fw_pull_task, (void *)(intptr_t)i);
+        if (i == 3) sim_run_for(30000);
+    }
+    sim_run_for(100000);
+    char page[256];
+    int64_t tq = g_now;
+    int ps = sim_http(0, METHOD_GET, "/", NULL, 0, 0, page, sizeof(page));
+    int64_t pw = g_now - tq;
+    sim_run_until(fw_all_done, 60000000);
+    int ok200 = 0, busy = 0, first_busy = -1;
+    int64_t first_end = INT64_MAX, last_start = 0;
+    for (int i = 0; i < 5; i++) {
+        bool whole = g_fwr[i].status == 200 &&
+                     (i == 4 ? g_fwr[i].n == FW_SLOT : g_fwr[i].n == FW_IMG) &&
+                     !memcmp(g_fwr[i].body, g_fw_slot, FW_IMG);
+        if (whole) {
+            ok200++;
+            if (g_fwr[i].t_last < first_end) first_end = g_fwr[i].t_last;
+            if (g_fwr[i].t_first > last_start) last_start = g_fwr[i].t_first;
+        }
+        if (g_fwr[i].status == 503 && atoi(g_fwr[i].x_retry) == 5) {
+            busy++;
+            if (first_busy < 0) first_busy = i;
+        }
+        if (getenv("HV_DEBUG"))
+            printf("    pull %d: %d, %zu B, retry '%s', first %+.3f s, last %+.3f s\n", i,
+                   g_fwr[i].status, g_fwr[i].n, g_fwr[i].x_retry,
+                   (g_fwr[i].t_first - g_fwr[i].t_ask) / 1e6,
+                   (g_fwr[i].t_last - g_fwr[i].t_ask) / 1e6);
+    }
+    CHECK(ok200 == 3 && busy == 2, "five panels at once: three stream together (%d whole), "
+          "the two past them told 503 + Retry-After 5 (%d)", ok200, busy);
+    CHECK(ok200 >= 2 && last_start < first_end, "the three overlap - each began before any "
+          "ended (the last began %+.3f s, the first ended %+.3f s)",
+          (last_start - tq) / 1e6, (first_end - tq) / 1e6);
+    CHECK(ps == 200 && pw < 50000, "while they stream the server answers its page at once "
+          "(%d in %.1f ms)", ps, pw / 1000.0);
+    /* the told-to-wait panels come back: they get it now */
+    int again = 0;
+    for (int k = 0; k < 2; k++) {
+        sim_fw_rx_t c;
+        sim_http_fw(0, "/fw", "image", &c);
+        again += c.status == 200 && c.n == FW_IMG && !memcmp(c.body, g_fw_slot, FW_IMG);
+        free(c.body);
+    }
+    CHECK(again == 2, "the two that were told to wait get the image on their next try (%d)",
+          again);
+    for (int i = 0; i < 5; i++) free(g_fwr[i].body);
+    hv_send_us = 0;
+}
+
+/* SYNC MEDIA, PANEL TO PANEL (0.74.2-rc6; the owner, 19:20: "I hadn't
+   tested it in a while and just tried to copy the media from unit one to
+   three and nothing seems to have happened"). One holds five files - mp3s
+   and clips, a name with a space, up to 600 KB; 'fleet @Three sync media
+   @one.local' typed on One; then 'sync media one.local' on Two's own
+   console. Every file arrives byte for byte, and the run is reported. */
+static void s_media_pull(void)
+{
+    boot(3);
+    static const struct { const char *n; size_t sz; } f[5] = {
+        { "track1.mp3", 600000 }, { "Night Ride.mp3", 250000 }, { "clip.whm", 90000 },
+        { "a.whm", 4096 }, { "tiny.mp3", 17 },
+    };
+    for (int i = 0; i < 5; i++) {
+        char p[700];
+        snprintf(p, sizeof(p), "%s/media/%s", hv_sd_root(0), f[i].n);
+        FILE *fp = fopen(p, "wb");
+        for (size_t k = 0; fp && k < f[i].sz; k++) fputc((int)(h32((uint32_t)(k * 31 + i)) & 255), fp);
+        if (fp) fclose(fp);
+    }
+    sim_run_for(500000);
+    /* the fleet line goes from the conductor (on the bench: One) to a panel
+       that isn't One; the console line runs on the third */
+    int cnd = conductor();
+    int tgt = cnd == 2 ? 1 : 2, con = 3 - tgt;
+    char fl[96];
+    snprintf(fl, sizeof(fl), "fleet @%s sync media @one.local", k_names[tgt]);
+    for (int pass = 0; pass < 2; pass++) {
+        int u = pass ? con : tgt;
+        sim_log_clear(u);
+        int rc = pass ? sim_console(con, "sync media one.local")
+                      : sim_console(cnd, fl);
+        sim_run_for(8000000);
+        int same = 0;
+        for (int i = 0; i < 5; i++) {
+            char p0[700], p1[700];
+            snprintf(p0, sizeof(p0), "%s/media/%s", hv_sd_root(0), f[i].n);
+            snprintf(p1, sizeof(p1), "%s/media/%s", hv_sd_root(u), f[i].n);
+            long n0 = 0, n1 = 0;
+            uint8_t *a = slurp(p0, &n0), *b = slurp(p1, &n1);
+            if (a && b && n0 == n1 && !memcmp(a, b, (size_t)n0)) same++;
+            else if (getenv("HV_DEBUG")) printf("    %s on %s: %ld vs %ld B\n", f[i].n,
+                                                k_names[u], n1, n0);
+            free(a); free(b);
+        }
+        const char *res = strstr(sim_log(u), "sync media: ");
+        char line[96] = "";
+        if (res) { strlcpy(line, res, sizeof(line)); char *nl = strchr(line, '\n'); if (nl) *nl = 0; }
+        if (getenv("HV_DEBUG")) printf("    %s's log:\n%s\n", k_names[u], sim_log(u));
+        CHECK(rc == 0 && same == 5, "%s: all five files on %s, byte for byte (%d of 5; it said "
+              "'%s')", pass ? "'sync media one.local' typed there" : fl, k_names[u], same, line);
+    }
+}
+
 /* ================================================== the scenario table */
 typedef struct { const char *name, *group; void (*fn)(void); const char *what; } scen_t;
 static const scen_t k_scen[] = {
@@ -1699,6 +1853,8 @@ static const scen_t k_scen[] = {
     { "walker-in",   "e2e", s_walker_in,  "walker inputs v2/v3, sealed or not, reach the walker (0.74.2 review #5)" },
     { "tsf-cmd",     "e2e", s_tsf_cmd,    "signed fleet lines after a router reboot (0.74.2 review #4)" },
     { "lead-loss",   "e2e", s_lead_loss,  "a lost unicast copy at the adapted lead (0.74.2 review #8)" },
+    { "fw-serve",    "e2e", s_fw_serve,   "the fleet's firmware: the image or the slot, three panels at once, busy past them (rc6)" },
+    { "media-pull",  "e2e", s_media_pull, "sync media panel to panel: a fleet line and a console line (rc6)" },
     { "hostile",     "asan", s_hostile,   "crafted type-15 at the door (#1, #10, #14, H1-H5)" },
     { "races",       "asan", s_races,     "forced interleavings of #4 and #9" },
     { "parser",      "asan", s_parser,    ".whm header/size validation, fuzz (#17)" },

@@ -1071,9 +1071,15 @@ static int cmd_ota(int argc, char **argv)
        check only; the source-guard above is absolute. Unknown
        peer or raw-IP source: cannot verify, proceed. */
     if (!force) {
+        /* THE WHOLE VERSION (rc6): this compared 8 characters - every
+           0.74.2 release candidate was "0.74.2-r", so a panel on rc3 took
+           an rc5 source for its own version and skipped. The announce
+           carries 11 (fw[12]): compare mine cut the same way */
         const char *pf = whm_sync_peer_fw(hn);
         const esp_app_desc_t *ad = esp_app_get_description();
-        if (pf && ad && strncmp(pf, ad->version, 8) == 0) {
+        char mine[12];
+        if (ad) strlcpy(mine, ad->version, sizeof(mine));
+        if (pf && ad && strcmp(pf, mine) == 0) {
             printf("ota: already at %s (source %s runs the same) "
                    "- skipping; 'ota %s force' re-pulls\n",
                    ad->version, hn, host);

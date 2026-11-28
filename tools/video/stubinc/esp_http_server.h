@@ -52,3 +52,6 @@ esp_err_t httpd_req_get_url_query_str(httpd_req_t *r, char *buf, size_t n);
 esp_err_t httpd_query_key_value(const char *q, const char *k, char *v, size_t n);
 esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *r, const char *f, char *v, size_t n);
 int httpd_req_to_sockfd(httpd_req_t *r);
+/* rc6: the async request /fw hands to its stream task */
+esp_err_t httpd_req_async_handler_begin(httpd_req_t *r, httpd_req_t **out);
+esp_err_t httpd_req_async_handler_complete(httpd_req_t *r);

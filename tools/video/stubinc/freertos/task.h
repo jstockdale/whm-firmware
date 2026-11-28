@@ -14,3 +14,4 @@ BaseType_t xTaskCreateWithCaps(TaskFunction_t f, const char *n, uint32_t st, voi
                                UBaseType_t pr, TaskHandle_t *h, uint32_t caps);
 BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t f, const char *n, uint32_t st,
                                void *a, UBaseType_t pr, TaskHandle_t *h, BaseType_t core, uint32_t caps);
+void vTaskDeleteWithCaps(TaskHandle_t t);

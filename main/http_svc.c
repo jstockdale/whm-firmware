@@ -43,6 +43,8 @@
 #include "storage_test.h"
 #include "mp3_player.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_image_format.h"
 #include "http_svc.h"
 #include "whm_media.h"
 #include "sync.h"
@@ -52,6 +54,7 @@
 #include "lwip/sockets.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 static const char *TAG = "whm_http";
 
@@ -471,6 +474,18 @@ static void peer_key(httpd_req_t *r, uint8_t key[16])
         memcpy(key, &((struct sockaddr_in *)&ss)->sin_addr, 4);
     else if (ss.ss_family == AF_INET6)
         memcpy(key, &((struct sockaddr_in6 *)&ss)->sin6_addr, 16);
+}
+/* (rc6) who asked, for the source's own log lines: a.b.c.d (or "?") */
+static void peer_str(httpd_req_t *r, char *out, size_t n)
+{
+    uint8_t k[16];
+    peer_key(r, k);
+    bool v4 = true;
+    for (int i = 4; i < 16; i++) v4 &= k[i] == 0;
+    if (v4 && (k[0] | k[1] | k[2] | k[3]))
+        snprintf(out, n, "%u.%u.%u.%u", k[0], k[1], k[2], k[3]);
+    else
+        strlcpy(out, "?", n);
 }
 
 /* POST /stream/frame?w=&h=&pts= body = one RLE frame. This panel stamps
@@ -906,6 +921,7 @@ static esp_err_t h_media(httpd_req_t *r)
     char *buf = malloc(4096);
     long left = to - from + 1;
     esp_err_t err = ESP_OK;
+    int64_t t0 = esp_timer_get_time();
     while (left > 0 && buf) {
         size_t want = left > 4096 ? 4096 : (size_t)left;
         size_t got = fread(buf, 1, want, f);
@@ -919,45 +935,169 @@ static esp_err_t h_media(httpd_req_t *r)
     free(buf);
     fclose(f);
     if (err == ESP_OK) httpd_resp_send_chunk(r, NULL, 0);
+    /* (rc6) the source says what it sent: 'sync media' runs on the pulling
+       panel and prints there - on this console a pull was invisible (the
+       owner, 19:20: "nothing seems to have happened") */
+    char who[20];
+    peer_str(r, who, sizeof(who));
+    long want_all = to - from + 1;
+    if (left == 0 && err == ESP_OK)
+        printf("media: sent %s (%ld KB%s) to %s in %ld ms\n", fn,
+               want_all / 1024, partial ? ", resumed" : "", who,
+               (long)((esp_timer_get_time() - t0) / 1000));
+    else
+        printf("media: %s to %s stopped at %ld of %ld KB (%s)\n", fn, who,
+               (want_all - left) / 1024, want_all / 1024,
+               err != ESP_OK ? "the panel hung up or its link stalled"
+                             : "this card's read failed");
     return ESP_OK;
+}
+
+/* THE FLEET'S FIRMWARE (0.74.2-rc6; the owner, 19:06: "when we run the ota
+   against just one unit in the fleet it works but when we run two one of
+   them times out"). Until rc6 this handler streamed the whole 3 MB slot ON
+   the HTTP server's one task (esp_http_server runs every handler there):
+   a second panel's request waited behind the first stream (~20 s on the
+   bench), its client gave up after 15 s, and when the server got to it the
+   send failed at 4096 bytes - ECONNRESET (rc4's Two; rc5's run at 19:03).
+   Now:
+   - the request is handed to a stream task of its own (esp_http_server's
+     async request) and the server's task is free at once: up to
+     FW_STREAMS panels pull at the same time, one more is told 503 with
+     Retry-After and comes back (the rc6 client does);
+   - a panel that asks for it (X-WHM-FW-Want: image) gets the app image
+     alone - header to appended digest, ~2.0 MB - with its length in
+     X-WHM-FW-Len; any other gets the whole slot, as every panel up to rc5
+     requires (got == partition size), past the image as 0xFF - what its
+     erased slot already holds, outside the image esp_ota_end() checks;
+   - the bytes come from a read-only map of the running image, made once
+     on the server's task: a stream task runs on a PSRAM stack and must
+     not start a flash operation (esp_partition_read would). */
+#define FW_STREAMS      3
+#define FW_STREAM_STACK 4096
+static portMUX_TYPE s_fw_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_fw_busy;                        /* streams in flight */
+static const esp_partition_t *s_fw_part;     /* the running slot */
+static const uint8_t *s_fw_map;              /* its image, mapped */
+static uint32_t s_fw_img;                    /* the image's length */
+static const uint8_t k_fw_ff[4096] = { [0 ... 4095] = 0xFF };
+typedef struct { httpd_req_t *r; bool image; } fw_job_t;
+
+static bool fw_prepare(void)          /* the server's task: reads flash */
+{
+    if (s_fw_map) return true;
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    if (!run) return false;
+    esp_partition_pos_t pos = { .offset = run->address, .size = run->size };
+    esp_image_metadata_t md;
+    if (esp_image_get_metadata(&pos, &md) != ESP_OK || md.image_len < 4096 ||
+        md.image_len > run->size) {
+        printf("fw: the running image's length is unreadable - not serving\n");
+        return false;
+    }
+    const void *p = NULL;
+    esp_partition_mmap_handle_t mh;
+    if (esp_partition_mmap(run, 0, md.image_len, ESP_PARTITION_MMAP_DATA, &p,
+                           &mh) != ESP_OK || !p) {
+        printf("fw: the running image could not be mapped - not serving\n");
+        return false;
+    }
+    s_fw_part = run;                 /* kept mapped: the running slot never
+                                        changes while it runs */
+    s_fw_img = md.image_len;
+    s_fw_map = p;
+    return true;
+}
+
+static void fw_release(void)
+{
+    portENTER_CRITICAL(&s_fw_mux);
+    s_fw_busy--;
+    portEXIT_CRITICAL(&s_fw_mux);
+}
+
+static void fw_stream_task(void *arg)
+{
+    fw_job_t *j = arg;
+    httpd_req_t *r = j->r;
+    uint32_t total = j->image ? s_fw_img : (uint32_t)s_fw_part->size;
+    char len[12];
+    httpd_resp_set_type(r, "application/octet-stream");
+    httpd_resp_set_hdr(r, "X-WHM-FW", WHM_VERSION_STR);
+    if (j->image) {
+        snprintf(len, sizeof(len), "%lu", (unsigned long)s_fw_img);
+        httpd_resp_set_hdr(r, "X-WHM-FW-Len", len);   /* sent with the first
+                                                         chunk, below */
+    }
+    uint32_t off = 0;
+    esp_err_t err = ESP_OK;
+    while (off < total) {
+        uint32_t n = total - off > 4096 ? 4096 : total - off;
+        const uint8_t *src = k_fw_ff;
+        if (off < s_fw_img) {
+            if (n > s_fw_img - off) n = s_fw_img - off;
+            src = s_fw_map + off;
+        }
+        if (httpd_resp_send_chunk(r, (const char *)src, (ssize_t)n) != ESP_OK) {
+            err = ESP_FAIL;
+            break;
+        }
+        off += n;
+    }
+    if (err == ESP_OK) err = httpd_resp_send_chunk(r, NULL, 0);
+    char who[20];
+    peer_str(r, who, sizeof(who));
+    if (err == ESP_OK)
+        printf("fw: served %lu KB (%s) to %s\n", (unsigned long)(off / 1024),
+               j->image ? "the image" : "the whole slot", who);
+    else
+        printf("fw: send to %s FAILED at %lu of %lu KB (the panel hung up "
+               "or its link stalled)\n", who, (unsigned long)(off / 1024),
+               (unsigned long)(total / 1024));
+    httpd_req_async_handler_complete(r);
+    free(j);
+    fw_release();
+    vTaskDeleteWithCaps(NULL);
 }
 
 static esp_err_t h_fw(httpd_req_t *r)
 {
-    const esp_partition_t *run = esp_ota_get_running_partition();
-    if (!run) return httpd_resp_send_500(r);
-    httpd_resp_set_type(r, "application/octet-stream");
-    httpd_resp_set_hdr(r, "X-WHM-FW", WHM_VERSION_STR);
-    char *buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
-    if (!buf) buf = malloc(4096);
-    if (!buf) return httpd_resp_send_500(r);
-    size_t left = run->size;
-    size_t off = 0;
-    esp_err_t err = ESP_OK;
-    while (left > 0) {
-        size_t want = left > 4096 ? 4096 : left;
-        if (esp_partition_read(run, off, buf, want) != ESP_OK) {
-            printf("fw: partition_read FAILED at %u - aborting "
-                   "serve\n", (unsigned)off);
-            err = ESP_FAIL;
-            break;
-        }
-        if (httpd_resp_send_chunk(r, buf, want) != ESP_OK) {
-            printf("fw: send_chunk FAILED at %u (client gone / "
-                   "socket timeout / no mem) - aborting serve\n",
-                   (unsigned)off);
-            err = ESP_FAIL;
-            break;
-        }
-        off += want;
-        left -= want;
+    char want[8] = "";
+    bool image = httpd_req_get_hdr_value_str(r, "X-WHM-FW-Want", want,
+                                             sizeof(want)) == ESP_OK &&
+                 !strcmp(want, "image");
+    if (!fw_prepare()) return httpd_resp_send_500(r);
+    portENTER_CRITICAL(&s_fw_mux);
+    bool room = s_fw_busy < FW_STREAMS;
+    if (room) s_fw_busy++;
+    portEXIT_CRITICAL(&s_fw_mux);
+    if (!room) {
+        printf("fw: %d panels pulling already - one more told to come back "
+               "in 5 s\n", FW_STREAMS);
+        httpd_resp_set_status(r, "503 Service Unavailable");
+        httpd_resp_set_hdr(r, "Retry-After", "5");
+        return httpd_resp_sendstr(r, "busy: retry in 5 s");
     }
-    free(buf);
-    if (err == ESP_OK) {
-        httpd_resp_send_chunk(r, NULL, 0);
-        printf("fw: served %u KB\n", (unsigned)(off / 1024));
+    fw_job_t *j = calloc(1, sizeof(*j));
+    httpd_req_t *copy = NULL;
+    if (!j || httpd_req_async_handler_begin(r, &copy) != ESP_OK) {
+        free(j);
+        fw_release();
+        return httpd_resp_send_500(r);
     }
-    return ESP_OK;
+    j->r = copy;
+    j->image = image;
+    if (xTaskCreatePinnedToCoreWithCaps(fw_stream_task, "fw_tx",
+                                        FW_STREAM_STACK, j, 5, NULL, 0,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+        httpd_req_async_handler_complete(copy);
+        free(j);
+        fw_release();
+        httpd_resp_set_status(r, "503 Service Unavailable");
+        httpd_resp_set_hdr(r, "Retry-After", "5");
+        return httpd_resp_sendstr(r, "busy: retry in 5 s");
+    }
+    return ESP_OK;                   /* the stream task answers */
 }
 
 esp_err_t whm_http_start(void)

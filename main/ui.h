@@ -14,6 +14,8 @@ void        whm_ui_ota_begin(const char *cur, const char *inc,
                              uint32_t total_kb);
 void        whm_ui_ota_target(const char *inc);
 void        whm_ui_ota_progress(uint32_t kb);
+void        whm_ui_ota_total(uint32_t kb);   /* rc6: what this pull brings */
+/* 0 pull, 1 verify, 2 boot, 3 fail, 4 erase, 5 retry (rc6; 'why' shown) */
 void        whm_ui_ota_phase(uint8_t ph, const char *why);
 void        whm_ui_ota_count(uint8_t n);
 bool        whm_ui_ota_active(void);
