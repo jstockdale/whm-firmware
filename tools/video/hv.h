@@ -27,7 +27,7 @@ void    hv_crit(int u, int d);
 void   *hv_spawn(int u, const char *name, void (*fn)(void *), void *arg);
 void   *hv_cur_task(void);
 void    hv_notify(void *task);            /* (rc7) xTaskNotifyGive */
-uint32_t hv_notify_take(int clear, int forever);   /* (rc7) ulTaskNotifyTake */
+uint32_t hv_notify_take(int clear, int64_t wait_us); /* (rc7) ulTaskNotifyTake; rc8: -1 forever */
 void    hv_log(int u, const char *s);
 void    hv_unexpected(int u, const char *sym);
 uint8_t *hv_back(int u);                  /* 64*64*3 back buffer */

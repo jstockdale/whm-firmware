@@ -87,7 +87,7 @@ PY'
 g "W10 LEAD: the fleet lead follows the measured one-way delay - 3 x the worst p95 + 40 ms, 120 ms floor, never above the set lead" \
   'grep -q "uint32_t l = worst \* 100u \* 3u + 40000u;" main/sync.c && grep -q "if (l < LEAD_MIN_US) l = LEAD_MIN_US;" main/sync.c && grep -q "if (l > cap) l = cap;" main/sync.c && grep -q "static uint32_t fleet_lead_us(void) { return lead_eff_us(NULL, 0); }" main/sync.c'
 g "#3 VERIFIED COPY: the announce is sealed over itself and its source address; only a verified copy moves a name" \
-  'grep -q "ann_tag(vb, ANNV_LEN, me_ip, vb + ANNV_LEN);" main/sync.c && grep -q "if (rbuf\[5\] == 1 && n == ANNV_LEN + 16) {" main/sync.c'
+  'grep -q "if (ann_tag(vb, ANNV_LEN, me_ip, vb + ANNV_LEN))" main/sync.c && grep -q "if (rbuf\[5\] == 1 && n == ANNV_LEN + 16) {" main/sync.c'
 g "TOKEN: http token at the panel (USB or ssh), never over the fleet link; ssh runs one line and returns its status" \
   'grep -q "{ \"http\",       \"http \[token \[new\]\]\"" main/console.c && grep -A2 "^static int cmd_http(int argc, char \*\*argv)" main/console.c | grep -q "if (whm_sync_exec_ctx(NULL, 0, NULL)) {" && grep -q "if (wolfSSH_GetSessionType(ssh) == WOLFSSH_SESSION_EXEC) {" components/whssh/wh_ssh.c && grep -q ": esp_console_run(line, &rc);" components/whssh/wh_ssh.c && grep -q "wolfSSH_stream_exit(ssh, rc);" components/whssh/wh_ssh.c'
 g "NAMES: a fleet line quotes what IDF splits (spaces, quotes, backslashes, empty) and refuses what will not fit" \
@@ -148,7 +148,11 @@ g "THE CURTAIN (rc6; the owner, 18:46: hide the reset by having him walk off scr
 # them - they were proven against planted bugs instead: a hand-off cut at
 # strip 2 (fails: no B>C, no C>B) and a divergence on the third panel alone
 # (fails: 193 frames out of step; every two-panel run passes it). A bug all
-# panels share draws the same on each and is beyond any cross-check.
+# panels share draws the same on each and is beyond any cross-check - a
+# third planted bug PASSED them (rc8, the rc7 audit's I-7, which rc7 left
+# out): the third panel drawing the first panel's part of the world
+# ('s_w_idx % 2' in pat_walker's offset) - each panel renders strip 2 with
+# that same code, so the cross-render compares wrong with wrong.
 g "THE GLIDE (rc7; the owner, 18:27: the whole scene jerked at the turn): in a window's last 3.5 s the camera glides onto the next window's start - each step an even share of what is left, at most 10 px a step - and he rides along, offstage; behaviour: walker CURTAIN (the land at every turn within 0.01 px of an even camera's at walk speeds 1, 1.5, 0.5, 0 and -0.5, across the nightly and New Year's; at -2 the predicted 739.82 px jump past the glide's 1,060)" \
   'grep -q "double g = wk_cam_glide(s + 1);            /\* (rc7) THE GLIDE \*/" main/ui.c && grep -q "uint32_t last = (uint32_t)((span_us + WK_TICK_US - 1) / WK_TICK_US) - 2u;" main/ui.c && grep -q "s_wk.x += (float)g;                    /\* he rides along \*/" main/ui.c && HX_ONLY=CURTAIN sh tools/walker/run_walker_harness.sh main 10 > "$SP/glide.txt" 2>&1 && grep -q "^CURTAIN: HE IS OFFSTAGE AT EVERY TURN, AND THE CAMERA LANDS ON THE NEXT WINDOW.S START" "$SP/glide.txt"'
 g "THREE PANELS (rc7): the walker harness runs three real panels - the middle one takes him from each side and hands him to each; consoles on all three; the middle one away for 300 s; the nightly; behaviour: walker THREE-* (lockstep, each panel drawing every other strip pixel for pixel, both bezels crossed both ways; a divergence planted on the third panel alone fails here and passes every two-panel run)" \
@@ -173,6 +177,23 @@ g "THE DJ TASKS FREE THEIR STACKS (rc7): a task created WithCaps ends with vTask
   'python3 -I tools/gates/withcaps_check.py > "$SP/withcaps.txt" 2>&1'
 g "FLASH.SH NAMES ITS BOARD (rc7; with PORT unset it flashed /dev/ttyACM0, whichever board that was): the one board on USB, an Espressif one first; several: nothing flashed, each named; behaviour: tools/gates/flash_port_test.sh (six cases, a fake /dev)" \
   'sh tools/gates/flash_port_test.sh dist-flash/flash.sh > "$SP/flashport.txt" 2>&1'
+# ---- 0.74.2-rc8: the audit of rc1-rc7, the SSH keys, the fleet key -------
+# behavioural - each new check was run against rc7 (1af1760) and failed
+# there, except where a line says it tests rc7's own rule (then it fails
+# on rc6 - 24599ac - and passes on rc7); each was also proven against
+# planted bugs (the commit lists them)
+g "THE SSH KEYS ARE READ AS EACH CLIENT CONNECTS (rc8; the owner: there were keys saved to the sd card but they did not load on boot): read after accept(), before the handshake - not when the listener began waiting (after a boot, before /sdcard mounted: the first connection after every boot was refused); one lock for every reload, lookup and count; the boot line says the card may not be mounted yet; with keys on the card, ssh addkey (NVS) says NVS keys are not used; bare ssh reads them now; behaviour: tools/sshkeys (the real wh_ssh.c on the host: the boot race, a key added to and one taken off the card while the listener waits, the console counts, NVS as fallback; ASan + UBSan, and ThreadSanitizer over 4,000 reloads against 4,000 handshakes)" \
+  'grep -q "static SemaphoreHandle_t s_keys_lock;" components/whssh/wh_ssh.c && grep -q "read again as each client connects" components/whssh/wh_ssh.c && sh tools/sshkeys/run.sh > "$SP/sshkeys.txt" 2>&1 && grep -q "^SSH KEYS: ALL PASS" "$SP/sshkeys.txt"'
+g "THE FLEET KEY IS READ WHOLE; NO KEYWRAP BEFORE THE MINT (rc8; the rc7 audit's M-8, and an rc7 regression found writing its test): the key and its flag are read and written only under one spinlock, the hashing on a copy (the receiver copied a new key over the live one while other tasks sealed with it); an anchor wraps no key until it has one (rc7's mint hold let a keyless anchor wrap its unset key - zeros - and members took it); behaviour: video fresh-keys (three panels boot keyless: each member takes one key, the minted one), boot-same (no 'updated', no copy failing its tag); static: tools/gates/fleetkey_check.py" \
+  'python3 -I tools/gates/fleetkey_check.py > "$SP/fleetkey.txt" 2>&1 && grep -q "if (tick % 3 == 1 && kf_get(wk)) {" main/sync.c && sh tools/video/run_video_harness.sh main fresh-keys boot-same > "$SP/video_keys.txt" 2>&1'
+g "THE REPEATS WAIT ASIDE (rc8; the rc7 audit's M-10): the NYE beacon's later copies wait beside the sender's ring, not at its head (every packet behind it went 80 ms late, every 5 s of the New Year's show); behaviour: video sender (a packet queued behind the beacon leaves at once; its three copies stay 40 ms apart)" \
+  'grep -q "^static void rep_due(void)" main/sync.c && sh tools/video/run_video_harness.sh main sender > "$SP/video_sender8.txt" 2>&1'
+g "THE ELECTION'S OTHER BRANCHES (rc8 tests of rc7's rule - the rc7 audit: untested): a panel never on the network elects after 60 s, not before, and mints 3 s later; 90 s off the network (a router reboot), no panel elects, and back on the fleet has the same anchor and key; behaviour: video boot-alone, router-off (fail on rc6)" \
+  'sh tools/video/run_video_harness.sh main boot-alone router-off > "$SP/video_elect8.txt" 2>&1'
+g "HANDS ON THE GLIDE (rc8 tests of rc7's glide - the rc7 audit: one replica, no inputs): two panels at walk speed 0.5, turns at 300 s and 900 s with inputs from both consoles inside each glide; a speed change and walk auto inside it - the camera still lands on the next window's start (no glide: 144 px); USER mode inside it - the glide stands down, by design; strict on LAN and the fast path, and behind a DTIM AP a rollback through the glide; behaviour: walker GLIDE-LAN, GLIDE-FAST, GLIDE-DTIM (fail on rc6)" \
+  'grep -q "static const input_t k_in_glide\[\] = {" tools/walker/driver.c && HX_ONLY=GLIDE sh tools/walker/run_walker_harness.sh main 10 > "$SP/glide8.txt" 2>&1 && [ "$(grep -c "^GLIDE-.* | PIXEL-PERFECT$" "$SP/glide8.txt")" = 3 ]'
+g "A STALE ANNOUNCE COPY SAYS WHY (rc8; the rc7 audit's M-7: the rc7 bench logged one with no way to tell its cause): no shared clock, more than 2 s off ours, or not after the last copy - with the TSFs; behaviour: video peers (a copy sent twice from its panel's own address)" \
+  'grep -q "typedef struct { int why; int64_t tsf, now, last; } ann_why_t;" main/sync.c && sh tools/video/run_video_harness.sh main peers > "$SP/video_peers8.txt" 2>&1'
 g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
   'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
 g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; frames and uploads need the write token (0.74.2: the window is gone)" \

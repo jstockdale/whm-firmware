@@ -128,9 +128,9 @@ extern uint32_t g_fw_client_ip;     /* (rc7) sim_http_fw's client address */
 extern uint32_t g_fres_seq0[HV_UNITS]; /* (rc7) the first result line's number */
 extern int g_fres_n[HV_UNITS];      /* (rc7) result lines sent, per panel */
 /* (rc7) every datagram a panel sends while g_txrec_on: its type, length,
-   the task that sent it, and (an oracle rung) its step */
+   the task that sent it, and (an oracle rung) its step; (rc8) when */
 typedef struct { int u; uint8_t type; int n; uint32_t step; char task[24];
-                 uint8_t b[64]; } txrec_t;
+                 uint8_t b[64]; int64_t t; } txrec_t;
 extern txrec_t g_txrec[4096];
 extern int g_ntxrec, g_txrec_on;
 extern uint8_t hv_boot_prio[HV_UNITS]; /* (rc7) election prio set before boot */

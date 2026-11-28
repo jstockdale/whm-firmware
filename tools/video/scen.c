@@ -1275,6 +1275,21 @@ static void s_peers(void)
     for (int i = 0; i < n; i++) if (pe[i].ip == evil) two_evil++;
     CHECK(!two_evil && strstr(sim_log(0), "fails its tag"),
           "Two's verified copy replayed from .99 fails the address binding (and says so)");
+    /* (rc8, the rc7 audit's M-7) a copy replayed from Two's own address -
+       its tag good - is not used, and the line says why, with the TSFs */
+    sim_log_clear(0);
+    int64_t tz0 = sim_tsf(0);
+    memcpy(vc + 46, &tz0, 8);                 /* whm_ann_t.tsf_us */
+    U[1].hv_sync_ann_tag(vc, 66, sim_ip(1), vc + 66);
+    sim_inject(0, sim_ip(1), vc, sizeof(vc));
+    sim_run_for(20000);
+    sim_inject(0, sim_ip(1), vc, sizeof(vc));  /* the same copy again */
+    sim_run_for(20000);
+    char rw[120];
+    snprintf(rw, sizeof(rw), "not used: its TSF %lld is not after the last copy's %lld",
+             (long long)tz0, (long long)tz0);
+    CHECK(strstr(sim_log(0), rw) != NULL, "(rc8) Two's copy sent twice from its own address: the "
+          "second is not used, and the line says why (its TSF, the last copy's)");
     /* names the fleet has not verified (a 0.74.1 panel, say) keep working:
        a second address is kept beside the first, never more than two */
     strcpy((char *)a + 10, "Legacy");
@@ -2124,6 +2139,97 @@ static void s_boot_same(void)
     if (getenv("HV_DEBUG")) printf("    One:\n%s\n    Two:\n%s\n", sim_log(0), sim_log(1));
     CHECK(mint == 1 && bad == 0, "one key minted for the fleet (%d), no BAD TAG (%d); %d "
           "panel%s promoted", mint, bad, prom, prom == 1 ? "" : "s");
+    int upd = 0, fails = 0;
+    for (int u = 0; u < 2; u++) {
+        upd += count(sim_log(u), "fleet key updated");
+        fails += count(sim_log(u), "fails its tag");
+    }
+    CHECK(upd == 0 && fails == 0, "(rc8) the member took one key, the minted one: no 'fleet key "
+          "updated' (%d), no announce copy failing its tag (%d)", upd, fails);
+}
+
+/* NEVER ON THE NETWORK (rc7's rule; its test is rc8's - the rc7 audit's
+   gap): a panel whose Wi-Fi never comes up is a panel on its own - it
+   elects itself after 60 s of uptime, not before (rc6: 3-6 s after boot,
+   the bench's BAD TAG), and mints once its claim has stood 3 s */
+static void s_boot_alone(void)
+{
+    char d[600];
+    snprintf(d, sizeof(d), "%s/%d", getenv("HV_SD") ? getenv("HV_SD") : "/tmp/hv", (int)getpid());
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s", d);
+    if (system(cmd)) {}
+    sim_reset(1, d);
+    hv_net_down_until[0] = INT64_MAX;         /* its Wi-Fi never up */
+    sim_boot_units();
+    int64_t t_prom = -1, t_key = -1;
+    for (int k = 0; k < 900 && (t_prom < 0 || t_key < 0); k++) {   /* 90 s */
+        sim_run_for(100000);
+        if (t_prom < 0 && U[0].hv_sync_role() == 1) t_prom = hv_uptime(0);
+        if (t_key < 0 && U[0].hv_sync_keyed()) t_key = hv_uptime(0);
+    }
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n", sim_log(0));
+    CHECK(t_prom >= 60000000 && t_prom <= 68000000, "never on the network, it elects itself after "
+          "60 s of uptime and not before (at %.1f s)", t_prom / 1e6);
+    CHECK(t_key >= t_prom + 3000000 && t_key <= t_prom + 5000000 &&
+          count(sim_log(0), "key minted") == 1, "it mints once its claim has stood 3 s (%.1f s "
+          "after; %d key%s)", (t_key - t_prom) / 1e6, count(sim_log(0), "key minted"),
+          count(sim_log(0), "key minted") == 1 ? "" : "s");
+}
+/* THE ROUTER REBOOTS (rc7's rule; rc8's test): the whole fleet off the
+   network for 90 s. A panel that has been on it holds its election while
+   off it - the anchor's claim long stale - so no member makes itself anchor
+   (rc6: each did, 3-6 s after the claim went stale, and minted); back on,
+   the fleet is the one it was: the same anchor, the same key */
+static void s_router_off(void)
+{
+    boot(2);
+    int a = conductor(), m = a == 0 ? 1 : 0;
+    uint32_t fp = U[a].hv_sync_key_fp();
+    int prom0 = count(sim_log(m), "promoted to anchor");
+    int mint0 = count(sim_log(0), "key minted") + count(sim_log(1), "key minted");
+    int64_t back = g_now + 90000000;
+    hv_net_down_until[0] = hv_net_down_until[1] = back;
+    int two = 0;                              /* samples with two anchors */
+    while (g_now < back + 15000000) {
+        sim_run_for(100000);
+        two += U[0].hv_sync_role() == 1 && U[1].hv_sync_role() == 1;
+    }
+    int prom = count(sim_log(m), "promoted to anchor") - prom0;
+    int mint = count(sim_log(0), "key minted") + count(sim_log(1), "key minted") - mint0;
+    int bad = count(sim_log(0), "BAD TAG") + count(sim_log(1), "BAD TAG");
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n    Two:\n%s\n", sim_log(0), sim_log(1));
+    CHECK(prom == 0 && two == 0, "90 s off the network: %s, whose anchor's claim went stale, "
+          "made itself anchor %d times (%d samples with two anchors)", k_names[m], prom, two);
+    CHECK(conductor() == a && mint == 0 && U[0].hv_sync_key_fp() == fp &&
+          U[1].hv_sync_key_fp() == fp && bad == 0, "back on: the same anchor (%s), no new key "
+          "(%d), both panels on the fleet's key (%s), no BAD TAG (%d)", k_names[conductor()], mint,
+          U[0].hv_sync_key_fp() == fp && U[1].hv_sync_key_fp() == fp ? "yes" : "NO", bad);
+}
+
+/* A FLEET WITH NO KEY (0.74.2-rc8): three panels boot together, none with a
+   key (a power cut). rc7's new anchor sent its keywraps before its mint
+   hold was over - wrapping s_kf as it stood, all zeros - and the members
+   took that: "fleet key received", then "updated" when the minted key
+   came, sealing with the zero key in between */
+static void s_fresh_keys(void)
+{
+    boot(3);
+    int a = conductor(), mint = 0, recv = 0, upd = 0, fails = 0, bad = 0;
+    for (int u = 0; u < 3; u++) {
+        mint += count(sim_log(u), "key minted");
+        upd += count(sim_log(u), "fleet key updated");
+        fails += count(sim_log(u), "fails its tag");
+        bad += count(sim_log(u), "BAD TAG");
+        if (u != a) recv += count(sim_log(u), "fleet key received from");
+    }
+    if (getenv("HV_DEBUG"))
+        for (int u = 0; u < 3; u++) printf("    %s:\n%s\n", k_names[u], sim_log(u));
+    CHECK(mint == 1 && recv == 2 && upd == 0, "one key minted (%d); each member received a key "
+          "once (%d of 2) and never another (%d 'updated'): no wrap before the mint", mint, recv,
+          upd);
+    CHECK(fails == 0 && bad == 0, "no announce copy fails its tag (%d), no BAD TAG (%d)", fails,
+          bad);
 }
 
 /* THE SENDER (0.74.2-rc7; the owner, 20:51). The display task registers
@@ -2142,6 +2248,7 @@ static void snd_task(void *arg)
     U[0].whm_sync_dayclock_send(200, 1234);
     U[0].whm_sync_world_send(77, 0, 3, world, 600);
     U[0].whm_sync_nye_send("PST8PDT", 2026, 123456789);
+    U[0].whm_sync_oracle_send(5, 100, 0x1122334455667788ull, 9);   /* (rc8) behind it */
     g_snd_phase = 1;
     sim_sleep(500000);                         /* the sender runs; NYE's gaps */
     for (uint32_t k = 1; k <= 11; k++)         /* eleven at once: 8 fit */
@@ -2178,7 +2285,8 @@ static void s_sender(void)
         if (strstr(r->task, "/whm_net_tx")) by_snd[r->type]++;
         else if (strstr(r->task, "display")) by_disp[r->type]++;
         else if (strstr(r->task, "other") && r->type == 17) other++;
-        if (strstr(r->task, "/whm_net_tx") && r->type == 16 && ns < 16) steps[ns++] = r->step;
+        if (strstr(r->task, "/whm_net_tx") && r->type == 16 && r->step <= 11 && ns < 16)
+            steps[ns++] = r->step;
         if (strstr(r->task, "/whm_net_tx") && (r->type == 16 || r->type == 17)) {
             /* sealed as the direct path seals: the same 16 bytes */
             uint8_t b[64];
@@ -2207,6 +2315,22 @@ static void s_sender(void)
     CHECK(nsealed >= 9 && sealed_ok == nsealed, "sealed as the panel seals them itself "
           "(%d of %d byte for byte)", sealed_ok, nsealed);
     CHECK(other >= 1, "a task that did not register sends for itself (%d)", other);
+    /* (rc8, the rc7 audit's M-10) the NYE beacon's later copies wait beside
+       the ring: the rung queued right behind it leaves at once, not after
+       the beacon's 80 ms of gaps; the beacon's copies stay 40 ms apart */
+    int64_t ty[3] = { 0 }, tk = -1;
+    int ny = 0;
+    for (int i = 0; i < g_ntxrec; i++) {
+        txrec_t *r = &g_txrec[i];
+        if (r->u != 0 || !strstr(r->task, "/whm_net_tx")) continue;
+        if (r->type == 7 && ny < 3) ty[ny++] = r->t;
+        if (r->type == 16 && r->step == 100 && tk < 0) tk = r->t;
+    }
+    CHECK(ny == 3 && tk >= 0 && tk - ty[0] < 10000 && ty[1] - ty[0] >= 40000 &&
+          ty[2] - ty[1] >= 40000, "(rc8) a packet queued behind the NYE beacon leaves %.1f ms "
+          "after its first copy, not after its gaps; its 3 copies stay 40 ms apart (%.1f, %.1f ms)",
+          tk >= 0 && ny ? (tk - ty[0]) / 1000.0 : -1.0, ny > 1 ? (ty[1] - ty[0]) / 1000.0 : -1.0,
+          ny > 2 ? (ty[2] - ty[1]) / 1000.0 : -1.0);
 }
 
 /* A FULL QUEUE SAYS SO (0.74.2-rc7). A panel holds 4 fleet lines waiting
@@ -2332,6 +2456,9 @@ static const scen_t k_scen[] = {
     { "boot-net",    "e2e", s_boot_net,   "a panel booting before its Wi-Fi elects no one, mints nothing (rc7)" },
     { "boot-same",   "e2e", s_boot_same,  "two panels' Wi-Fi up in the same instant: one key (rc7)" },
     { "boot-cross",  "e2e", s_boot_cross, "crossing claims: one steps down before either mints (rc7)" },
+    { "fresh-keys",  "e2e", s_fresh_keys, "a fleet booting with no key: no keywrap before the mint (rc8)" },
+    { "boot-alone",  "e2e", s_boot_alone, "never on the network: elects after 60 s, not before (rc7 rule, rc8 test)" },
+    { "router-off",  "e2e", s_router_off, "90 s off the network: no one elects; back on, the same anchor and key (rc8 test)" },
     { "sender",      "e2e", s_sender,     "the display task's packets leave from a sender task (rc7)" },
     { "dropped",     "e2e", s_dropped,    "a full fleet queue drops the line, says so, tells its sender (rc7)" },
     { "status",      "e2e", s_status,     "'status': a peer's whole version; the anchor names itself (rc7)" },

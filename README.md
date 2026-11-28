@@ -58,8 +58,11 @@ Adding a panel (each line is saved; on its USB console):
 
 After `sync auto` it and its peers TOFU-pin each other (~15 s) and the
 anchor wraps the fleet key to it (`SEAL: fleet key received from <anchor>`;
-`status` says `seal keyed`). Tell the others the new size from any one
-console: `wander 0 3` there, `fleet @Two wander 1 3` for each other panel.
+`status` says `seal keyed`). Tell every panel the new size from the
+anchor's console - `fleet` runs only on the anchor (`sync anchor` makes a
+panel the anchor; another console answers "this node is a follower"):
+`wander <its index> 3` for the anchor itself, `fleet @Two wander 1 3` for
+each other panel.
 With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
 ~20K): `ble disable`, then `reboot`, unless the BLE pad is in use.
 
@@ -91,7 +94,8 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
                             # (paste it there once, or open /walk#t=<token>;
                             # from a computer: ssh <panel> http token)
     walk lat | walk stats   # input latency + one-way delay; states seen
-    fleet [@<panel>] <line> # every panel (or one) runs it at one deadline;
+    fleet [@<panel>] <line> # on the anchor only ('sync anchor' first):
+                            # every panel (or one) runs it at one deadline;
                             # each answers here with its last output line:
                             # [Three] sync media @one.local -> sync media:
                             # 5 pulled, ... (rc6; a failed line adds rc N:
@@ -99,11 +103,16 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
                             # 77 refused; 127 unknown verb). rc7: a line
                             # that comes UNSIGNED (from anywhere but a
                             # panel's console - the watch's tunnel, a LAN
-                            # host) runs only what shows, plays or reads;
-                            # the rest is refused (docs/SEAL.md)
-    fleet ota @one.local force   # every panel pulls One's image (three at
-                            # once, the rest retry); 'force': even the same
-                            # version; One prints 'fw: served ... to <ip>'
+                            # host) runs only what shows, plays or reads,
+                            # with the settings those verbs save and the
+                            # walker/mp3 packets some send on (one, 'mp3
+                            # fleet vol', makes the panel sign 'mp3 vol
+                            # <n>'); the rest is refused (docs/SEAL.md
+                            # has the exact list)
+    fleet ota @one.local force   # (on the anchor) every panel pulls One's
+                            # image (three at once, the rest retry);
+                            # 'force': even the same version; One prints
+                            # 'fw: served ... to <ip>'
 
   ssh                     server status; addkey [sd] / rmkey / keys / newkey
   mem [tasks]             heap pools + per-task stack high-water

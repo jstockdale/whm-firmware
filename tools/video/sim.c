@@ -168,19 +168,30 @@ static void wake(task_t *t)
 }
 /* (rc7) task notifications (the firmware's sender task waits on one): a
    give counts and wakes a task blocked taking; a take returns the count,
-   cleared or decremented, waiting forever or not at all */
+   cleared or decremented. (rc8) It waits forever (wait_us < 0), not at all
+   (0), or up to wait_us - a give pulls a timed wait's wake-up in to now */
 void hv_notify(void *t)
 {
     task_t *k = t;
     if (!k) return;
     k->notif++;
-    if (k->nwait) wake(k);
+    if (!k->nwait) return;
+    if (k->st == 1) wake(k);
+    else if (k->st == 0 && k->wake > g_now) { k->wake = g_now; k->ord = ++g_ord; }
 }
-uint32_t hv_notify_take(int clear, int forever)
+uint32_t hv_notify_take(int clear, int64_t wait_us)
 {
     task_t *c = g_cur;
     if (!c) return 0;
-    while (!c->notif && forever) { c->nwait = 1; block(); c->nwait = 0; }
+    if (!c->notif && wait_us < 0) {
+        while (!c->notif) { c->nwait = 1; block(); c->nwait = 0; }
+    } else if (!c->notif && wait_us > 0) {
+        c->nwait = 1;
+        c->wake = g_now + wait_us;
+        c->st = 0;
+        yield_now();
+        c->nwait = 0;
+    }
     uint32_t v = c->notif;
     if (v) c->notif = clear ? 0 : v - 1;
     return v;
@@ -255,7 +266,7 @@ static void taprec(int u, const uint8_t *b, size_t n)
 {
     if (!g_txrec_on || g_ntxrec >= 4096 || n < 6) return;
     txrec_t *r = &g_txrec[g_ntxrec++];
-    r->u = u; r->type = b[5]; r->n = (int)n; r->step = 0;
+    r->u = u; r->type = b[5]; r->n = (int)n; r->step = 0; r->t = g_now;
     if (b[5] == 16 && n >= 12) memcpy(&r->step, b + 8, 4);
     memcpy(r->b, b, n < 64 ? n : 64);
     snprintf(r->task, sizeof(r->task), "%s", sim_cur_name());

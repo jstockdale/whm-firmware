@@ -32,7 +32,9 @@
  * watch's design: survives an NVS erase, readable off-device. */
 #include <sys/stat.h>
 #include <errno.h>
+#ifndef WHSSH_SD_ROOT          /* the host test (tools/sshkeys) points it at a temp dir */
 #define WHSSH_SD_ROOT "/sdcard/"
+#endif
 static void wh_storage_path(const char *rel, char *out, size_t cap)
 { snprintf(out, cap, WHSSH_SD_ROOT "%s", rel); }
 static int wh_storage_read_file(const char *rel, char *b, int n)
@@ -130,6 +132,52 @@ static const char *TAG = "ssh";
 typedef struct { unsigned char blob[SSH_MAX_KEYBLOB]; word32 len; } authkey_t;
 EXT_RAM_BSS_ATTR static authkey_t s_keys[SSH_MAX_KEYS];   /* PSRAM (ssh/console tasks, no ISR/critsec) */
 static int       s_nkeys;
+/* (0.74.2-rc8) ONE LOCK FOR THE KEYS. s_keys has two kinds of writer - the
+   ssh task (a reload as each client connects) and whichever task runs a
+   console line (ssh addkey / rmkey / bare ssh: the serial console, an SSH
+   session, a fleet line) - and a reader, the handshake's auth callback.
+   Unguarded, a console reload racing a handshake showed it a half-loaded
+   set (a spurious REJECT), and two reloads racing could both pass the
+   SSH_MAX_KEYS bound and write past the array. A reload (reading the card,
+   and NVS when the card has none) and a lookup each hold it from start to
+   end, and so does every read of the count; nothing else is done under it
+   but the loaders' log lines. Not recursive: nothing that holds it calls
+   anything that takes it. Made on first use, by whichever task comes
+   first - not in wh_ssh_start(): the console takes lines from stage 0 and
+   the listener starts in stage 2, so an 'ssh addkey' typed as the panel
+   boots reloads while wh_ssh_start() does, and both must take the same
+   lock (the first build made it in wh_ssh_start(): a console reload begun
+   before that ran unguarded, and gave back a lock it had not taken - a
+   FreeRTOS assert if another task held it). An unlock gives back only
+   the handle its lock took. */
+static SemaphoreHandle_t s_keys_lock;
+static SemaphoreHandle_t keys_mutex(void)
+{
+    SemaphoreHandle_t m = __atomic_load_n(&s_keys_lock, __ATOMIC_ACQUIRE);
+    if (m) return m;
+    SemaphoreHandle_t mine = xSemaphoreCreateMutex();
+    if (!mine) return NULL;                /* no heap: unguarded, as before rc8 */
+    SemaphoreHandle_t none = NULL;         /* two tasks making it: one wins */
+    if (__atomic_compare_exchange_n(&s_keys_lock, &none, mine, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return mine;
+    vSemaphoreDelete(mine);
+    return none;                           /* the winner's */
+}
+static SemaphoreHandle_t keys_lock(void)
+{
+    SemaphoreHandle_t m = keys_mutex();
+    if (m && xSemaphoreTake(m, portMAX_DELAY) != pdTRUE) m = NULL;
+    return m;
+}
+static void keys_unlock(SemaphoreHandle_t m) { if (m) xSemaphoreGive(m); }
+static int  keys_count(void)
+{
+    SemaphoreHandle_t kl = keys_lock();
+    int n = s_nkeys;
+    keys_unlock(kl);
+    return n;
+}
 
 static WOLFSSH_CTX     *s_ctx;
 static volatile bool    s_busy;    /* one session at a time */
@@ -152,7 +200,13 @@ static int b64_val(char c)
 }
 static int b64_decode(const char *in, unsigned char *out, int out_max)
 {
-    int bits = 0, acc = 0, n = 0;
+    /* (rc8) acc unsigned: as an int it was never masked, so a few digits
+       into a key its shifts overflowed it - undefined behaviour in C;
+       harmless in the code GCC makes here (a plain shift, which wraps), but
+       not promised (the host test's UBSan found it). Only its low 12 bits
+       are ever read, so unsigned wrap-around changes no result. */
+    int bits = 0, n = 0;
+    unsigned acc = 0;
     for (; *in && *in != ' ' && *in != '\n' && *in != '\r'; in++) {
         if (*in == '=') break;
         int v = b64_val(*in);
@@ -197,12 +251,14 @@ static void authkeys_add_line(const char *line)
     s_nkeys++;
 }
 
-static void authkeys_load_sd(void)
+/* returns what was read: < 0 when the file could not be opened - no card
+   mounted (yet), or no authorized_keys on it */
+static int authkeys_load_sd(void)
 {
     /* Read the whole file once under the SD bus lock (shared with the capture
      * logger), then parse it line by line - same as the NVS path below. */
     char *buf = malloc(4096);
-    if (!buf) return;
+    if (!buf) return -1;
     int nread = wh_storage_read_file(SSH_AUTHKEYS_RELPATH, buf, 4096);
     if (nread > 0) {
         char *pp = buf, *nl;
@@ -211,6 +267,7 @@ static void authkeys_load_sd(void)
         ESP_LOGI(TAG, "loaded %d key(s) from SD %s", s_nkeys, SSH_AUTHKEYS_RELPATH);
     }
     free(buf);
+    return nread;
 }
 
 static void authkeys_load_nvs(void)
@@ -233,12 +290,24 @@ static void authkeys_load_nvs(void)
     ESP_LOGI(TAG, "authorized_keys total after NVS: %d", s_nkeys);
 }
 
-static void authkeys_load(void)
+/* the keys as the stores hold them now; returns how many */
+static int authkeys_load(void)
 {
+    SemaphoreHandle_t kl = keys_lock();
     s_nkeys = 0;
-    authkeys_load_sd();                                /* SD first (the primary store) */
+    int sd = authkeys_load_sd();                       /* SD first (the primary store) */
     if (s_nkeys == 0) authkeys_load_nvs();            /* NVS fallback (card-less) */
-    if (s_nkeys == 0) ESP_LOGW(TAG, "no authorized_keys - no client can authenticate");
+    int n = s_nkeys;
+    keys_unlock(kl);
+    /* (rc8) at boot the card is not mounted yet - the listener starts in
+       stage 2, /sdcard mounts in stage 4: no keys there is not yet news */
+    if (n == 0 && sd < 0)
+        ESP_LOGI(TAG, "no authorized_keys yet - none in NVS, no SD %s readable (the card may "
+                      "not be mounted yet); read again as each client connects",
+                 SSH_AUTHKEYS_RELPATH);
+    else if (n == 0)
+        ESP_LOGW(TAG, "no authorized_keys - no client can authenticate");
+    return n;
 }
 
 /* Append one authorized key ("<type> <base64>") to the NVS blob and reload.
@@ -413,8 +482,8 @@ static void ssh_cmd_rmkey(wh_out_fn out, void *ctx, int target)
         }
     }
     if (ok) {
-        authkeys_load();
-        char m[72]; snprintf(m, sizeof m, "removed key #%d - %d authorized key(s) now\n", target, s_nkeys); out(ctx, m);
+        int nk = authkeys_load();
+        char m[72]; snprintf(m, sizeof m, "removed key #%d - %d authorized key(s) now\n", target, nk); out(ctx, m);
     } else {
         out(ctx, "rmkey: write failed\n");
     }
@@ -514,15 +583,22 @@ static int ssh_userauth(byte authType, WS_UserAuthData *authData, void *ctx)
     word32 offeredSz = authData->sf.publicKey.publicKeySz;
     const char *ktype = (const char *)authData->sf.publicKey.publicKeyType;
     int ktypeSz = (int)authData->sf.publicKey.publicKeyTypeSz;
-    for (int i = 0; i < s_nkeys; i++) {
+    int hit = -1, nk;
+    SemaphoreHandle_t kl = keys_lock();                /* (rc8) never a half-loaded set */
+    nk = s_nkeys;
+    for (int i = 0; i < s_nkeys; i++)
         if (s_keys[i].len == offeredSz && memcmp(s_keys[i].blob, offered, offeredSz) == 0) {
-            ESP_LOGI(TAG, "auth: user '%.*s' pubkey ACCEPTED (%.*s, authorized key #%d)",
-                     userSz, user, ktypeSz, ktype, i);
-            return WOLFSSH_USERAUTH_SUCCESS;
+            hit = i;
+            break;
         }
+    keys_unlock(kl);
+    if (hit >= 0) {
+        ESP_LOGI(TAG, "auth: user '%.*s' pubkey ACCEPTED (%.*s, authorized key #%d)",
+                 userSz, user, ktypeSz, ktype, hit);
+        return WOLFSSH_USERAUTH_SUCCESS;
     }
     ESP_LOGW(TAG, "auth: user '%.*s' pubkey REJECTED (%.*s, %u B, not among %d authorized key(s))",
-             userSz, user, ktypeSz, ktype, (unsigned)offeredSz, s_nkeys);
+             userSz, user, ktypeSz, ktype, (unsigned)offeredSz, nk);
     return WOLFSSH_USERAUTH_INVALID_PUBLICKEY;
 }
 
@@ -871,12 +947,6 @@ static void ssh_task(void *arg)
 
     for (;;) {
         struct sockaddr_in peer; socklen_t plen = sizeof peer;
-        /* THE SD RACE (owner's field find): the mbox fix moved ssh
-           start to STAGE 2, but /sdcard mounts in STAGE 4 - the
-           boot-time load silently read 0 from the primary store.
-           Cure that outlives any init order AND hot-swaps: reload
-           the authorized keys on EVERY incoming connection. */
-        authkeys_load();
         int fd = accept(lfd, (struct sockaddr *)&peer, &plen);
         if (fd < 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
         uint32_t a = ntohl(peer.sin_addr.s_addr);
@@ -890,6 +960,19 @@ static void ssh_task(void *arg)
             close(fd);
             continue;
         }
+        /* THE SD RACE (owner's field find; 0.72.3, finished in 0.74.2-rc8):
+           the mbox fix moved ssh start to STAGE 2, but /sdcard mounts in
+           STAGE 4 - the boot-time load silently read 0 from the primary
+           store. 0.72.3 reloaded the keys at the top of this loop - BEFORE
+           accept() waited - so each client was checked against the keys
+           read when the listener began waiting: after every boot that was
+           before the card mounted, and the first connection was refused
+           (the owner, rc7: "there were keys saved to the sd card but they
+           didn't load on boot"); a key added to the card while it waited
+           missed the next client, and one taken off it still let the next
+           client in. Read them here, with the client at the door: whatever
+           the init order, card swaps included. */
+        authkeys_load();
         /* handshake + idle timeouts so a stuck peer can't pin the single slot */
         struct timeval tv = { .tv_sec = SSH_HANDSHAKE_SECS, .tv_usec = 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -1078,7 +1161,7 @@ void wh_ssh_cmd(wh_out_fn out, void *ctx, char **av, int n)
             if (n < 5) { out(ctx, "usage: ssh addkey sd <type> <base64>\n"); return; }
             if (authkeys_sd_append(av[3], av[4])) {
                 char b[80];
-                snprintf(b, sizeof b, "key written to SD authorized_keys - %d key(s) now\n", s_nkeys);
+                snprintf(b, sizeof b, "key written to SD authorized_keys - %d key(s) now\n", keys_count());
                 out(ctx, b);
             } else {
                 out(ctx, "failed to write SD key (no card mounted, bad base64, or write error)\n");
@@ -1092,18 +1175,27 @@ void wh_ssh_cmd(wh_out_fn out, void *ctx, char **av, int n)
         }
         if (authkeys_nvs_append(av[2], av[3])) {
             char b[64];
-            snprintf(b, sizeof b, "key added to NVS - %d authorized key(s) now\n", s_nkeys);
+            snprintf(b, sizeof b, "key added to NVS - %d authorized key(s) now\n", keys_count());
             out(ctx, b);
+            /* (rc8) NVS is the fallback: while the card's authorized_keys
+               holds a key, the keys in NVS are not read at all */
+            char *probe = malloc(4096);
+            if (probe && authkeys_active_store(probe, 4096) == 1)
+                out(ctx, "note: the SD card's authorized_keys holds keys, so keys in NVS are "
+                         "not used - 'ssh addkey sd <type> <base64>' adds to the card\n");
+            free(probe);
         } else {
             out(ctx, "failed to add key (bad base64 or NVS error)\n");
         }
         return;
     }
-    /* bare `ssh` (or `ssh status`) — status */
+    /* bare `ssh` (or `ssh status`) — status; (rc8) the keys read now: the
+       loaded set otherwise dates from the last connection */
+    int nk = authkeys_load();
     char b[112];
     snprintf(b, sizeof b, "ssh    : %s on :%d  |  %s  |  %d authorized key(s)\n",
              s_enabled ? "enabled" : "disabled", SSH_PORT,
-             s_busy ? "session active" : "idle", s_nkeys);
+             s_busy ? "session active" : "idle", nk);
     out(ctx, b);
     snprintf(b, sizeof b, "         host key: %s\n", s_hostkey_src);
     out(ctx, b);

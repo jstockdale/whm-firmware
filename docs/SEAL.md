@@ -245,6 +245,33 @@ Command plane v3 (284 B; tx `sync.c:1915` sign / `:745-783` verify)
   every fleet line it sends, so nothing typed at a panel changes; the
   watch's tunnel can carry only the unsigned form, so it keeps only
   these verbs. Until rc7 every verb ran from one datagram.
+  "Shows, plays or reads" is the intent; exactly what those verbs do
+  (0.74.2-rc8, the rc7 audit's I-4, read from the code - main/console.c,
+  ui.c, mp3_player.c - and its compiled call graph):
+  - they save the settings they set as they run: brightness
+    (`brightness`), the system volume (`vol`), the clock's 12/24 h and
+    its label (`clock 12|24`, `clock label`), the HUD (`hud`), the
+    walker's diag lines (`walk diag`), the life palette (`life <name>`,
+    `life next`), the timer's default (`timer default`), and the mp3
+    volume, layout and art overlay (`mp3 vol`, `mp3 layout`,
+    `mp3 overlay`);
+  - some make the panel send packets to the fleet, sealed with the fleet
+    key as every packet it sends is: walker inputs to every panel (`walk
+    auto|left|right|stop|jump|to|ride|base`, and `fw test|nye` - a test
+    show on every panel), the mp3 show's packets (`mp3 fleet
+    play|next|prev|pause|resume|stop`: PLAY, and - while the panel
+    conducts the show it started - its beacons, twice a second), the
+    Matrix theater's (`knock knock neo`, `red pill`);
+  - one makes it sign: `mp3 fleet vol <0-100>` sent to one panel makes
+    it send the signed fleet line `mp3 vol <n>` to every panel (each
+    saves it). Its text is fixed and `mp3 vol` runs unsigned anyway, so
+    it lets through nothing an unsigned broadcast could not do - but it
+    is the one exception to "never signs and sends on";
+  - `wifi scan` is a radio scan (the station leaves its channel briefly);
+    `sync discover`, `ota status` and the rest of the exact list print.
+  `secure strict on` does not change this list: strict drops unsealed
+  packets (the state plane), and unsigned fleet lines are filtered here
+  whether or not it is on.
 - Execution: `exec_at` TSF deadline – every unit runs the line at
   the same instant (this is why `fleet knock knock neo` opens every
   door on one beat).

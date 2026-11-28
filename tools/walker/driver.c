@@ -530,6 +530,8 @@ typedef struct {
     long ride_in[NU], base_in[NU]; /* 0.74.2: entries into the ride and
                                       the door, per panel, as drawn */
     int pst[NU];
+    int turns;                 /* (rc8) windows turned, as the first drew */
+    double land[4];            /* the camera's jump at each (absolute px) */
 } res_t;
 
 static int same_pose(const hx_state_t *a, const hx_state_t *b)
@@ -614,9 +616,19 @@ static const input_t k_in_three[] = {         /* 7: three consoles (rc7) */
     { 270.0, 1, 6, 1.0f }, /* back to 1.0, from B */
     { -1, 0, 0, 0 },
 };
+static const input_t k_in_glide[] = {         /* 8: hands on the glide (rc8) */
+    { 297.5, 1, 6, 0.8f }, /* walk speed 0.8, from B, inside the first turn's
+                              glide: what is left to close changes mid-glide */
+    { 299.0, 0, 0, 0 },    /* walk auto, from A, in its last second */
+    { 897.5, 1, 4, 0 },    /* walk jump, from B, inside the second turn's -
+                              USER mode: the glide and the curtain stand
+                              down (by design, rc6/rc7) and the turn jumps */
+    { 898.8, 0, 2, 0 },    /* walk right, from A */
+    { -1, 0, 0, 0 },
+};
 static const input_t *const k_scripts[] = {
     NULL, k_in_field, k_in_race, k_in_fw, k_in_speed, k_in_back, k_in_egg,
-    k_in_three,
+    k_in_three, k_in_glide,
 };
 static int g_input_lead = 1;   /* steps ahead an input is stamped (HX_LEAD) */
 
@@ -904,6 +916,21 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
         for (int u = 0; u < n; u++)
             if (on[u]) { if (ref < 0) ref = u; non++; }
         if (non < 2) continue;                /* nothing to compare */
+        /* (rc8) the camera at each turn, absolute (origin + camera), as the
+           first panel on the walker drew it: the frame before against the
+           frame after - an even camera moves 0.02-0.05 px between them; a
+           camera that does not land on the next window's start jumps */
+        {
+            static int64_t pa = -1;
+            static double pc;
+            double ac = (double)s[ref].org + s[ref].cam;
+            if (pa >= 0 && s[ref].anchor != pa) {
+                if (r.turns < 4) r.land[r.turns] = fabs(ac - pc);
+                r.turns++;
+            }
+            pa = s[ref].anchor;
+            pc = ac;
+        }
         r.frames++;
         fno++;
         int cb = 0, pb = 0, db = 0;
@@ -1204,7 +1231,12 @@ static int report(const scen_t *c, int seed, const res_t *r)
         for (int q = 1; q < n; q++)
             if (!r->or_q[q]) three = 0;
     }
-    int ok = lock && pix && egg && three && g_snap_outside == 0 &&
+    /* HANDS ON THE GLIDE (rc8): both turns seen; the first - a speed change
+       and 'walk auto' inside its glide - lands on the next window's start
+       (no glide: ~144 px); the second, USER mode inside its glide, jumps
+       (the glide stands down there by design) - lockstep is what counts */
+    int glide = c->inputs != 8 || (r->turns >= 2 && r->land[0] < 1.0);
+    int ok = lock && pix && egg && three && glide && g_snap_outside == 0 &&
              odiv == 0 && cs == 0 && hand > 0 && r->or_ok > 0 && unexp == 0;
     printf("%s seed %d | frames %ld | out of step %ld (camera %ld, pose %ld; "
            "outside an input's heal %ld, longest %.2f s) | cam max %.3f px | "
@@ -1247,6 +1279,10 @@ static int report(const scen_t *c, int seed, const res_t *r)
                    r->ride_in[1], r->base_in[0], r->base_in[1],
                    egg ? "" : " (ASKS NOT TAKEN)");
     }
+    if (c->inputs == 8)
+        printf(" | turns %d: the camera's jump at the 1st %.3f px%s, at the 2nd (USER "
+               "mode) %.3f px", r->turns, r->land[0],
+               glide ? "" : " (NO GLIDE ONTO THE NEXT WINDOW)", r->land[1]);
     printf(" | unpainted %ld", r->unpainted_max);
     if (r->unp_first_s >= 0)
         printf(" (first @%.2fs %c at %d,%d)", r->unp_first_s,
@@ -1571,6 +1607,7 @@ int main(int argc, char **argv)
        error (+40 / -30 ms), as on real units. SPEED: 'fleet walk speed
        0.5' at 30 s, each panel's exec task waking on its own schedule. */
     const int64_t F = (13266LL * 600 + 580) * 1000000LL;
+    const int64_t G = (13266LL * 600 + 300) * 1000000LL;    /* (rc8) mid-window */
     const int64_t S = (144LL * 600 + 580) * 1000000LL;
     const double D = 9 * 3600 + 40 * 60;
     const scen_t sc[] = {
@@ -1621,6 +1658,19 @@ int main(int argc, char **argv)
         { "THREE-AWAY  ", F, 3, 5, 0, 100, 400,    D, 0, 0, 0, 0, 10, 640, 0, 3 },
         { "THREE-NIGHT ", F, 1, 0, 0, 0, 0, 24 * 3600 - 90, 40000, -30000, 0, 0, 4,
                                                     0, 0, 3, 15000 },
+        /* (rc8) HANDS ON THE GLIDE (the rc7 audit's gap): 'fleet walk speed
+           0.5' 10 s in; the window turns 300 s in - its camera eases on to
+           the next window's start (~144 px: half a window at half speed) -
+           and again at 900 s (~120 px: a whole window at 0.8, the speed set
+           inside the first glide); inputs from both consoles inside each
+           glide's last 3.5 s (the first: a speed change and 'walk auto' - it
+           must still land; the second: USER mode, which stands the glide
+           down); strict on a plain LAN and on the owner's fast path */
+        { "GLIDE-LAN   ", G, 0, 8, 0, 0, 0,        D, 0, 0, 10, 0.5f, 4, 930, 1 },
+        { "GLIDE-FAST  ", G, 3, 8, 0, 0, 0,        D, 0, 0, 10, 0.5f, 4, 930, 1 },
+        /* ... and behind a DTIM AP, where an input lands late and the panels
+           roll back through the glide (an input's heal excepted) */
+        { "GLIDE-DTIM  ", G, 1, 8, 0, 0, 0,        D, 0, 0, 10, 0.5f, 4, 930 },
         { "XREJ", F, 1, 0, 0, 0, 0,                D, 0, 0, 0, 0, 10 },   /* debug */
     };
     if (getenv("HX_CENSUS")) {             /* the ritual census */

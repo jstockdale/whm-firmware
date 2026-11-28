@@ -16,6 +16,15 @@ logging is NOT. Duplicate static names keep the largest frame.
 usage (repo root, after a build): python3 -I tools/gates/stackcheck.py
 exit 0 = every task fits with MARGIN bytes to spare (interrupt frame,
 FPU save area, slack).
+
+AN ESTIMATE, NOT A BOUND (0.74.2-rc8, the rc7 audit's I-5): a call made
+through a pointer counts only where EXTRA names it, a cycle is cut where
+the walk meets it, IDF's own error logs are not followed, and interrupt
+frames are left to MARGIN. On the rc7 bench whm_sync_tx (announce_task)
+used 2,520 B of its 4,096 ('mem tasks' high-water) where this printed a
+worst of 2,416 B - on a member, where the path it named (the anchor's key
+wrap) does not run: the 1,024 B MARGIN covered the gap. What it misses
+there is not found yet. Compare its figures with 'mem tasks' on hardware.
 """
 import glob, os, re, shutil, subprocess, sys
 

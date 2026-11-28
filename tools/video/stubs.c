@@ -176,7 +176,9 @@ TaskHandle_t F(xTaskGetCurrentTaskHandle)(void) { return hv_cur_task(); }
 BaseType_t F(xTaskNotifyGive)(TaskHandle_t t) { hv_notify(t); return pdPASS; }
 uint32_t F(ulTaskNotifyTake)(BaseType_t clear, TickType_t wait)
 {
-    return hv_notify_take(clear != 0, wait != 0);    /* (rc7) the sender */
+    /* (rc7) the sender; (rc8) a finite wait is a timeout, in ticks */
+    return hv_notify_take(clear != 0, wait == portMAX_DELAY ? -1
+                          : (int64_t)wait * (1000000 / configTICK_RATE_HZ));
 }
 CHECK(xTaskNotifyGive);
 CHECK(ulTaskNotifyTake);

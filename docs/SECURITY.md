@@ -19,9 +19,15 @@ bootstrap; spoofing one buys peer-table cosmetics, nothing more.
 ## Commands (control plane)
 `[payload 212][nonce8 = issuer TSF][Ed25519 sig64]` = 284B, same type
 byte (receivers distinguish by size). Verified against the pinned key
-of the embedded issuer name; per-issuer monotonic nonces in a +-10s
-window (equal nonce = our own x3 burst, silently deduped). Unsigned
-212B frames ride a loud one-release legacy grace.
+of the embedded issuer name; per-issuer nonces in a +-10s window
+(equal nonce = our own x3 burst, silently deduped; since 0.74.2 a
+reorder window - any of the issuer's last 8 nonces is a silent
+duplicate, a new one may be up to 2 s older than its newest). Unsigned
+212B frames: since 0.74.2-rc7 only a line that shows, plays or reads
+runs - with the settings those verbs save and the packets some of them
+send on (rc8: stated exactly in docs/SEAL.md, which also names the one
+that makes the panel sign: `mp3 fleet vol`); the rest is refused,
+counted, and the sender hears rc 77.
 
 ## State plane - the Seal (0.52.0)
 Anchor mints a random 32B fleet key; distributes per pinned peer as

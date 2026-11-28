@@ -262,7 +262,7 @@ _Static_assert(sizeof(whm_frame_t) == 52, "frame wire layout 3");
 static uint32_t s_t15_rx, s_t15_door, s_t15_tx, s_t15_txfail;
 static void upeer_note(const char *name, uint32_t ip, bool ver,
                        uint16_t owd_q);
-static void ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16]);
+static bool ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16]);
 static void defer_line(const char *line, int64_t at, const char *origin,
                        bool bcast, bool sig);
 
@@ -270,6 +270,40 @@ static void defer_line(const char *line, int64_t at, const char *origin,
 static uint8_t s_kf[32];                  /* fleet group key */
 static bool s_kf_have, s_sec_strict;
 static uint32_t s_seal_grace_warns;
+/* THE KEY, READ WHOLE (0.74.2-rc8; the rc7 audit's M-8). The key has two
+   writers - the announce task (an anchor's mint) and the receiver (the
+   anchor's keywrap) - and readers on every task that seals or checks a
+   seal: the sender (whm_net_tx), the announce and receive tasks, and the
+   console, fleet and httpd tasks (fleet lines, the http token). The
+   receiver copied a new key over the live one in place, so a seal racing
+   it could hash with part of each key: a packet with a bad tag, or a wrong
+   http token. The key and its flag are now read and written only through
+   kf_get / kf_set / kf_have, under this lock and for the 32-byte copy
+   alone: the hashing runs on the caller's copy, outside it, and the copy
+   is wiped after. The flag only ever goes from false to true. */
+static portMUX_TYPE s_kf_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool kf_get(uint8_t out[32])        /* the key, if there is one */
+{
+    portENTER_CRITICAL(&s_kf_mux);
+    bool have = s_kf_have;
+    if (have) memcpy(out, s_kf, 32);
+    portEXIT_CRITICAL(&s_kf_mux);
+    return have;
+}
+static void kf_set(const uint8_t k[32])
+{
+    portENTER_CRITICAL(&s_kf_mux);
+    memcpy(s_kf, k, 32);
+    s_kf_have = true;
+    portEXIT_CRITICAL(&s_kf_mux);
+}
+static bool kf_have(void)
+{
+    portENTER_CRITICAL(&s_kf_mux);
+    bool have = s_kf_have;
+    portEXIT_CRITICAL(&s_kf_mux);
+    return have;
+}
 static void sec_load(void)
 {
     static bool done; if (done) return; done = true;
@@ -282,8 +316,10 @@ static void sec_load(void)
 
 static int seal_tx(uint8_t *buf, int len)
 {
-    if (!s_kf_have) return len;
-    crypto_blake2b_keyed(buf + len, 16, s_kf, 32, buf, len);
+    uint8_t k[32];
+    if (!kf_get(k)) return len;
+    crypto_blake2b_keyed(buf + len, 16, k, 32, buf, len);
+    crypto_wipe(k, 32);
     return len + 16;
 }
 /* one line per kind at most every 10 s, with what was held back (0.74.1
@@ -319,9 +355,11 @@ static bool seal_rx(const uint8_t *b, int n, int base,
         }
         return true;
     }
-    if (n == base + 16 && s_kf_have) {
+    uint8_t k[32];
+    if (n == base + 16 && kf_get(k)) {
         uint8_t t[16];
-        crypto_blake2b_keyed(t, 16, s_kf, 32, b, base);
+        crypto_blake2b_keyed(t, 16, k, 32, b, base);
+        crypto_wipe(k, 32);
         if (crypto_verify16(b + base, t) == 0) return true;
         seal_say(1, "SEAL: BAD TAG on %s - DROPPED", what);
         return false;
@@ -329,7 +367,7 @@ static bool seal_rx(const uint8_t *b, int n, int base,
     return !s_sec_strict && n == base + 16; /* tagged, no key yet */
 }
 bool whm_sync_secure_status(bool *strict)
-{ sec_load(); *strict = s_sec_strict; return s_kf_have; }
+{ sec_load(); *strict = s_sec_strict; return kf_have(); }
 
 /* THE HTTP WRITE TOKEN (0.74.2 - the owner: "the frame endpoint should be
    authenticated; it should be trivial to get a token"). POST /stream/frame
@@ -346,11 +384,12 @@ static SemaphoreHandle_t s_tok_mx;
 bool whm_sync_http_token(char *out, size_t n)
 {
     if (!out || n < 25) return false;
-    uint8_t t[12];
-    if (s_kf_have) {
+    uint8_t t[12], k[32];
+    if (kf_get(k)) {
         static const char ctx[] = "whm http write token v1";
-        crypto_blake2b_keyed(t, sizeof(t), s_kf, 32, (const uint8_t *)ctx,
+        crypto_blake2b_keyed(t, sizeof(t), k, 32, (const uint8_t *)ctx,
                              sizeof(ctx) - 1);
+        crypto_wipe(k, 32);
     } else {
         nvs_handle_t h;
         size_t l = sizeof(t);
@@ -378,7 +417,7 @@ bool whm_sync_http_token(char *out, size_t n)
 /* a new token - only a key-less panel's own (a fleet's comes from its key) */
 bool whm_sync_http_token_new(void)
 {
-    if (s_kf_have) return false;
+    if (kf_have()) return false;
     /* the new token is written in one step - erasing first left a window
        in which a racing first use minted another (review #14) */
     uint8_t t[12];
@@ -729,13 +768,17 @@ static int upeer_ips(uint32_t *out, int max);
    that name; a timeline that restarted (an AP reboot) starts over. The
    receive task alone calls this. */
 static uint32_t s_ann_stale;
-static bool ann_fresh(const char *nm, int64_t tsf)
+/* (rc8, the rc7 audit's M-7) why a copy was not fresh, for the log line:
+   1 no shared clock, 2 more than 2 s off ours, 3 not after the last copy */
+typedef struct { int why; int64_t tsf, now, last; } ann_why_t;
+static bool ann_fresh(const char *nm, int64_t tsf, ann_why_t *w)
 {
     EXT_RAM_BSS_ATTR static struct { char nm[16]; int64_t tsf; } vf[PEER_MAX];
     int64_t now = whm_wifi_tsf_now();
-    if (now <= 0 || tsf <= 0) return false;      /* no shared clock: no */
+    w->tsf = tsf; w->now = now; w->last = 0;
+    if (now <= 0 || tsf <= 0) { w->why = 1; return false; }  /* no shared clock */
     int64_t d = tsf - now;
-    if (d > 2000000 || d < -2000000) return false;
+    if (d > 2000000 || d < -2000000) { w->why = 2; return false; }
     int slot = -1, empty = -1, oldest = 0;
     for (int i = 0; i < PEER_MAX; i++) {
         if (vf[i].nm[0] && strncmp(vf[i].nm, nm, sizeof(vf[i].nm)) == 0) {
@@ -748,7 +791,8 @@ static bool ann_fresh(const char *nm, int64_t tsf)
     if (slot >= 0) {
         int64_t last = vf[slot].tsf;
         bool same_line = last - now <= 10000000 && now - last <= 10000000;
-        if (same_line && tsf <= last) return false;       /* a replay */
+        w->last = last;
+        if (same_line && tsf <= last) { w->why = 3; return false; }  /* a replay */
     } else {
         slot = empty >= 0 ? empty : oldest;
         memcpy(vf[slot].nm, nm, sizeof(vf[slot].nm));
@@ -790,7 +834,7 @@ static void announce_task(void *arg)
                    (struct sockaddr *)&dst, sizeof(dst));
         sync_tap((const uint8_t *)&p, (int)sizeof(p));
             uint32_t me_ip = 0, me_mk = 0;
-            if (s_kf_have && whm_wifi_ip4(&me_ip, &me_mk) == ESP_OK &&
+            if (kf_have() && whm_wifi_ip4(&me_ip, &me_mk) == ESP_OK &&
                 me_ip) {                   /* the verified copy (0.74.2) */
                 uint8_t vb[ANNV_LEN + 16];
                 whm_annx_t vx = { 0 };
@@ -799,9 +843,9 @@ static void announce_task(void *arg)
                 vx.owd_p95_q = nn < 8 ? 0 : p95;   /* too few to stand on */
                 memcpy(vb, &p, sizeof(p));
                 memcpy(vb + sizeof(p), &vx, sizeof(vx));
-                ann_tag(vb, ANNV_LEN, me_ip, vb + ANNV_LEN);
-                sendto(s_sock, vb, sizeof(vb), 0,
-                       (struct sockaddr *)&dst, sizeof(dst));
+                if (ann_tag(vb, ANNV_LEN, me_ip, vb + ANNV_LEN))
+                    sendto(s_sock, vb, sizeof(vb), 0,
+                           (struct sockaddr *)&dst, sizeof(dst));
             }
             if (tick % 3 == 0) {          /* IDENT rides along */
                 whm_idt_t id = { .magic = { 'W','H','M','L' },
@@ -819,13 +863,26 @@ static void announce_task(void *arg)
                    panels that elected in the same second step one down
                    before either mints, instead of splitting the fleet
                    between two keys */
-                if (!s_kf_have &&
+                if (!kf_have() &&
                     esp_timer_get_time() - s_cond_since >= CLAIM_HOLD_US) {
-                    esp_fill_random(s_kf, 32);
-                    s_kf_have = true;
+                    uint8_t nk[32];
+                    esp_fill_random(nk, 32);
+                    kf_set(nk);
+                    crypto_wipe(nk, 32);
                     whm_lts(); printf("SEAL: fleet key minted (anchor)\n");
                 }
-                if (tick % 3 == 1) {      /* wraps ride along */
+                /* (rc8) THE WRAPS WAIT FOR THE KEY. An anchor that comes to
+                   the role with no key has none until its mint hold is over
+                   (rc7: 3-4 s into its claim), and the wraps sent meanwhile
+                   carried s_kf as it stood - all zeros after a boot. A member
+                   without a key takes a wrap from any panel, and one whose
+                   anchor this already is takes its anchor's: they sealed with
+                   the zero key until the real one came ("fleet key received",
+                   then "updated"; the harness's boot-same showed it, an
+                   announce copy failing its tag in between). Now: no key, no
+                   wrap. */
+                uint8_t wk[32];
+                if (tick % 3 == 1 && kf_get(wk)) {   /* wraps ride along */
                     for (int pi = 0; ; pi++) {
                         char pn[16]; char pf[12]; uint32_t ag;
                         uint8_t prole2;
@@ -844,12 +901,13 @@ static void announce_task(void *arg)
                         whm_id_xshared(pxpk, kp);
                         crypto_aead_lock(w.ct, w.mac, kp,
                                          w.nonce, NULL, 0,
-                                         s_kf, 32);
+                                         wk, 32);
                         crypto_wipe(kp, 32);
                         sendto(s_sock, &w, sizeof(w), 0,
                                (struct sockaddr *)&dst,
                                sizeof(dst));
                     }
+                    crypto_wipe(wk, 32);
                 }
             }
         }
@@ -945,13 +1003,17 @@ static portMUX_TYPE s_up_mux = portMUX_INITIALIZER_UNLOCKED;
    an unverified name until one expires - it never moves or evicts a
    verified entry. */
 #define WHM_ANN_VERIFIED 1
-static void ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16])
-{
+static bool ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16])
+{                                          /* false: no key, no tag */
+    uint8_t k[32];
+    if (!kf_get(k)) return false;
     crypto_blake2b_ctx c;
-    crypto_blake2b_keyed_init(&c, 16, s_kf, 32);
+    crypto_blake2b_keyed_init(&c, 16, k, 32);   /* copies the key in */
+    crypto_wipe(k, 32);
     crypto_blake2b_update(&c, p, (size_t)n);
     crypto_blake2b_update(&c, (const uint8_t *)&ip, 4);
-    crypto_blake2b_final(&c, tag);
+    crypto_blake2b_final(&c, tag);              /* wipes c */
+    return true;
 }
 
 static void upeer_note(const char *name, uint32_t ip, bool ver,
@@ -1289,11 +1351,52 @@ static int txq_put(const void *b, int n, uint8_t fan, uint8_t bcast,
     return TXQ_TAKEN;
 }
 
+/* (rc8) THE REPEATS WAIT ASIDE (the rc7 audit's M-10). The NYE beacon goes
+   out three times, 40 ms apart, and until rc8 this task waited out the
+   gaps with the beacon at the ring's head: every packet queued behind it -
+   the walker's keyframes, 30 a second - left up to 80 ms late, once every
+   5 s of the New Year's show. Now a packet's first copy goes at once and
+   its later copies wait beside the ring, in s_rep: the task sleeps only
+   until the next is due or the ring has work, and sends what the ring
+   holds in between. One packet's copies wait at a time; another asking
+   for repeats meanwhile sends its copies back to back (none does: the NYE
+   beacon alone repeats, every 5 s). */
+EXT_RAM_BSS_ATTR static uint8_t s_rep_b[TXQ_MAX + 16];  /* PSRAM; this task's */
+static struct {
+    uint16_t n, tap_n;
+    uint8_t fan, bcast, tap, left, gap_ms;
+    int64_t due;
+} s_rep;                                   /* net_tx_task's own */
+
+static void txq_copy(const uint8_t *b, int len, uint8_t fan, uint8_t bcast,
+                     uint8_t tap, int tap_n)          /* one copy, sent */
+{
+    if (fan)
+        send_fast(b, len, bcast);
+    else
+        for (int i = 0; i < bcast; i++)
+            tx_once(b, len, htonl(INADDR_BROADCAST));
+    if (tap) sync_tap(b, tap_n);
+}
+static void rep_due(void)                  /* a waiting copy, if it is time */
+{
+    if (!s_rep.left || esp_timer_get_time() < s_rep.due) return;
+    txq_copy(s_rep_b, s_rep.n, s_rep.fan, s_rep.bcast, s_rep.tap, s_rep.tap_n);
+    if (--s_rep.left) s_rep.due += (int64_t)s_rep.gap_ms * 1000;
+}
+
 static void net_tx_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        TickType_t wait = portMAX_DELAY;
+        if (s_rep.left) {                  /* until the next copy is due */
+            int64_t d = s_rep.due - esp_timer_get_time();
+            wait = d <= 0 ? 0 : pdMS_TO_TICKS((uint32_t)((d + 999) / 1000));
+            if (d > 0 && !wait) wait = 1;  /* under a tick: one */
+        }
+        ulTaskNotifyTake(pdTRUE, wait);
+        rep_due();
         for (;;) {
             portENTER_CRITICAL(&s_txq_mux);
             int k = s_txq_n ? s_txq_t : -1;
@@ -1303,14 +1406,21 @@ static void net_tx_task(void *arg)
             int64_t t0 = esp_timer_get_time();
             int len = q->n;
             if (q->seal) len = seal_tx(q->b, len);
-            for (int r = 0; r < q->rep; r++) {
-                if (r && q->gap_ms) vTaskDelay(pdMS_TO_TICKS(q->gap_ms));
-                if (q->fan)
-                    send_fast(q->b, len, q->bcast);
-                else
-                    for (int i = 0; i < q->bcast; i++)
-                        tx_once(q->b, len, htonl(INADDR_BROADCAST));
-                if (q->tap) sync_tap(q->b, q->n);
+            txq_copy(q->b, len, q->fan, q->bcast, q->tap, q->n);
+            for (int r = 1; r < q->rep; r++) {
+                if (q->gap_ms && !s_rep.left) {   /* the rest wait aside */
+                    memcpy(s_rep_b, q->b, (size_t)len);
+                    s_rep.n = (uint16_t)len;
+                    s_rep.tap_n = q->n;
+                    s_rep.fan = q->fan; s_rep.bcast = q->bcast;
+                    s_rep.tap = q->tap;
+                    s_rep.gap_ms = q->gap_ms;
+                    s_rep.due = esp_timer_get_time() +
+                                (int64_t)q->gap_ms * 1000;
+                    s_rep.left = (uint8_t)(q->rep - r);
+                    break;
+                }
+                txq_copy(q->b, len, q->fan, q->bcast, q->tap, q->n);
             }
             uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
             if (us > s_txq_worst_us) s_txq_worst_us = us;
@@ -1319,6 +1429,7 @@ static void net_tx_task(void *arg)
             s_txq_t = (uint8_t)((s_txq_t + 1) % TXQ_N);
             s_txq_n--;
             portEXIT_CRITICAL(&s_txq_mux);
+            rep_due();                     /* between ring packets too */
         }
     }
 }
@@ -1845,7 +1956,7 @@ static void recv_task(void *arg)
             /* SEALED OR NOTHING (0.74.2 review #2): WORLD is adopted byte
                for byte, and it was born sealed - no old sender depends on
                grace - so a keyed panel takes no unsealed one */
-            if (n == base18 && s_kf_have) {
+            if (n == base18 && kf_have()) {
                 seal_say(0, "SEAL: unsealed %s refused (a keyed panel "
                          "takes it sealed only)", "WORLD");
                 continue;
@@ -1871,29 +1982,30 @@ static void recv_task(void *arg)
             bool from_anchor =
                 (strcasecmp(wr.from, s_anchor_name) == 0);
             if (strcasecmp(wr.to, whm_sync_node_name()) == 0 &&
-                (!s_kf_have || from_anchor)) {
+                (!kf_have() || from_anchor)) {
                 /* the ANCHOR's wrap always wins - self-mints and
                    stale keys yield (belt to the step-down wipe) */
                 uint8_t axpk[32], kp[32], nk[32];
                 if (whm_pinx_get(wr.from, axpk)) {
                     whm_id_xshared(axpk, kp);
-                    /* unlock into a TEMP: never overwrite the live
-                       key in place (the seal path reads s_kf from
-                       another task), and compare-before-adopt so
-                       the anchor's 3s rebroadcast is silent when
-                       nothing changed (the x18 spam, retired) */
+                    /* unlock into a TEMP - a failed unlock leaves the
+                       live key alone - and compare-before-adopt so the
+                       anchor's 3 s rebroadcast is silent when nothing
+                       changed (the x18 spam, retired). (rc8) The adopt
+                       is kf_set, under the key's lock: until rc8 it was
+                       a memcpy over the live key while other tasks
+                       sealed with it (M-8) */
                     if (crypto_aead_unlock(nk, wr.mac, kp,
                                            wr.nonce, NULL, 0,
                                            wr.ct, 32) == 0) {
-                        bool chg = !s_kf_have ||
-                                   memcmp(nk, s_kf, 32) != 0;
+                        uint8_t cur[32];
+                        bool had = kf_get(cur);
+                        bool chg = !had || memcmp(nk, cur, 32) != 0;
+                        crypto_wipe(cur, 32);
                         if (chg) {
-                            memcpy(s_kf, nk, 32);
+                            kf_set(nk);
                             whm_lts(); printf("SEAL: fleet key %s from %s\n",
-                                   s_kf_have ? "updated"
-                                             : "received",
-                                   wr.from);
-                            s_kf_have = true;
+                                   had ? "updated" : "received", wr.from);
                         }
                     }
                     crypto_wipe(nk, 32);
@@ -1934,7 +2046,7 @@ static void recv_task(void *arg)
             char me5[17] = "";
             my_name(me5, sizeof(me5));
             if (strcmp(mb.from, me5) != 0) {
-                if (n == (int)sizeof(whm_mab_t) + 16 && s_kf_have)
+                if (n == (int)sizeof(whm_mab_t) + 16 && kf_have())
                     upeer_note(mb.from, from.sin_addr.s_addr,  /* tag ok, */
                                false, 0); /* but not bound to the address */
                 whm_mp3_a_on_beacon(mb.from, mb.epoch, mb.tsf,
@@ -1970,9 +2082,8 @@ static void recv_task(void *arg)
             /* the verified copy (0.74.2): the announce and its extension,
                sealed with the fleet key over both and the address they
                came from */
-            if (!s_kf_have) continue;
             uint8_t t[16];
-            ann_tag(rbuf, ANNV_LEN, from.sin_addr.s_addr, t);
+            if (!ann_tag(rbuf, ANNV_LEN, from.sin_addr.s_addr, t)) continue;
             if (crypto_verify16(rbuf + ANNV_LEN, t) != 0) {
                 static int64_t warned;
                 int64_t nw = esp_timer_get_time();
@@ -1995,16 +2106,33 @@ static void recv_task(void *arg)
             char me6[16];
             my_name(me6, sizeof(me6));
             if (strncmp(vp.name, me6, sizeof(vp.name)) == 0) continue;
-            if (!ann_fresh(vp.name, vp.tsf_us)) {     /* review #11 */
+            ann_why_t aw;
+            if (!ann_fresh(vp.name, vp.tsf_us, &aw)) {     /* review #11 */
                 static int64_t said;
                 int64_t nw = esp_timer_get_time();
                 s_ann_stale++;
                 if (!said || nw - said > 60000000LL) {
                     said = nw;
                     whm_lts();
-                    printf("SEAL: a stale or repeated announce copy from "
-                           "'%.16s' - not used (%lu so far)\n", vp.name,
-                           (unsigned long)s_ann_stale);
+                    /* (rc8, M-7) with what it was judged on */
+                    if (aw.why == 1)
+                        printf("SEAL: a stale or repeated announce copy from "
+                               "'%.16s' - not used: no shared clock (its TSF "
+                               "%lld, ours %lld) (%lu so far)\n", vp.name,
+                               (long long)aw.tsf, (long long)aw.now,
+                               (unsigned long)s_ann_stale);
+                    else if (aw.why == 2)
+                        printf("SEAL: a stale or repeated announce copy from "
+                               "'%.16s' - not used: its TSF is %+lld ms from "
+                               "ours (2 s at most) (%lu so far)\n", vp.name,
+                               (long long)((aw.tsf - aw.now) / 1000),
+                               (unsigned long)s_ann_stale);
+                    else
+                        printf("SEAL: a stale or repeated announce copy from "
+                               "'%.16s' - not used: its TSF %lld is not after "
+                               "the last copy's %lld (%lu so far)\n", vp.name,
+                               (long long)aw.tsf, (long long)aw.last,
+                               (unsigned long)s_ann_stale);
                 }
                 continue;
             }
@@ -2119,7 +2247,7 @@ static void election_tick(void)
                has stood (CLAIM_HOLD_US), so a stepping-down panel keeps
                the key it has: the anchor's wrap replaces it if it differs
                (the wrap from the anchor always wins, compared first). */
-            if (s_kf_have) {
+            if (kf_have()) {
                 whm_lts(); printf("SEAL: stepping down - keeping the fleet key "
                        "until %s's keywrap (it replaces it if different)\n", bn);
             }
@@ -2685,7 +2813,15 @@ void whm_sync_fleet_result_now(int rc)
    which this panel would then SIGN and send on. Now an unsigned line runs
    only what changes what is shown or played, or only reads; anything
    else, and any verb added later, needs a signed line. A panel's own
-   console signs every fleet line it sends, so the bench is unchanged. */
+   console signs every fleet line it sends, so the bench is unchanged.
+   (rc8, the rc7 audit's I-4) What these verbs do, exactly: they save the
+   settings they set (brightness, vol, clock 12|24 and label, hud, walk
+   diag, the life palette, the timer default, mp3 vol/layout/overlay);
+   'walk', 'fw test|nye', 'mp3 fleet <transport>' and the Matrix door make
+   this panel send sealed packets to the fleet; and 'mp3 fleet vol <n>',
+   sent to one panel, makes it SIGN and send 'mp3 vol <n>' to every panel
+   - fixed text, a verb unsigned lines run anyway, but the one exception
+   to "never signs and sends on". docs/SEAL.md has the full account. */
 static bool fleet_unsigned_ok(const char *line)
 {
     static const char *const any[] = {     /* with any arguments */
@@ -3185,7 +3321,8 @@ esp_err_t whm_sync_nye_send(const char *tz, uint16_t year,
     strlcpy(y.tz, tz ? tz : "", sizeof(y.tz));
     y.start_tsf = start_tsf;
     /* (rc7) from the display task: the three copies' 80 ms of waits
-       between them are the sender's now, not the frame's */
+       between them are the sender's now, not the frame's; (rc8) and they
+       wait beside its ring, holding up nothing queued behind */
     int q = txq_put(&y, (int)sizeof(y), 0, 1, 0, 1, 3, 40);
     if (q != TXQ_SELF) return q == TXQ_TAKEN ? ESP_OK : ESP_ERR_NO_MEM;
     struct sockaddr_in dst = {

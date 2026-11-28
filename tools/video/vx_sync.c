@@ -29,6 +29,7 @@ int hv_sync_seal(uint8_t *buf, int len) { return seal_tx(buf, len); }
 void hv_sync_ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16])
 {
 #if !HV_OLD && defined(WHM_ANN_VERIFIED)
+    memset(tag, 0, 16);                /* rc8: no key, no tag written */
     ann_tag(p, n, ip, tag);
 #else
     (void)p; (void)n; (void)ip;

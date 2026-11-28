@@ -15,6 +15,28 @@ key (reboot applies). With a card mounted, SD is the PRIMARY store
 off-device): `ssh addkey sd ssh-ed25519 <b64>`. Card-less panels fall
 back to NVS exactly as the watch designed.
 
+## When the keys are read (0.74.2-rc8)
+As each client connects - after the connection is accepted, before the
+handshake - from the card's authorized_keys, or from NVS when the card
+holds no key. So a card that mounts after boot, a key added to or taken
+off the card on a computer, or another card put in, counts at the very
+next connection. `ssh` (status) reads them as they are now too. At boot
+the listener starts before /sdcard mounts; without a key in NVS the log
+then says "no authorized_keys yet - none in NVS, no SD
+.ssh/authorized_keys readable (the card may not be mounted yet); read
+again as each client connects" - not news. NVS is only the fallback:
+with a key on the card, `ssh addkey` (to NVS) adds the key and says
+"note: the SD card's authorized_keys holds keys, so keys in NVS are not
+used - 'ssh addkey sd <type> <base64>' adds to the card".
+Until rc8 the keys were read when the listener began waiting for a
+client - after a boot, before the card mounted - so the first connection
+after every boot was refused, however long after the boot it came, and
+the next one got in (the owner's report: "there were keys saved to the
+sd card but they didn't load on boot"); a key added to or taken off the
+card took effect one connection late. A reload and a lookup now hold
+one lock (a console reload could show a handshake a half-loaded set).
+tools/sshkeys runs the real wh_ssh.c on the host against every case.
+
 ## What you get on connect
 The ENTIRE fleet console, verbatim: help, fleet, version, wifi, show,
 keys, tz - every esp_console verb. The bridge is per-task stdio: the SSH
