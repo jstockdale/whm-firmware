@@ -1430,10 +1430,14 @@ static int cmd_hud(int argc, char **argv)
 static int cmd_walk(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "diag") == 0) {
-        bool on = !(argc >= 3 && strcmp(argv[2], "off") == 0);
+        bool on = argc < 3 || strcmp(argv[2], "on") == 0;
+        if (argc > 3 || (argc == 3 && !on && strcmp(argv[2], "off") != 0)) {
+            printf("usage: walk diag [on|off]\n");
+            return 1;
+        }
         whm_ui_walk_diag(on);
-        printf("walker diag: %s (1Hz [W] line while pattern "
-               "active)\n", on ? "on" : "off");
+        printf("walker diag: %s (the 1 Hz [W] and [P] lines while the "
+               "walker runs; saved)\n", on ? "on" : "off");
         return 0;
     }
     if (argc >= 2) {

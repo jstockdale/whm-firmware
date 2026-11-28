@@ -69,7 +69,7 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
     sync auto|anchor|prio   # elections; 'sync media <host>' replicates SD
     pattern walker          # the world (Cold Open decree on every entry)
     walk to <x> | walk stop # summon him; the Edge Law owns off-world
-    walk diag [off]         # the 1Hz [W] ledger (see below)
+    walk diag [on|off]      # the 1Hz [W] + [P] lines (saved; see below)
     hud on|off              # strip tags + top-right clock (persisted)
     mp3 list|play n|next    # THIS unit (solo); 'mp3 help' for all
     mp3 fleet play <n>      # EVERY unit, sample-synced; this unit conducts

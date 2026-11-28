@@ -443,7 +443,14 @@ static uint8_t s_wk_egg;
 static volatile bool s_wk_replaying;
 static volatile bool s_walk_diag = true;
 void whm_ui_hud(bool on) { s_hud = on; }     /* 1Hz [W] ledger */
-void whm_ui_walk_diag(bool on) { s_walk_diag = on; }
+/* SAVED (rc5, the owner: the long lines make the console hard to use
+   while the walker runs): 'walk diag off' holds across reboots and
+   updates; the display task loads it at its start */
+void whm_ui_walk_diag(bool on)
+{
+    s_walk_diag = on;
+    whm_settings_set_u8("walk_diag", on ? 1 : 0);
+}
 bool whm_ui_wk_replaying(void) { return s_wk_replaying; }               /* bisection: strip influences */
 static bool wk_i_own(void)
 {
@@ -8473,6 +8480,9 @@ void whm_ui_task(void *arg)
     uint8_t boot_auto = 0;
     whm_settings_get_u8("boot_auto", &boot_auto);
     if (boot_auto) s_mode = M_SCR_AUTO;
+    uint8_t wdiag = 1;                 /* [W] + [P]: on unless saved off */
+    if (whm_settings_get_u8("walk_diag", &wdiag) == ESP_OK)
+        s_walk_diag = wdiag != 0;
 
     ui_mode_t drawn_mode = M_PAT_CYCLE;     /* != boot mode -> first-frame entering */
     screen_t drawn_screen = SCR_COUNT;
