@@ -27,7 +27,11 @@ PURE = {
     # chunk cache: each slot's content is a pure function of its id
     "s_wch",
 }
-PURE_LOCAL_STATICS = set()    # "func:name" - none today
+PURE_LOCAL_STATICS = {        # "func:name"
+    # 0.74.2-rc5: the wall clock's last answer - c_tm is gmtime_r(c_loc),
+    # handed out only when asked for c_loc again: a memo of a pure function
+    "wk_wall_tm:c_loc", "wk_wall_tm:c_tm",
+}
 # calls outside ui.c that write nothing the sim or the fleet can see
 # (libm, reads of a clock, memset through a pointer into a PURE cache);
 # any other outside call must sit under the !s_wk_shadowing guard
