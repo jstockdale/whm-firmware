@@ -105,6 +105,14 @@ Found by it already:
   (`whm_ltsf`; `whm_lts_begin`/`_end` for a line in pieces), gated by
   tools/gates/lts_check.py and lts_test.sh.
 
+- (rc12) An anchor that reboots alone can split the fleet into two keys
+  and two anchors: back without the key (RAM), it mints before a member's
+  keywrap reaches it while a member claims before its wrap reaches them
+  (keyed members weigh verified claims alone, since rc9). One split in 11
+  reboots of One with its link held down 0-12 s after the restart (6 s);
+  rc11 has the same race (no split in 12, two within 0.15 s). Reported,
+  not changed: docs/AUDIT-2026-11-27.md, 'After rc12'.
+
 The provisioning is README's 'A new panel', typed at each console as a
 person would: `name`, `tz`, `wifi join`, `sync auto`, `wander <i> 3`; then
 `sync anchor` on One - before the keys, so One mints the fleet key - then
@@ -123,6 +131,18 @@ does.
   three runs of four; the fourth failed D27 on a split console line
   (above). 47 % of main/'s lines run (`vfleet.py cover`: ui.c 52 %,
   sync.c 65 %, console.c 40 %, mp3_player.c 8 % - the music is slice 2).
+  On rc12: 106 PASS and the WARN A15 in four runs of four, no FAIL (D27
+  among the PASSes), and from each power-up (runs 2-4) One - prio 200 -
+  the anchor by election (`promoted to anchor (prio 200)` at 6.5 s of
+  uptime), with no `sync anchor` from the bench.
+- (rc12, tools) A panel that reset never came back: a restart was started
+  from the dying process's own watcher thread, which then ended - and a
+  child's parent-death signal (`pdeathsig`, PR_SET_PDEATHSIG) fires when
+  the THREAD that started it ends, so each restarted panel was killed
+  (SIGKILL) as it booted, again and again (`boot 164 (reset PANIC)` in a
+  minute). Each panel now has one watcher for its whole life, which
+  restarts it. Found probing an anchor's reboot; no slice-1 run had a
+  reset.
 - Slice 2: the walker and the media and music sections (a speaker that
   records, the JPEG decoder).
 - Slice 3: OTA between panels, SSH, reboots and persistence (section I).

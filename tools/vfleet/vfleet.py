@@ -391,6 +391,7 @@ class Panel:
         self.errlog_path = os.path.join(fleet.run_dir, "%s.stderr.log" % name)
         self.stopping = False
         self.resets = []                    # (t, reason)
+        self._sup = None                    # the watcher (start, _supervise)
         self.dropped = 0
 
     def _boots(self):
@@ -459,6 +460,15 @@ class Panel:
 
     # -- the process ------------------------------------------------------
     def start(self, reset="POWERON"):
+        """power the panel on: its process, and the one thread that watches
+        it for the panel's whole life and restarts it on a reset (rc12)"""
+        self.stopping = False
+        self._spawn(reset)
+        if not (self._sup and self._sup.is_alive()):
+            self._sup = threading.Thread(target=self._supervise, daemon=True)
+            self._sup.start()
+
+    def _spawn(self, reset):
         self.boots += 1
         with open(os.path.join(self.dir, "boots"), "w") as f:
             f.write("%d\n" % self.boots)
@@ -477,7 +487,6 @@ class Panel:
         self.note("===== boot %d (reset %s)" % (self.boots, reset))
         threading.Thread(target=self._out, args=(self.proc,), daemon=True).start()
         threading.Thread(target=self._in, args=(self.proc,), daemon=True).start()
-        threading.Thread(target=self._watch, args=(self.proc,), daemon=True).start()
 
     def note(self, s):
         self.log.write("%s | %s\n" % (stamp(), s))
@@ -581,33 +590,39 @@ class Panel:
         self.send(line)
         return self.wait(until, m, timeout)
 
-    def _watch(self, proc):
-        code = proc.wait()
-        if proc is not self.proc:
-            return
-        reason = RESET_OF_EXIT.get(code)
-        if self.stopping or self.fleet.stopping:
-            return
-        if code == EXIT_OFF:
-            self.note("===== powered off")
-            return
-        if code == EXIT_FATAL:
-            self.note("===== the RUNTIME failed (not the firmware) - see %s" % self.errlog_path)
-            say("%s: the virtual panel's runtime failed - %s" % (self.name, self.errlog_path))
-            return
-        if reason is None:
-            reason = "PANIC"
-            self.note("===== the process ended by %s - a crash the panic handler did not catch" %
-                      ("signal %d" % -code if code < 0 else "exit %d" % code))
-        self.resets.append((time.time(), reason))
-        self.note("===== reset: %s - USB unplugged, the panel restarts" % reason)
-        # the USB device goes away with the chip, and comes back as it boots
-        self.unplug()
-        time.sleep(0.4)
-        if self.stopping or self.fleet.stopping:
-            return
-        self.plug()
-        self.start(reason)
+    # ONE WATCHER, FOR LIFE (rc12): a restart is started from this thread.
+    # A child's PR_SET_PDEATHSIG (pdeathsig, above) fires when the THREAD
+    # that started it ends (prctl(2)); until rc12 each restart came from the
+    # dying process's own watcher thread, which ended right after - so every
+    # panel reset (a 'reboot', a panic, a watchdog) was killed (SIGKILL) as
+    # it booted, again and again (found probing an anchor's reboot)
+    def _supervise(self):
+        while True:
+            proc = self.proc
+            code = proc.wait()
+            reason = RESET_OF_EXIT.get(code)
+            if self.stopping or self.fleet.stopping:
+                return
+            if code == EXIT_OFF:
+                self.note("===== powered off")
+                return
+            if code == EXIT_FATAL:
+                self.note("===== the RUNTIME failed (not the firmware) - see %s" % self.errlog_path)
+                say("%s: the virtual panel's runtime failed - %s" % (self.name, self.errlog_path))
+                return
+            if reason is None:
+                reason = "PANIC"
+                self.note("===== the process ended by %s - a crash the panic handler did not catch" %
+                          ("signal %d" % -code if code < 0 else "exit %d" % code))
+            self.resets.append((time.time(), reason))
+            self.note("===== reset: %s - USB unplugged, the panel restarts" % reason)
+            # the USB device goes away with the chip, and comes back as it boots
+            self.unplug()
+            time.sleep(0.4)
+            if self.stopping or self.fleet.stopping:
+                return
+            self.plug()
+            self._spawn(reason)
 
     def stop(self):
         self.stopping = True

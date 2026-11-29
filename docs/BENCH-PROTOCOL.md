@@ -383,7 +383,9 @@ one-line state back: version, uptime, why it last started, role, anchor,
 fleet key, strict, pins, heap, the timeline, the link, what it shows),
 sends from the laptop what a hostile LAN host could, and reads what the
 panels say and count. Sections (`--only` / `--skip` take the letters):
-- **A** One: `status`, `status brief` (it claims the anchor if it is not),
+- **A** One: `status`, `status brief` (it claims the anchor if it is not -
+  from rc12, after a power-up One at prio 200, saved by `sync anchor`, is
+  the anchor already),
   `keys` (every member approved, each exchange key signed), `secure`,
   the token, `sync status` (both members in the unicast table), stack
   headroom (`mem tasks`), and 32 read-only verbs answering as they should.
@@ -448,7 +450,8 @@ release gate); the bench is where a camera sees them. (rc11) The whole
 firmware on a virtual panel - main/*.c as released, its console, screens
 and settings, no hardware - is tools/vfleet's smoke run (a release gate);
 this bench run's sections A-D against three virtual panels on this
-computer: `sudo python3 tools/vfleet/vfleet.py bench` (106 PASS at rc11;
+computer: `sudo python3 tools/vfleet/vfleet.py bench` (106 PASS at rc11,
+and at rc12 in four runs of four - One the anchor from each power-up;
 A15's stack figures there are the host's, not the board's - see
 tools/vfleet/README.md).
 
