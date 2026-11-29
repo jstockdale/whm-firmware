@@ -54,6 +54,15 @@ over (it still steps down for a higher claim). Timestamped console
 lines are written whole (another task's line can no longer land
 between the time and the text).
 
+From 0.74.2-rc12 (rc13): nothing to do - no new setting, no new key.
+An anchor that reboots alone no longer splits the fleet: back without
+the fleet key (it lives in RAM), it waits for the fleet's keywrap
+instead of minting a key of its own - another panel elects meanwhile
+(about 15 s after the reboot) and wraps it the key, and it takes the
+anchor back 11.1 s later (plus up to a second), on the key the fleet
+had. A panel at rc12 or older can still split the fleet so when it
+reboots: flash every panel.
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity

@@ -625,6 +625,7 @@ static int64_t s_promote_at = 0;         /* jittered election deadline */
 /* (rc7) THE ELECTION WAITS FOR THE NETWORK: was this panel ever on it, and
    when did it last become conductor (its claim must stand before it mints) */
 static bool s_net_seen;
+static int64_t s_net_since;               /* (rc13) on the network since, 0 off */
 static int64_t s_cond_since;
 #define ELECT_NET_WAIT_US 60000000LL   /* never on the network: elect anyway */
 #define CLAIM_HOLD_US      3000000LL   /* a claim heard by all before a key:
@@ -643,6 +644,80 @@ static char s_peer_name[16] = "";
    alone: set by 'sync follow <name>' and 'sync join' (and NVS sync_peer at
    boot), cleared by 'sync anchor', 'sync conduct' and 'sync off' */
 static char s_pin_name[16] = "";
+/* (rc13) A PANEL WITHOUT THE KEY WAITS FOR ITS FLEET'S. The fleet key lives
+ * in RAM: an anchor that reboots alone comes back without it. Its members
+ * hold the key, so they weigh verified claims alone (rc9, B-4) and do not
+ * see its new, unsealed claim; it heard no claim (members do not claim),
+ * elected itself and minted a key of its own 3 s later - while their own
+ * election ran from its old claim going stale. When it minted before a
+ * member's keywrap reached it, and a member claimed before its wrap reached
+ * them, each half held a key the other could not check: two anchors, two
+ * keys, and nothing healed it (a keyed panel takes a wrap from its own
+ * anchor only). One split in 11 reboots on the virtual fleet at rc12; rc11
+ * had the same race. Now a panel without the key that hears verified
+ * copies (the announce sealed with the fleet key) from approved panels
+ * neither claims, nor keeps a claim, nor mints: its fleet elects, that
+ * anchor wraps it the key, and the takeover (rc12) gives the anchor back to
+ * the higher prio - on the key the fleet had. KWAIT_MAX_US at most: a fleet
+ * that never elects (every member at prio 0) is elected for, as before
+ * (its members take this panel's wrap when it was their anchor). The copy
+ * cannot be checked without the key, so a forger replaying one delays a
+ * keyless panel's election by that much, no more. */
+#define KWAIT_FRESH_MS  12000u          /* a member's copy comes every 5 s */
+#define KWAIT_MAX_US    30000000LL
+/* ... and an anchor on the network mints only once it has listened there
+   MINT_LISTEN_US - a member's copy comes every 5 s. An election's claim
+   comes 3 s or more after the network and stands 3 s before the mint, so
+   this holds back 'sync anchor' typed on a panel without the key, alone:
+   it claimed at once and minted 3 s later, before it could hear a keyed
+   fleet there */
+#define MINT_LISTEN_US   6000000LL
+/* the receiver writes these two, the announce task reads them: 32 bits, so
+   a read is never torn (an ESP32-S3 core reads 64 bits in two loads) - a
+   millisecond clock, 0 = none */
+static volatile uint32_t s_keyed_heard_ms;  /* such a copy, heard keyless */
+static int64_t s_kwait_since;               /* when this panel began to wait */
+static bool s_kwait_out;                    /* it waited KWAIT_MAX_US out */
+static uint32_t ms_now(void) { return (uint32_t)(esp_timer_get_time() / 1000) | 1u; }
+static bool keyed_heard(void)
+{
+    uint32_t h = s_keyed_heard_ms;
+    return h && (uint32_t)(ms_now() - h) <= KWAIT_FRESH_MS;
+}
+/* (rc13) A NEW KEY'S FIRST TICKS DO NOT ELECT: a member that has just taken
+   the key weighs verified claims alone, and its anchor's next verified copy
+   is up to a tick away - its next tick found no claim, printed 'no anchor
+   heard - election in ...' and started a countdown (rc9-rc12: each member
+   as it took the key), and one whose countdown was already running elected
+   itself in that tick */
+#define KEY_SETTLE_MS    2000u
+static volatile uint32_t s_key_rx_ms;       /* a keywrap gave this panel a key */
+static bool key_settling(void)
+{
+    uint32_t r = s_key_rx_ms;
+    return r && (uint32_t)(ms_now() - r) < KEY_SETTLE_MS;
+}
+static bool kwait_now(int64_t now)
+{
+    if (kf_have() || !keyed_heard()) {
+        s_kwait_since = 0;
+        s_kwait_out = false;
+        return false;
+    }
+    if (!s_kwait_since) {
+        s_kwait_since = now;
+        ESP_LOGI(TAG, "election held: a keyed fleet is here and this panel "
+                 "has no key - waiting for its anchor's keywrap (%lld s at "
+                 "most)", (long long)(KWAIT_MAX_US / 1000000));
+    }
+    if (now - s_kwait_since < KWAIT_MAX_US) return true;
+    if (!s_kwait_out) {
+        s_kwait_out = true;
+        ESP_LOGI(TAG, "no keywrap in %lld s: electing as before",
+                 (long long)(KWAIT_MAX_US / 1000000));
+    }
+    return false;
+}
 
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -725,6 +800,7 @@ static void my_name(char *out, size_t n)
 
 static void mdns_role_update(void);
 static void election_tick(void);
+static bool net_up(void);              /* (rc13) the mint's listen */
 
 static const char *leader_word(void)
 {
@@ -1004,8 +1080,12 @@ static void announce_task(void *arg)
                    panels that elected in the same second step one down
                    before either mints, instead of splitting the fleet
                    between two keys */
-                if (!kf_have() &&
-                    esp_timer_get_time() - s_cond_since >= CLAIM_HOLD_US) {
+                int64_t nw0 = esp_timer_get_time();
+                if (!kf_have() && nw0 - s_cond_since >= CLAIM_HOLD_US &&
+                    (!keyed_heard() || s_kwait_out) &&   /* (rc13) and no
+                                         keyed fleet heard - or waited out */
+                    (!net_up() || (s_net_since &&
+                                   nw0 - s_net_since >= MINT_LISTEN_US))) {
                     uint8_t nk[32];
                     esp_fill_random(nk, 32);
                     kf_set(nk);
@@ -2266,6 +2346,7 @@ static void recv_task(void *arg)
                 crypto_wipe(cur, 32);
                 if (chg) {
                     kf_set(nk);
+                    s_key_rx_ms = ms_now();                 /* (rc13) */
                     whm_ltsf("SEAL: fleet key %s from %s\n",
                            had ? "updated" : "received", wr.from);
                 }
@@ -2440,7 +2521,15 @@ static void recv_task(void *arg)
                sealed with the fleet key over both and the address they
                came from */
             uint8_t t[16];
-            if (!ann_tag(rbuf, ANNV_LEN, from.sin_addr.s_addr, t)) continue;
+            if (!ann_tag(rbuf, ANNV_LEN, from.sin_addr.s_addr, t)) {
+                /* (rc13) no key here: a keyed fleet is (election_tick's
+                   kwait), if the name it carries is an approved one */
+                char kn[17];
+                memcpy(kn, rbuf + offsetof(whm_ann_t, name), 16);
+                kn[16] = 0;
+                if (whm_pin_approved(kn)) s_keyed_heard_ms = ms_now();
+                continue;
+            }
             if (crypto_verify16(rbuf + ANNV_LEN, t) != 0) {
                 static int64_t warned;
                 int64_t nw = esp_timer_get_time();
@@ -2595,6 +2684,8 @@ static void election_tick(void)
     int64_t now = esp_timer_get_time();
     bool net = net_up();
     if (net) s_net_seen = true;
+    if (!net) s_net_since = 0;
+    else if (!s_net_since) s_net_since = now;
     char me[16];
     my_name(me, sizeof(me));
     uint8_t bp;
@@ -2602,6 +2693,16 @@ static void election_tick(void)
     bool claim = best_live_claim(&bp, bn, sizeof(bn));
 
     if (s_role == WHM_SYNC_CONDUCTOR) {
+        if (kwait_now(now)) {                /* (rc13) it claimed before it
+                                                heard them: no key of its own */
+            s_role = WHM_SYNC_MEMBER;
+            s_wall_applied = false;          /* as any step-down */
+            s_promote_at = 0;
+            mdns_role_update();
+            ESP_LOGI(TAG, "stepping down: a keyed fleet is here - no key of "
+                     "my own; waiting for its anchor's keywrap");
+            return;
+        }
         if (claim && claim_rank_gt(bp, bn, s_prio, me)) {
             s_role = WHM_SYNC_MEMBER;
             s_wall_applied = false;
@@ -2633,6 +2734,8 @@ static void election_tick(void)
         return;
     }
     if (claim) {
+        s_kwait_since = 0;                 /* (rc13) an anchor heard */
+        s_kwait_out = false;
         if (strncmp(s_anchor_name, bn, sizeof(s_anchor_name)) != 0) {
             strlcpy(s_anchor_name, bn, sizeof(s_anchor_name));
             strlcpy(s_peer_name, bn, sizeof(s_peer_name));
@@ -2667,8 +2770,14 @@ static void election_tick(void)
         return;
     }
     /* no live anchor */
+    if (kf_have() && key_settling())
+        return;                            /* (rc13) a new key's first ticks */
     s_outrank_since = 0;
     if (s_prio == 0) return;               /* follower-only */
+    if (kwait_now(now)) {                  /* (rc13) its fleet's anchor's key */
+        s_promote_at = 0;
+        return;
+    }
     /* (rc7) THE ELECTION WAITS FOR THE NETWORK. A panel that booted before
        its Wi-Fi was up heard no one, made itself anchor and minted a fleet
        key, then outranked the anchor it found (the rc6 bench: One, 8 s

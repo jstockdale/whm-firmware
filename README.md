@@ -88,7 +88,11 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
                             # holding the fleet key, takes over after
                             # 10 s + 20 ms a step below 255 ('sync anchor'
                             # saves 200: 11.1 s); equal prios keep the
-                            # anchor; a 'sync follow' pin holds
+                            # anchor; a 'sync follow' pin holds. (rc13) A
+                            # panel without the key that hears a keyed
+                            # fleet - an anchor back from a reboot - claims
+                            # and mints nothing until that fleet's anchor
+                            # wraps it the key (30 s at most)
     sync status             # peers, counters - 'full=' (fleet lines
                             # dropped), 'refused unsigned=' - and the
                             # sender: the display task's packets sent by
@@ -320,23 +324,16 @@ accumulates; that inequality held for eight hours.
 - A fork now heals exactly at the next WORLD (<= 16 steps); a `RESYNC`
   line names the step it adopted. Between a broadcast-only (0.74.1)
   panel and a 0.74.2 one, inputs wait for the AP's DTIM as before.
-- A member's first election tick with the fleet key can weigh no claim
-  yet (a keyed panel takes claims from verified copies alone - rc9 - and
-  the anchor's next is up to a second away): it then prints `no anchor
-  heard - election in ...` once, and hears the anchor at its next tick. A
-  log line, not an election (the wait is at least 3 s). Seen in the video
-  harness, rc12.
 - A member without the fleet key (approved by no one yet) never takes
   over a lower anchor, whatever its prio: it would mint a key of its own
   and split the fleet. Approve it; it takes over once keyed (rc12).
-- An anchor that reboots alone comes back without the fleet key (it
-  lives in RAM) and can split the fleet: if it mints a new key before a
-  member's keywrap reaches it, and a member claims before its wrap
-  reaches them, there are two anchors and two keys, and nothing heals it
-  but powering the fleet off and on together. A window of a few seconds
-  around 6 s back on the network; since rc9 (members weigh verified
-  claims alone), rc11 too. Found on the virtual fleet at rc12 (one split
-  in 11 reboots); a cure is proposed in docs/AUDIT-2026-11-27.md.
+- A panel without the fleet key that hears a keyed fleet does not elect
+  for up to 30 s, waiting for that fleet's keywrap (rc13 - the cure for
+  an anchor's reboot splitting the fleet): an anchor that reboots alone
+  leaves the fleet without an anchor until a member elects (about 15 s
+  after), and takes the anchor back 11 s after it has the key; and the
+  copies it goes by cannot be checked without the key, so one replayed by
+  a forger delays a keyless panel's election that long, no more.
 
 - wolfSSH first on-device handshake pending (the bundle's own
   [VERIFY-HW] marker) — the API paths meet real silicon at first login.

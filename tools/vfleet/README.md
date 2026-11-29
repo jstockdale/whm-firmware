@@ -1,4 +1,4 @@
-# The virtual fleet (tools/vfleet, 0.74.2-rc11; rc12)
+# The virtual fleet (tools/vfleet, 0.74.2-rc11; rc12, rc13)
 
 The firmware - `main/*.c` exactly as released, `app_main` and all - built
 for this computer and run as virtual panels: each panel one process, on a
@@ -13,6 +13,8 @@ the HUB75 glass, the SD card, the sensors, the speaker).
     sudo python3 tools/vfleet/vfleet.py provision # a new fleet: names, Wi-Fi, the anchor, keys
     sudo python3 tools/vfleet/vfleet.py up        # the fleet, until Ctrl-C (provisions a new one)
     sudo python3 tools/vfleet/vfleet.py bench     # the bench run against it (A-D), coverage
+    sudo python3 tools/vfleet/vfleet.py reboot    # (rc13) the anchor reboots alone, its link
+                                                  # down 0-12 s after: the fleet WHOLE after?
     python3 tools/vfleet/vfleet.py cover          # the coverage of the runs so far
     python3 tools/vfleet/vfleet.py reset          # forget the panels
 
@@ -110,8 +112,11 @@ Found by it already:
   keywrap reaches it while a member claims before its wrap reaches them
   (keyed members weigh verified claims alone, since rc9). One split in 11
   reboots of One with its link held down 0-12 s after the restart (6 s);
-  rc11 has the same race (no split in 12, two within 0.15 s). Reported,
-  not changed: docs/AUDIT-2026-11-27.md, 'After rc12'.
+  rc11 has the same race (no split in 12, two within 0.15 s). Cured in
+  rc13 (a panel without the key that hears a keyed fleet waits for its
+  keywrap - docs/AUDIT-2026-11-27.md, 'rc13'): on rc13, 17
+  reboots of One (its link down 0-12 s after) - the fleet whole every time,
+  One the anchor again on the fleet's own key, no key minted.
 
 The provisioning is README's 'A new panel', typed at each console as a
 person would: `name`, `tz`, `wifi join`, `sync auto`, `wander <i> 3`; then
@@ -146,3 +151,6 @@ does.
 - Slice 2: the walker and the media and music sections (a speaker that
   records, the JPEG decoder).
 - Slice 3: OTA between panels, SSH, reboots and persistence (section I).
+  Begun in rc13: `vfleet.py reboot` - a panel (the anchor by default)
+  reboots alone, its link held down N s after the restart; the fleet
+  judged WHOLE or SPLIT a minute later (rc13: 17 of 17 whole).

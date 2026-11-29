@@ -21,6 +21,7 @@ when the panel resets, as USB re-enumerates).
   sudo python3 tools/vfleet/vfleet.py up           # run the fleet until Ctrl-C
   sudo python3 tools/vfleet/vfleet.py bench        # provision if new, the bench (A-D), coverage
   sudo python3 tools/vfleet/vfleet.py bench --only A,B -- --ask
+  sudo python3 tools/vfleet/vfleet.py reboot       # the anchor reboots alone: the fleet whole? (rc13)
   python3 tools/vfleet/vfleet.py cover             # coverage of the runs so far
   python3 tools/vfleet/vfleet.py reset             # forget the panels (NVS, SD, flash, coverage)
 
@@ -624,7 +625,8 @@ class Panel:
             self.plug()
             self._spawn(reason)
 
-    def stop(self):
+    def power_off(self):
+        """the panel off, its namespace kept (start() powers it on again)"""
         self.stopping = True
         p = self.proc
         if p and p.poll() is None:
@@ -634,6 +636,9 @@ class Panel:
             except subprocess.TimeoutExpired:
                 p.kill()
         self.unplug()
+
+    def stop(self):
+        self.power_off()
         if self.holder and self.holder.poll() is None:
             self.holder.kill()
 
@@ -1016,6 +1021,108 @@ def cmd_provision(a):
     fleet.stop()
 
 
+# ---------------------------------------------------------------------------
+# a panel that reboots alone (rc13): the fleet whole after it?
+# ---------------------------------------------------------------------------
+def briefs_of(fleet):
+    out = {}
+    for p in fleet.panels:
+        h = p.cmd("status brief", r"(?:^|> )brief: .*", 5)
+        b = BRIEF.search(h.group(0)) if h else None
+        out[p.name] = b.groupdict() if b else None
+    return out
+
+
+def key_marks(fleet):
+    """each panel's write token, hashed: the token comes from the fleet key,
+    so equal marks are one key (the token itself is never printed)"""
+    out = {}
+    for p in fleet.panels:
+        h = p.cmd("http token", r"(?:^|> )([0-9a-fA-F]{24})$", 5)
+        out[p.name] = hashlib.sha256(h.group(1).encode()).hexdigest()[:8] if h else None
+    return out
+
+
+REBOOT_LINES = re.compile(r"promoted to anchor|stepping down|taking over from|key minted|"
+                          r"fleet key (received|updated)|a keyed fleet is here|no keywrap in")
+
+
+def cmd_reboot(a):
+    """for each hold: power the fleet up, wait for one keyed anchor, let it
+    settle, then 'reboot' the panel (the anchor unless --panel) and hold its
+    link down that many seconds after the restart - the time a board takes
+    back onto Wi-Fi - then watch; the fleet is WHOLE when one panel is the
+    anchor, every brief names it, and every panel holds the one key"""
+    holds = [float(x) for x in a.holds.split(",") if x.strip()]
+    vp = build(quiet=True)
+    enter_lan()
+    if not os.path.exists(provisioned_path()):
+        die("provision the fleet first: vfleet.py provision", 1)
+    fleet = Fleet(PANELS, vp, new_run_dir("reboot"))
+
+    def on_term(sig, frame):
+        fleet.stop()
+        sys.exit(130)
+    signal.signal(signal.SIGTERM, on_term)
+    lan_up(fleet.names, fleet.run_dir)
+    for p in fleet.panels:
+        p.netns()
+    split = 0
+    for hold in holds:
+        for p in fleet.panels:
+            p.plug()
+        for p in fleet.panels:
+            p.start("POWERON")
+            time.sleep(0.15)
+        late = fleet.wait_prompt(30)
+        if late:
+            fleet.stop()
+            die("%s did not start its console (see %s)" % (late, fleet.run_dir), 1)
+        tgt, end = None, time.time() + 40
+        while time.time() < end and not tgt:
+            bs = briefs_of(fleet)
+            anchors = [n for n, b in bs.items() if b and b["role"] == "anchor"]
+            if len(anchors) == 1 and all(b and b["key"] == "1" for b in bs.values()):
+                tgt = fleet.panel(a.panel if a.panel != "anchor" else anchors[0])
+            else:
+                time.sleep(2)
+        if not tgt:
+            fleet.stop()
+            die("hold %g s: no single keyed anchor after the power-up (%s)" % (hold, bs), 1)
+        time.sleep(15)                      # steady: every claim verified
+        marks = {p.name: p.mark() for p in fleet.panels}
+        r0 = len(tgt.resets)
+        t0 = time.time()
+        tgt.send("reboot")
+        while len(tgt.resets) == r0 and time.time() - t0 < 10:
+            time.sleep(0.01)
+        t_rst = time.time()
+        if hold > 0:
+            tgt.link(False)
+            time.sleep(hold)
+            tgt.link(True)
+        time.sleep(max(0.0, a.watch - (time.time() - t_rst)))
+        bs, km = briefs_of(fleet), key_marks(fleet)
+        anchors = [n for n, b in bs.items() if b and b["role"] == "anchor"]
+        whole = (len(anchors) == 1 and all(b and b["anchor"] == anchors[0] and b["key"] == "1"
+                                           for b in bs.values()) and
+                 len(set(km.values())) == 1 and None not in km.values())
+        split += not whole
+        say("hold %g s: %s rebooted, its link down %g s after - %s: anchors %s, one key: %s" %
+            (hold, tgt.name, hold, "WHOLE" if whole else "SPLIT", anchors or "none",
+             "yes" if len(set(km.values())) == 1 and None not in km.values() else "NO"))
+        for p in fleet.panels:
+            for t in p.since(marks[p.name]):
+                if REBOOT_LINES.search(t):
+                    say("    %-6s %s" % (p.name, t.strip()[:140]))
+        for p in fleet.panels:
+            p.power_off()
+        time.sleep(1)
+    fleet.stop()
+    say("the run: %s - %d of %d whole" % (fleet.run_dir, len(holds) - split, len(holds)))
+    sys.exit(1 if split else 0)
+
+
 def cmd_cover(a):
     coverage(os.path.join(STATE, "coverage"))
 
@@ -1045,6 +1152,12 @@ def main():
     be.add_argument("--only", default="A,B,C,D", help="the bench's sections (slice 1: A-D)")
     be.add_argument("rest", nargs=argparse.REMAINDER, help="-- then the bench's own options")
     be.set_defaults(fn=cmd_bench)
+    rb = sub.add_parser("reboot", help="a panel reboots alone: is the fleet whole after? (rc13)")
+    rb.add_argument("--holds", default="0,2,4,6,8,10,12",
+                    help="seconds its link stays down after the restart, one run each")
+    rb.add_argument("--panel", default="anchor", help="the panel to reboot (default: the anchor)")
+    rb.add_argument("--watch", type=float, default=60.0, help="seconds watched after the reboot")
+    rb.set_defaults(fn=cmd_reboot)
     pr = sub.add_parser("provision", help="set up a new fleet (names, Wi-Fi, keys) and stop")
     pr.set_defaults(fn=cmd_provision)
     c = sub.add_parser("cover", help="coverage of the runs so far")

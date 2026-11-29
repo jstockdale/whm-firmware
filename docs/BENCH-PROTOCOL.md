@@ -453,7 +453,9 @@ this bench run's sections A-D against three virtual panels on this
 computer: `sudo python3 tools/vfleet/vfleet.py bench` (106 PASS at rc11,
 and at rc12 in four runs of four - One the anchor from each power-up;
 A15's stack figures there are the host's, not the board's - see
-tools/vfleet/README.md).
+tools/vfleet/README.md). (rc13) An anchor that reboots alone, there:
+`sudo python3 tools/vfleet/vfleet.py reboot` (its link held down 0-12 s
+after the restart; the fleet WHOLE or SPLIT after each).
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

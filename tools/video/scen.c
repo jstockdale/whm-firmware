@@ -2461,6 +2461,132 @@ static void s_prio_keyless(void)
     g_hv_seed_pins = 1;
 }
 
+/* A PANEL WITHOUT THE KEY WAITS FOR ITS FLEET'S (rc13). The race of an
+   anchor that reboots alone - back without the key, its members keyed - as
+   the harness can stage it (a panel here cannot lose its RAM): One (prio
+   200) off the network from boot, so without the key, while Two and Three
+   elect and key the fleet; then the anchor unplugged, and One onto the
+   network 3 s later - keyless, hearing the member's verified copies and no
+   claim. rc12: One elected itself and minted while the member's election
+   ran; the member then claimed on the fleet's key and took no wrap from a
+   panel that was not its anchor - two anchors, two keys, for good. rc13:
+   One waits; the member elects and wraps it the fleet's key; One, at 200,
+   takes over (the virtual fleet reboots the anchor itself: vfleet.py
+   reboot) */
+static void s_keyless_join(void)
+{
+    hv_boot_prio[0] = 200;
+    hv_net_down_until[0] = INT64_MAX;         /* One: off the network */
+    boot_ex(3, false);
+    bool ok = false;
+    for (int k = 0; k < 300 && !ok; k++) {     /* Two and Three: 30 s */
+        sim_run_for(100000);
+        ok = U[1].hv_sync_keyed() && U[2].hv_sync_keyed() &&
+             U[1].hv_sync_key_fp() == U[2].hv_sync_key_fp() &&
+             (U[1].hv_sync_role() == 1) != (U[2].hv_sync_role() == 1);
+    }
+    sim_run_for(5000000);                     /* the member's copies, verified */
+    int a = U[1].hv_sync_role() == 1 ? 1 : 2, m = 3 - a;
+    uint32_t fp = U[m].hv_sync_key_fp();
+    CHECK(ok && !U[0].hv_sync_keyed(), "Two and Three key the fleet (the anchor %s), One off "
+          "the network has no key", k_names[a]);
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    extern int hv_unit_down[];
+    hv_unit_down[a] = 1;                      /* the anchor gone */
+    sim_run_for(3000000);
+    hv_net_down_until[0] = g_now;             /* One onto the network, keyless */
+    int split = 0;                            /* samples: two anchors, two keys */
+    for (int k = 0; k < 900; k++) {           /* 45 s, every 50 ms */
+        sim_run_for(50000);
+        split += U[0].hv_sync_role() == 1 && U[m].hv_sync_role() == 1 &&
+                 U[0].hv_sync_keyed() && U[0].hv_sync_key_fp() != U[m].hv_sync_key_fp();
+    }
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n    %s:\n%s\n", sim_log(0), k_names[m], sim_log(m));
+    const char *got = strstr(sim_log(0), "fleet key received");
+    const char *prom = strstr(sim_log(0), "promoted to anchor");
+    CHECK(strstr(sim_log(0), "a keyed fleet is here") && count(sim_log(0), "key minted") == 0 &&
+          !split && (!prom || (got && prom > got)), "One, keyless and hearing a keyed fleet, "
+          "waits for its keywrap: no claim while keyless (%s), %d key minted, %d samples with two "
+          "anchors on two keys", prom && (!got || prom < got) ? "it CLAIMED" : "none",
+          count(sim_log(0), "key minted"), split);
+    CHECK(U[0].hv_sync_role() == 1 && U[m].hv_sync_role() != 1 && strstr(sim_log(m),
+          "promoted to anchor") && strstr(sim_log(0), "taking over from") &&
+          U[0].hv_sync_key_fp() == fp && U[m].hv_sync_key_fp() == fp, "%s elects and wraps One "
+          "the fleet's key; One (200) takes over - one anchor, One, on the key the fleet had (%s)",
+          k_names[m], U[0].hv_sync_key_fp() == fp && U[m].hv_sync_key_fp() == fp ? "yes" : "NO");
+}
+/* ... and told 'sync anchor' at once (rc13; the bench's A03 claims One so):
+   the same stage as keyless-join, 'sync anchor' typed on One as it comes
+   onto the network, just after the member's verified copy. rc12: it
+   claimed at once and minted 3 s later - before it heard the fleet, the
+   member's next copy (every 5 s) not come yet - and the member then
+   claimed on the fleet's key: two anchors, two keys.
+   rc13: an anchor mints only once it has listened 6 s on the network;
+   hearing the keyed fleet there it steps down, waits for the key, and at
+   'sync anchor''s 200 takes over */
+static void s_keyless_anchor(void)
+{
+    hv_net_down_until[0] = INT64_MAX;
+    boot_ex(3, false);
+    bool ok = false;
+    for (int k = 0; k < 300 && !ok; k++) {
+        sim_run_for(100000);
+        ok = U[1].hv_sync_keyed() && U[2].hv_sync_keyed() &&
+             U[1].hv_sync_key_fp() == U[2].hv_sync_key_fp() &&
+             (U[1].hv_sync_role() == 1) != (U[2].hv_sync_role() == 1);
+    }
+    sim_run_for(5000000);
+    int a = U[1].hv_sync_role() == 1 ? 1 : 2, m = 3 - a;
+    uint32_t fp = U[m].hv_sync_key_fp();
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    extern int hv_unit_down[];
+    hv_unit_down[a] = 1;                      /* the anchor gone */
+    sim_run_for(3000000);
+    /* onto the network just after the member's verified copy: its next is
+       5 s away, so a mint 3 s after the claim comes first */
+    g_ntxrec = 0; g_txrec_on = 1;
+    bool copy = false;
+    for (int k = 0; k < 700 && !copy; k++) {
+        sim_run_for(10000);
+        for (int i = 0; i < g_ntxrec && !copy; i++)
+            copy = g_txrec[i].u == m && g_txrec[i].type == 1 && g_txrec[i].n == 82;
+    }
+    g_txrec_on = 0;
+    hv_net_down_until[0] = g_now;
+    sim_console(0, "sync anchor");            /* keyless: claims at once */
+    int split = 0;
+    for (int k = 0; k < 900; k++) {           /* 45 s */
+        sim_run_for(50000);
+        split += U[0].hv_sync_role() == 1 && U[m].hv_sync_role() == 1 &&
+                 U[0].hv_sync_keyed() && U[0].hv_sync_key_fp() != U[m].hv_sync_key_fp();
+    }
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n    %s:\n%s\n", sim_log(0), k_names[m], sim_log(m));
+    CHECK(ok && copy && strstr(sim_log(0), "stepping down: a keyed fleet is here") &&
+          count(sim_log(0), "key minted") == 0 && !split, "'sync anchor' on One without the key: "
+          "it steps down hearing the keyed fleet, mints nothing (%d), no two keys (%d samples)",
+          count(sim_log(0), "key minted"), split);
+    CHECK(U[0].hv_sync_role() == 1 && U[m].hv_sync_role() != 1 && U[0].hv_sync_key_fp() == fp &&
+          U[m].hv_sync_key_fp() == fp && strstr(sim_log(0), "taking over from"), "%s elects and "
+          "wraps it the fleet's key; at 200 it takes over: one anchor, One, on the key the fleet "
+          "had (%s)", k_names[m], U[0].hv_sync_key_fp() == fp && U[m].hv_sync_key_fp() == fp ?
+          "yes" : "NO");
+}
+/* A NEW KEY'S FIRST TICKS DO NOT ELECT (rc13): a member's first tick with
+   the key found no verified claim yet - its anchor's next copy is up to a
+   tick away - and said 'no anchor heard - election in ...' (rc9-rc12, as
+   each member took the key) */
+static void s_key_settle(void)
+{
+    boot(3);
+    sim_run_for(5000000);
+    int said = 0;
+    for (int u = 0; u < 3; u++) {
+        const char *k = strstr(sim_log(u), "fleet key received");
+        if (k && strstr(k, "no anchor heard")) said++;
+    }
+    CHECK(said == 0, "no member counts down an election as it takes the key (%d did)", said);
+}
+
 /* THE ROUTER REBOOTS (rc7's rule; rc8's test): the whole fleet off the
    network for 90 s. A panel that has been on it holds its election while
    off it - the anchor's claim long stale - so no member makes itself anchor
@@ -3425,6 +3551,9 @@ static const scen_t k_scen[] = {
     { "elect-prio-late", "e2e", s_elect_prio_late, "the higher prio's Wi-Fi late: it takes the anchor back, keyed (rc12)" },
     { "prio-takeover", "e2e", s_prio_takeover, "a member above the anchor's prio takes over, on the fleet's key (rc12)" },
     { "prio-relay",  "e2e", s_prio_relay, "takeovers in turn: a taker holds the anchor it took, the third follows (rc12)" },
+    { "keyless-join", "e2e", s_keyless_join, "a panel without the key waits for its keyed fleet's: no second key (rc13)" },
+    { "keyless-anchor", "e2e", s_keyless_anchor, "'sync anchor' at once, without the key, a keyed fleet heard: no second key (rc13)" },
+    { "key-settle",  "e2e", s_key_settle, "a member's first ticks with a new key elect no one (rc13)" },
     { "prio-netdrop", "e2e", s_prio_netdrop, "a member mid-hold off the network makes no claim; back on, it takes over (rc12)" },
     { "prio-equal",  "e2e", s_prio_equal, "equal prios keep the anchor they have (rc12)" },
     { "prio-pin",    "e2e", s_prio_pin,   "a 'sync follow' pin holds against a higher prio (rc12)" },
