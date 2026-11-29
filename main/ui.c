@@ -493,6 +493,7 @@ enum { WK_CUR_NONE, WK_CUR_WIND, WK_CUR_EXIT };
    wk_px seam. ---- */
 enum { MX_OFF, MX_IN, MX_ON, MX_TXT, MX_BACK };
 static uint8_t s_mx; static int64_t s_mx_t0;
+static int64_t s_mx_ft;            /* (0.75.0) the frame's line (mx_frame) */
 /* ONE CLOCK for every matrix-mode stamp and elapsed-time read
    (architecture review FS-9, 0.73.1): t0 was stamped from esp_timer
    (uptime) while the overlay subtracted it from the frame's TSF -
@@ -507,6 +508,15 @@ static int64_t mx_now(void)
     int64_t t = whm_wifi_tsf_now();
     return t > 0 ? t : esp_timer_get_time();
 }
+/* ONE TIME A FRAME (0.75.0; the owner approved it): the palette's elapsed
+   time was mx_now() read pixel by pixel while the frame drew, so two panels
+   drawing one line - each at its own moment, a frame drawn 8 ms ahead -
+   could fall either side of one of its steps (an 18 ms adoption step, the
+   90 ms shimmer, the 3 s turn to the colour wipe): one frame of 844 px
+   apart in the walker harness once it drew ahead as a panel does, on rc13
+   too. Now every pixel of a frame reads the frame's own line, set by
+   pat_walker; the stamps on receipt (the beacon, the console) stay mx_now */
+static int64_t mx_frame(void) { return s_mx_ft ? s_mx_ft : mx_now(); }
 static uint32_t mx_h(uint32_t x)
 { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;
   x *= 0x846ca68bu; x ^= x >> 16; return x; }
@@ -633,12 +643,27 @@ static uint32_t wk_last_counter(int64_t a)
     int64_t span = wk_window_end(a) - a * WK_ANCHOR_US;
     return (uint32_t)((span + WK_TICK_US - 1) / WK_TICK_US) - 2u;
 }
-/* the input stamp: the counter that runs 1-2 steps after 'at' (~50 ms,
-   the lead) in whatever window that is - past a window's last counter
-   it is the next window's first (0.74.0 dropped those: R9) */
-static void wk_stamp_at(int64_t at, int64_t *anchor, uint32_t *step)
+/* the input stamp: the first counter whose step starts 'lead' or more
+   after 'at' - ts(S) = base + (S+1)*tick >= at + lead - in whatever window
+   that is; past a window's last counter it is the next window's first
+   (0.74.0 dropped those: R9). A fleet line's lead is a step and a
+   microsecond: the counter 1-2 steps after its deadline (~50 ms), as since
+   0.74.0 - each unit runs the line 0-10 ms after the deadline, on its own
+   poll, and the line already waited out the fleet's lead.
+   ONE FRAME (0.75.0; the owner: "use our rollback implementation to reduce
+   input lag ... 33ms instead of 25ms is fine"): an input typed at this
+   panel - its console, /walk, a pad, the watch - takes the first step that
+   starts WK_INPUT_LEAD_US after it: this panel's frame for that step is
+   drawn UI_AHEAD_US (8 ms) before its line, so 2 ms more and this panel
+   never re-runs its own input. Until 0.75.0 it took the 1-2 steps a fleet
+   line takes ('walk lat' 44-57 ms on the rc13 bench; ~27 ms now). Another
+   panel that hears it after drawing that step re-runs from it (the
+   rollback, wk_rollback) and draws the right pose at its next frame */
+#define WK_INPUT_LEAD_US 10000LL
+static void wk_stamp_at(int64_t at, int64_t lead, int64_t *anchor,
+                        uint32_t *step)
 {
-    int64_t tt = at + WK_TICK_US;
+    int64_t tt = at + lead - 1;
     int64_t a = wk_window_of(tt);
     uint32_t st = (uint32_t)((tt - a * WK_ANCHOR_US) / WK_TICK_US);
     if (st > wk_last_counter(a)) {
@@ -1797,7 +1822,7 @@ static void wk_step(int64_t t, uint8_t n)
                                                 the shadow; a re-simulated
                                                 past (0.74.2) acks once */
             extern void whm_sync_lat_apply(void);
-            whm_sync_lat_apply();                    /* 25ms-law ring */
+            whm_sync_lat_apply();                    /* the input law's ring */
             s_wki[ii].done = 1;              /* the late path's ledger */
         }
         if (a == 6) {                        /* WORLD SPEED (FS-4): a step
@@ -2514,7 +2539,8 @@ static void wk_step(int64_t t, uint8_t n)
 static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
 {
     if (s_mx) {                     /* the Matrix palette seam */
-        int64_t mt = mx_now() - s_mx_t0;
+        int64_t mt = mx_frame() - s_mx_t0;
+        if (mt < 0) mt = 0;            /* stamped after this frame's line */
         bool green;
         if (s_mx == MX_IN) {        /* gentle takeover: stochastic
                                        per-pixel adoption ramp */
@@ -2533,7 +2559,7 @@ static void wk_px(int x, int y, uint8_t r, uint8_t g, uint8_t b)
         if (green) {
             uint32_t lum = (77u * r + 150u * g + 29u * b) >> 8;
             uint32_t sh = 168u + (mx_h((uint32_t)(x * 73 + y * 911)
-                          + (uint32_t)(mx_now() / 90000)) % 96u);
+                          + (uint32_t)(mx_frame() / 90000)) % 96u);
             uint32_t gg = (lum * sh) >> 7;
             if (gg > 255) gg = 255;
             r = 0; g = (uint8_t)gg; b = (uint8_t)(gg / 5);
@@ -2917,6 +2943,7 @@ uint32_t whm_ui_walk_send(uint8_t act, float arg)
        (each unit runs it 0-10 ms late, on its own poll - stamping from
        each one's clock split 'fleet walk speed' across a step: R1) */
     int64_t at = whm_sync_exec_at();
+    int64_t lead = WK_TICK_US + 1;          /* a fleet line: 1-2 steps */
     bool every = false;
     if (at > 0) {
         char org[16];
@@ -2924,9 +2951,11 @@ uint32_t whm_ui_walk_send(uint8_t act, float arg)
     } else {
         at = whm_wifi_tsf_now();
         if (at <= 0) at = esp_timer_get_time();
+        lead = WK_INPUT_LEAD_US;            /* (0.75.0) typed here: the
+                                               next frame */
     }
     int64_t a; uint32_t st;
-    wk_stamp_at(at, &a, &st);
+    wk_stamp_at(at, lead, &a, &st);
     if (every)
         whm_ui_walk_input_rx2(act, a, st, arg);   /* each unit: its own */
     else
@@ -5140,10 +5169,31 @@ static __attribute__((noinline)) void wk_flora(float cam, int idx, float f, int6
     }
 }
 
+/* THE PALETTE'S TURNS AT THE FRAME'S START (0.75.0, with ONE TIME A
+   FRAME): the overlay turned it mid-draw - the scene drawn in one mode and
+   the overlay in the next, and the wipe's first frame drawn with the text's
+   elapsed time (its colour deposits at the bottom rows for a frame). Now
+   the whole frame is drawn in one mode; a beacon or the console still
+   turns it on, or to its text, when it comes */
+static void mx_turns(void)
+{
+    if (!s_mx) return;
+    int64_t mt = mx_frame() - s_mx_t0;
+    if (s_mx == MX_IN && mt > 4600000) {
+        s_mx = MX_ON;
+    } else if (s_mx == MX_TXT && mt > 3000000) {
+        s_mx = MX_BACK;
+        s_mx_t0 = mx_frame();
+    } else if (s_mx == MX_BACK && mt > 4200000) {
+        s_mx = MX_OFF;
+    }
+}
+
 static void wk_matrix_overlay(int64_t t, int wlx, int wy)
 {
     if (!s_mx) return;
-    int64_t mt = mx_now() - s_mx_t0;     /* t stays the RAIN grid */
+    int64_t mt = mx_frame() - s_mx_t0;   /* t stays the RAIN grid */
+    if (mt < 0) mt = 0;
     if (s_mx == MX_IN || s_mx == MX_ON) {
         int ncol = (s_mx == MX_ON) ? 12 : (int)(mt / 380000) + 1;
         if (ncol > 12) ncol = 12;
@@ -5161,7 +5211,6 @@ static void wk_matrix_overlay(int64_t t, int wlx, int wy)
                            (uint8_t)((210 - tr * 20) / 5));
             }
         }
-        if (s_mx == MX_IN && mt > 4600000) s_mx = MX_ON;
         /* Neo costume rides the sprite, not the strip */
         if (s_wk.st != WK_HAMI && wlx >= -2 && wlx <= 66) {
             wk_px(wlx, wy - 4, 0, 0, 0);
@@ -5189,7 +5238,6 @@ static void wk_matrix_overlay(int64_t t, int wlx, int wy)
                                   120, 255, 140);
             }
         }
-        if (mt > 3000000) { s_mx = MX_BACK; s_mx_t0 = mx_now(); }
     }
     if (s_mx == MX_BACK) {
         for (int cx = 0; cx < 64; cx++) {       /* colour deposits */
@@ -5199,7 +5247,6 @@ static void wk_matrix_overlay(int64_t t, int wlx, int wy)
             if (head >= 0 && head <= 63)
                 wk_px(cx, head, 200, 255, 205);
         }
-        if (mt > 4200000) s_mx = MX_OFF;
     }
 }
 
@@ -5521,6 +5568,8 @@ static __attribute__((noinline)) void wk_diag_lines(uint32_t want, float cam)
 static int64_t s_fw_woke;          /* (ui_frame_wait_ex) */
 static void pat_walker(int64_t t)
 {
+    s_mx_ft = t;                       /* (0.75.0) the palette's clock */
+    mx_turns();                        /* ... and its turns, here */
     wp_begin(s_fw_woke);               /* the frame's budget (rc3) */
     wk_cam_tick(t);
     wander_load();
@@ -6640,6 +6689,10 @@ static int64_t s_fw_stall_up;
    the stall rule are the same as ever - the wait runs on the clock
    shifted by 'ahead' (0: the plain grid wait). */
 #define UI_AHEAD_US 8000LL
+/* (0.75.0) an input typed here is stamped for a step whose frame starts
+   after it: more than this draw-ahead (wk_stamp_at) */
+_Static_assert(WK_INPUT_LEAD_US >= UI_AHEAD_US + 1000,
+               "WK_INPUT_LEAD_US must exceed the frame's draw-ahead");
 static bool s_fw_tsf;              /* the clock the last frame wait used */
 static int64_t s_fw_woke;          /* uptime the last frame wait returned */
 static int64_t ui_frame_wait_ex(int div, int64_t ahead)

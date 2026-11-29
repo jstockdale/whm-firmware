@@ -79,6 +79,7 @@ class Panel:
         self.trust = dict(unsigned=0, unapproved=0, badsig=0, replay=0, unchecked=0)
         self.ring, self.maxn = {}, {}
         self.speed, self.life = 1.0, "classic"
+        self.walk_typed = 0               # (0.75.0) inputs typed here ('walk lat')
         # (rc10) the music screen's look; Two's is not the factory one, so
         # putting each panel's back is checked panel by panel
         self.mlay, self.movl, self.mspan = ("info" if name == wb.PANELS[1] else
@@ -311,12 +312,20 @@ class Fleet:
                         "walk: %.2fx (target %.2fx), cam=12.00 - 'walk speed <-2..2>', 0 pauses, "
                         "negative reverses" % (q.speed, q.speed)]
             if args[0] == "speed":
-                q.speed = float(args[1])
-                return ["walk: slewing to %.2fx (tip: 'fleet walk speed' keeps panels lock-step)"
-                        % q.speed]
+                was, q.speed = q.speed, float(args[1])
+                # (0.75.0) the speed asked for; the tip only at the panel's own console.
+                # 'speed-says-old': rc13's line - the target before the change applied
+                said = was if "speed-says-old" in self.f else q.speed
+                return ["walk: slewing to %.2fx%s" % (said, "" if org is not None else
+                        " (tip: 'fleet walk speed' keeps panels lock-step)")]
             if args[0] == "lat":
-                return ["walk lat: n=6 median=12ms p95=20ms max=22ms (input sent here -> applied "
-                        "here; law: <=25ms median)",
+                # (0.75.0) the ring keeps the last 64 inputs typed here, each timed at the
+                # frame that applies it; 'slow-input': rc13's stamp, 1-2 steps on
+                n = min(64, q.walk_typed)
+                med, p95, mx = (50, 68, 73) if "slow-input" in self.f else (27, 44, 50)
+                return ["walk lat: n=%d median=%dms p95=%dms max=%dms (input sent here -> applied "
+                        "here; law: <=33ms median, one frame)" % (n, med if n else 0,
+                                                                   p95 if n else 0, mx if n else 0),
                         "net:      n=8 median=3.1ms p95=5.0ms max=6.2ms (one-way, ...)"]
             if args[0] == "stats":
                 return ["walk stats: the states this panel drew the walker enter since boot"]
@@ -324,6 +333,8 @@ class Fleet:
                 later(0.2, self.say, "[B] fill 312 us | pixel: set_pixel 120 ns, wk_px 0 ns, direct 0 ns")
                 return ["walk bench: the display task times its primitives at its next frame - "
                         "one [B] line (that frame comes ~0.1 s late)"]
+            if args[0] in ("to", "l", "r", "left", "right", "stop", "jump", "auto") and org is None:
+                q.walk_typed += 1                  # an input typed at this panel: timed
             if args[0] == "to":
                 if not re.match(r"^-?\d+$", args[1]):
                     return ["walk: seek %s @step %d" % (args[1], self.walk_step), "#rc 0"]
@@ -668,6 +679,10 @@ CASES = {
     # (rc10) the music screen's look
     "span-ignored": {"F06"},                # 'mp3 span on' answers, sets nothing
     "layout-sticks": {"F10"},               # the wall stays: the look not put back
+    # (0.75.0) 'walk speed 1.5' says the speed it had (rc13)
+    "speed-says-old": {"E13"},
+    # (0.75.0) an input stamped 1-2 steps on, as until 0.75.0
+    "slow-input": {"E10"},
     "music": set(),                         # --music: a show, the one display
     "not-one-display": {"F08"},             # --music: in the show, each its own
 }

@@ -39,7 +39,7 @@ Everything goes to an output folder: the consoles' logs (One's and each
 Exit 0: no FAIL; 1: a FAIL; 2: a dependency, the port or the setup.
 """
 # ==================== EDIT IF NEEDED ====================
-VERSION = "0.74.2-rc13"           # what every panel should run
+VERSION = "0.75.0-rc1"            # what every panel should run
 PANELS = ["One", "Two", "Three"]  # the fleet; the FIRST is the anchor, on USB
 ONE_HOST = "one.local"            # the anchor's address (mDNS name or IP)
 ONE_MAC = "9C:CC:01:FB:84:B8"     # finds the anchor's USB port (/dev/serial/by-id)
@@ -1374,23 +1374,26 @@ class Bench:
             R.look(tid, look)
             time.sleep(3.0)
         tgt = self.walk_speed0 or "1.00"
-        self.one.run("fleet walk speed 1.5", settle=2.0)
+        L, _ = self.one.run("fleet walk speed 1.5", settle=2.0)
         tg = self.speeds()
         R.check(all(v == "1.50" for v in tg.values()) and len(tg) == len(PANELS), "E08",
                 "fleet walk speed 1.5: %s" % tg)
+        # (0.75.0) each panel says the speed it was asked for (rc13: "slewing
+        # to 1.00x" - the target before the change applied at its step)
+        said = {self.me: any(t.startswith("walk: slewing to ") for t in L)
+                and all("slewing to 1.50x" in t for t in L if t.startswith("walk: slewing to "))}
+        for t in L:
+            r = RESULT.search(t)
+            if r and r.group("line") == "walk speed 1.5":
+                said[r.group("name")] = "slewing to 1.50x" in r.group("out")
+        R.check(len(said) == len(PANELS) and all(said.values()), "E13",
+                "'fleet walk speed 1.5': every panel says 'slewing to 1.50x' (%s)" % said)
         R.look("E08", "faster, on every panel, in step")
         time.sleep(4.0)
         self.one.run("fleet walk speed %s" % tgt, settle=2.0)
         tg = self.speeds()
         R.check(all(v == tgt for v in tg.values()) and len(tg) == len(PANELS), "E09",
                 "fleet walk speed %s (as found): %s" % (tgt, tg))
-        _, h = self.one.run("walk lat", until=r"^walk lat: n=", timeout=4)
-        m = re.search(r"n=(\d+) median=(\d+)ms", h.string) if h else None
-        if m and int(m.group(1)) > 0:
-            R.check(int(m.group(2)) <= 25, "E10", "walk lat: median %s ms over %s inputs (law: 25 at "
-                    "most)" % (m.group(2), m.group(1)))
-        else:
-            R.skip("E10", "walk lat: no inputs measured")
         _, h = self.one.run("walk bench", until=r"^\[B\]", timeout=5)
         R.check(h, "E11", "walk bench: %s" % (h.string.strip()[:110] if h else "no [B] line"))
         _, h = self.one.run("walk", until=r"^walk: refs ok=", timeout=4)
@@ -1399,6 +1402,29 @@ class Bench:
             ds, dt = int(r1.group(2)) - int(r0.group(2)), int(r1.group(3)) - int(r0.group(3))
             R.check(ds == 0 and dt == 0, "E12", "the walker's references over E: +%d snap, +%d stale"
                     % (ds, dt), warn_only=True)
+        # E10 - THE INPUT LAW, over enough inputs to judge a median (0.75.0):
+        # 60 more typed at One, left and right in turn, 0.2 s apart, then
+        # 'walk auto' - the ring keeps the last 64. Over E02-E07's six alone,
+        # an input stamped one frame ahead misses a 33 ms median one run in
+        # four by chance (31% of inputs land above 33 ms); over 64, 0.15%
+        for k in range(60):
+            self.one.run("walk l" if k % 2 == 0 else "walk r", until=r"^walk: [lr] @step \d+",
+                         timeout=3)
+            time.sleep(0.15)
+        self.one.run("walk auto", until=r"^walk: auto @step \d+", timeout=3)
+        R.look("E10", "he turns back and forth 60 times, on every panel, in step - then walks on "
+               "his own again")
+        _, h = self.one.run("walk lat", until=r"^walk lat: n=", timeout=4)
+        m = re.search(r"n=(\d+) median=(\d+)ms p95=(\d+)ms max=(\d+)ms", h.string) if h else None
+        if m and int(m.group(1)) >= 48:
+            R.check(int(m.group(2)) <= 33, "E10", "walk lat: median %s ms, p95 %s, max %s over the "
+                    "last %s inputs (law: 33 at most - one frame; 25 until 0.75.0)" %
+                    (m.group(2), m.group(3), m.group(4), m.group(1)))
+        elif m and int(m.group(1)) > 0:
+            R.check(False, "E10", "walk lat: %s inputs timed (want 48 of the last 64 - a panel "
+                    "before 0.75.0 keeps 16): median %s ms" % (m.group(1), m.group(2)))
+        else:
+            R.skip("E10", "walk lat: no inputs measured")
 
     # -- F: media and music ------------------------------------------------------------
     def sec_F(self):

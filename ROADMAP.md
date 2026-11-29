@@ -1,8 +1,11 @@
 # WHM roadmap
 
-Status: 0.74.2-rc13 on the walker-0742-wip branch (main holds 0.74.1);
-phase 0 long complete. Originals in docs/. What each release found and
-fixed since 0.73: docs/AUDIT-2026-11-27.md.
+Status: 0.75.0-rc1 on the walker-0742-wip branch (main holds 0.74.1).
+0.75.0 is 0.74.2's rc1-rc13 and the work after the rc13 bench (the
+owner, 2026-11-29: "Lets cut 0.75.0 on this next release cycle"); it is
+cut once 0.75.0-rc1 benches clean. Phase 0 long complete. Originals in
+docs/. What each release found and fixed since 0.73:
+docs/AUDIT-2026-11-27.md.
 
 ## Done since 0.69 (by release)
 
@@ -18,7 +21,8 @@ fixed since 0.73: docs/AUDIT-2026-11-27.md.
   compiled code (tools/gates/stackcheck.py).
 - 0.74.0: the walker in lockstep on the TSF again; `mp3 fleet vol`.
 - 0.74.1: the video path end to end - live, whmcast, SD files, uploads.
-- 0.74.2 (rc1-rc13; through rc9 benched on the three panels): the
+- 0.75.0 (0.74.2-rc1 to rc13, then 0.75.0-rc1; benched on the three
+  panels through 0.74.2-rc9 and at rc13): the
   walker's world as one record (rollback, WORLD, ownership); the draw at
   -O2 and the HUB75 driver's fast paths; fleet OTA that pulls together;
   every fleet line signed, approved pins, the write token, verified
@@ -28,9 +32,15 @@ fixed since 0.73: docs/AUDIT-2026-11-27.md.
   panels, the bench's A-D against them) and what it found: the higher
   `sync prio` the anchor after a power-up, and a takeover by a higher prio
   once keyed (rc12); a timestamped console line written whole (rc12); an
-  anchor's reboot no longer splitting the fleet into two keys (rc13).
+  anchor's reboot no longer splitting the fleet into two keys (rc13); then
+  (0.75.0-rc1) an input typed at a panel taking the next frame - the law
+  relaxed to one frame, 33 ms - with the rollback healing a panel that
+  hears it late, every fleet answer sent twice, `walk speed` saying the
+  speed asked for, 512 B more for the event task's stack, and a
+  display-mode show drawn from each frame's own time (the walker harness,
+  drawing ahead as the panels do, found two panels a frame apart).
 
-Next: the rounds in docs/AUDIT-2026-11-27.md section B that 0.74.2 did not
+Next: the rounds in docs/AUDIT-2026-11-27.md section B that 0.75.0 did not
 close (Round M's robustness items; a full stack audit - since rc12 the
 main task is in the stack gate, but the gate is an estimate, not a
 bound), and the slices 2 and 3 of the virtual fleet (music, media and
@@ -219,13 +229,17 @@ Fleet & OTA
 
 ## Bench queue
 
-- rc12-rc13's election on the three panels: power them up together -
-  One (prio 200) is the anchor with no `sync anchor` (A03 says nothing to
-  claim); reboot One alone (`reboot`, or its power) - it says `election
-  held: a keyed fleet is here`, Two or Three elects about 15 s after,
-  One's `fleet key received` follows, and it takes the anchor back about
-  12 s later: one key (no `key minted`), no BAD TAG; console lines whole
-  through a bench run (D27)
+- The election from cold (0.75.0-rc1's bring-up block, step 5: `fleet
+  reboot`, the whole fleet at once, no key anywhere): One (prio 200) is
+  the anchor with no `sync anchor`, `fleet key minted` once and on One,
+  both members keyed from One, no BAD TAG. A power cut on all three is
+  the last variant, by hand. Done on the rc13 bench (twice): One rebooted
+  alone - `election held: a keyed fleet is here`, the key from Two 12 and
+  14.5 s into the hold, the anchor taken back 13.0 and 13.6 s after the
+  key, one key; console lines whole through both bench runs (D27)
+- The one-frame input (0.75.0-rc1): `walk lat` (E10) at most 33 ms
+  median; LOOK: type at One while the walker is on Two or Three - a
+  skip of a step there is an input re-run after it arrived late
 - Matched-fw walker soak: walk stats verdict (ok climbing, snap ~0);
   seam jumps; reverse crossings; 10-min anchor rollover as non-event
 - First full-theater OTA watch (ERASING -> ... -> REBOOTING)
@@ -254,7 +268,11 @@ BLE pads / USB-host HID / classic bridge, phone-HTTP, local
 cosmetic ack at input instant, owner short-lead ramp.
 
 
-Latency law: <=25 ms scheduled input-to-motion; 10 ms target.
+Latency law: one frame - <=33 ms median scheduled input-to-motion
+(`walk lat`); the owner relaxed it from 25 ms on 2026-11-29 ("33ms
+instead of 25ms is fine"). 0.75.0-rc1: ~27 ms median in the walker
+harness (600 inputs, none above 51 ms); 0.74.2-rc13 measured 44-57 ms on
+the bench.
 Down-payments already landed: the future-ref buffer IS the
 input-invalidation substrate (flush s_wkf on input, owner re-emits
 short-lead); authority-mode escape hatch = the ownership machinery.
@@ -287,7 +305,7 @@ WH_MSG_WHMCAST.
 
 ## Scope guard (owner directive)
 
-Core before creep: P1 controllable walker (the <=25 ms law), the
+Core before creep: P1 controllable walker (the one-frame law, 33 ms), the
 Mode A/B listening verdicts, the walker soak verdict, and the NYE
 rehearsal FINISH before new panel display features start. The
 watch-integration SPECS ship now (docs/SPEC-panel-link.md,

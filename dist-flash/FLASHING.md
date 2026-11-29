@@ -63,6 +63,20 @@ anchor back 11.1 s later (plus up to a second), on the key the fleet
 had. A panel at rc12 or older can still split the fleet so when it
 reboots: flash every panel.
 
+From 0.74.2-rc13 (0.75.0-rc1 - the next release is 0.75.0): nothing to
+do - no new setting, no new key. An input typed at a panel (its console,
+the /walk page, a pad, the watch) takes the next walker step it has not
+drawn yet: `walk lat` about 27 ms median, 35 ms to the glass (rc13: 44-57
+ms on the bench); a panel that hears it after drawing that step re-runs
+from it and draws the right pose at its next frame - on that panel the
+walker can skip a step. `fleet walk ...` lines keep their timing. Every
+fleet answer is sent twice, 30 ms apart, and printed once (rc13: once -
+a lost packet looked like a missing panel); the default event task has
+512 B more stack (2,816 B); a display-mode show (the type 33 beacon) draws
+each frame from that frame's own time, so two panels draw the same line
+the same. Flash every panel: a panel at rc13 still stamps its inputs 1-2
+steps on, and answers once.
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity

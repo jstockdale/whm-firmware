@@ -112,7 +112,8 @@ min-ever unchanged vs T2.
    -> {"ok":1,...}; the same for /walk/sideways -> 400 "verb?";
    curl http://<ip>/walk/jump (no token) -> 401, "token required".
 6. Law check: burst ~10 inputs, then on USB: `walk lat`
-   PASS: median <= 25 ms (measured send -> TRUE apply frame).
+   PASS: median <= 33 ms - one frame (0.75.0; 25 ms until then) -
+   measured send -> TRUE apply frame.
 7. `mem` - min-ever unmoved vs T2 baseline.
 
 ## T9 - the white rabbit (owner's memory serves; ~3 min)
@@ -230,9 +231,11 @@ Both panels flashed 0.74.0; `walk diag` on both; `fleet pattern walker`.
    prints "re-entry - listening for the owner" and draws the SAME
    walker as One from its first frame (no teleport, no divergence).
 4. Inputs: `walk jump`, `walk right`, `walk to <x>` from either
-   panel. The sending panel reacts at once (25 ms law); the other
-   joins within your Wi-Fi's delay (up to ~0.3 s), then the two are
-   identical again - at most one SNAP per input, none afterwards.
+   panel. The sending panel reacts at its next frame (0.75.0: the
+   one-frame law, 33 ms); the other joins within your Wi-Fi's delay (up
+   to ~0.3 s) - one that hears it after drawing that step re-runs from it,
+   and the walker skips a step there - then the two are identical again:
+   at most one SNAP per input, none afterwards.
 5. Router reboot (FS-3, now safe): both displays keep running through
    the drop; the walker re-anchors ("RE-ANCHOR ... windows") and both
    panels agree again within seconds. (0.73.3: displays freeze.)
@@ -415,7 +418,11 @@ panels say and count. Sections (`--only` / `--skip` take the letters):
   `pattern cycle` and `wander`, a life palette on One (put back).
 - **E** walker: `pattern walker`; right, left, jump, stop, to the strip's
   middle (from the camera in `status`), auto; `fleet walk speed 1.5` and
-  back; `walk lat` (<= 25 ms median), `walk bench` ([B]), the references.
+  back - (0.75.0, E13) each panel's answer names the speed asked for;
+  `walk bench` ([B]), the references; then (0.75.0, E10) 60 more inputs
+  typed at One, left and right in turn, and `walk lat` over the last 64:
+  <= 33 ms median - one frame (25 until 0.75.0; over E's six alone a
+  median missed 33 ms one run in four by chance).
 - **F** media and music: `media list`, `mp3 list`; `--media` plays the
   first .whm on every panel, `--music` track 1 for 15 s. (rc10) The music
   screen's look: every panel's read (`fleet mp3 layout` - each answers

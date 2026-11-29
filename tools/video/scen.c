@@ -3513,6 +3513,135 @@ static void s_rekey(void)
     CHECK(t0[0] && t1[0] && strcmp(t0, t1), "the write token changed with it");
 }
 
+/* EVERY ANSWER GOES TWICE (0.75.0; the owner approved it after the
+   rc13 bench, where Two's answer to the first 'fleet status brief' after
+   One's reboot never reached One - Two ran the next line and answered
+   that). A panel's answer went once, one datagram. Now the same bytes go
+   again 30 ms later from the exec task's loop, and the sender prints the
+   first copy that comes. Three panels: (1) a line to all - each member's
+   answer twice, one number, 25-60 ms apart, printed once; (2) the MAC
+   gives up on the next answer's unicast copy - every answer still printed,
+   once; (3) five lines due together on a member - the four that run do
+   not wait for their answers' second copies (each within 20 ms of the
+   deadline), each answer twice; the fifth's 'dropped' answer twice at
+   once, from the receive task; all five printed once. */
+typedef struct { uint32_t s; int n; int64_t t0, t1; int16_t rc; } fres_grp_t;
+static int fres_groups(int u, fres_grp_t *g, int max)  /* g_txrec, by number */
+{
+    int ng = 0;
+    for (int k = 0; k < g_ntxrec; k++) {
+        const txrec_t *r = &g_txrec[k];
+        if (r->u != u || r->type != 19 || r->n < 12) continue;
+        uint32_t s;
+        int16_t rc;
+        memcpy(&s, r->b + 8, 4);
+        memcpy(&rc, r->b + 6, 2);
+        int j = 0;
+        while (j < ng && g[j].s != s) j++;
+        if (j == ng) {
+            if (ng == max) continue;
+            g[ng] = (fres_grp_t){ s, 0, r->t, r->t, rc };
+            ng++;
+        }
+        if (g[j].n++) g[j].t1 = r->t;
+    }
+    return ng;
+}
+static void s_answer_twice(void)
+{
+    boot(3);
+    int cnd = conductor(), mem[2], nm = 0;
+    for (int u = 0; u < 3; u++) if (u != cnd) mem[nm++] = u;
+    sim_run_for(3000000);
+    fres_grp_t g[8];
+    /* 1: a line to all */
+    sim_log_clear(cnd);
+    g_ntxrec = 0;
+    g_txrec_on = 1;
+    sim_console(cnd, "fleet sync status");
+    sim_run_for(2000000);
+    g_txrec_on = 0;
+    for (int i = 0; i < nm; i++) {
+        int u = mem[i], ng = fres_groups(u, g, 8);
+        char w[64];
+        snprintf(w, sizeof(w), "[%s] sync status -> ", k_names[u]);
+        int pr = count(sim_log(cnd), w);
+        int64_t gap = ng ? g[0].t1 - g[0].t0 : -1;
+        CHECK(ng == 1 && g[0].n == 2 && gap >= 25000 && gap <= 60000 && pr == 1,
+              "a line to all: %s's answer goes twice, one number, %.1f ms apart (%d "
+              "number(s), %d copies); %s's console prints it once (%d)", k_names[u],
+              ng && g[0].n > 1 ? gap / 1000.0 : -1.0, ng, ng ? g[0].n : 0, k_names[cnd], pr);
+    }
+    /* 2: the MAC gives up on an answer's unicast copy */
+    sim_log_clear(cnd);
+    uint64_t lost0 = g_ns.lost;
+    g_net.drop_u_type = 19;
+    g_net.drop_u_n = 1;
+    sim_console(cnd, "fleet screen clock");
+    sim_run_for(2000000);
+    int left = g_net.drop_u_n;
+    g_net.drop_u_n = 0;
+    int got = 0;
+    for (int i = 0; i < nm; i++) {
+        char w[64];
+        snprintf(w, sizeof(w), "[%s] screen clock -> ", k_names[mem[i]]);
+        got += count(sim_log(cnd), w) == 1;
+    }
+    if (getenv("HV_DEBUG") || got != nm) printf("    %s's log:\n%s\n", k_names[cnd], sim_log(cnd));
+    CHECK(left == 0 && g_ns.lost > lost0 && got == nm, "the MAC gives up on the first "
+          "answer's unicast copy: every member's answer is still printed, once (%d of %d)",
+          got, nm);
+    /* 3: five lines due together on one member */
+    int tgt = mem[0];
+    static const char *const ln[5] = { "screen timer", "screen stopwatch", "screen home",
+                                       "screen clock", "screen env" };
+    sim_log_clear(tgt);
+    sim_log_clear(cnd);
+    uint8_t b[284];
+    uint32_t sq = 0xd7140000u;
+    int64_t due = sim_tsf(tgt) + 2000000;
+    g_ntxrec = 0;
+    g_txrec_on = 1;
+    for (int i = 0; i < 5; i++) {
+        mk_signed(b, k_names[cnd], g_hv_sk[cnd], k_names[tgt], due, ln[i], ++sq,
+                  sim_tsf(tgt) + i);
+        sim_inject(tgt, sim_ip(cnd), b, 284);
+    }
+    sim_run_for(4000000);
+    g_txrec_on = 0;
+    int worst = -9999, nrun = 0;
+    for (int i = 0; i < 4; i++) {
+        char key[96];
+        snprintf(key, sizeof(key), "fleet: exec '%s' (", ln[i]);
+        const char *ex = strstr(sim_log(tgt), key);
+        if (!ex) continue;
+        nrun++;
+        int lag = atoi(ex + strlen(key));
+        if (lag > worst) worst = lag;
+    }
+    if (getenv("HV_DEBUG") || nrun != 4 || worst > 20)
+        printf("    %s's log:\n%s\n", k_names[tgt], sim_log(tgt));
+    CHECK(nrun == 4 && worst <= 20, "four lines due together on %s: none waits for an "
+          "answer's second copy (%d run, the latest %+d ms vs its deadline)", k_names[tgt], nrun,
+          worst);
+    int ng = fres_groups(tgt, g, 8), later = 0, now2 = 0, printed = 0;
+    for (int j = 0; j < ng; j++) {
+        int64_t gap = g[j].t1 - g[j].t0;
+        if (g[j].rc == 75) now2 += g[j].n == 2 && gap < 5000;
+        else later += g[j].n == 2 && gap >= 25000 && gap <= 60000;
+    }
+    for (int i = 0; i < 5; i++) {
+        char w[64];
+        snprintf(w, sizeof(w), "[%s] %s -> ", k_names[tgt], ln[i]);
+        printed += count(sim_log(cnd), w) == 1;
+    }
+    if (getenv("HV_DEBUG") || printed != 5) printf("    %s's log:\n%s\n", k_names[cnd], sim_log(cnd));
+    CHECK(ng == 5 && later == 4 && now2 == 1 && printed == 5, "each of the four answers twice, "
+          "25-60 ms apart (%d of 4); the dropped fifth's twice at once, from the receive task "
+          "(%d of 1); %s prints each of the five once (%d of 5)", later, now2, k_names[cnd],
+          printed);
+}
+
 /* ================================================== the scenario table */
 typedef struct { const char *name, *group; void (*fn)(void); const char *what; } scen_t;
 static const scen_t k_scen[] = {
@@ -3554,6 +3683,7 @@ static const scen_t k_scen[] = {
     { "keyless-join", "e2e", s_keyless_join, "a panel without the key waits for its keyed fleet's: no second key (rc13)" },
     { "keyless-anchor", "e2e", s_keyless_anchor, "'sync anchor' at once, without the key, a keyed fleet heard: no second key (rc13)" },
     { "key-settle",  "e2e", s_key_settle, "a member's first ticks with a new key elect no one (rc13)" },
+    { "answer-twice", "e2e", s_answer_twice, "every fleet answer goes twice, one number, printed once; a lost copy loses nothing (0.75.0)" },
     { "prio-netdrop", "e2e", s_prio_netdrop, "a member mid-hold off the network makes no claim; back on, it takes over (rc12)" },
     { "prio-equal",  "e2e", s_prio_equal, "equal prios keep the anchor they have (rc12)" },
     { "prio-pin",    "e2e", s_prio_pin,   "a 'sync follow' pin holds against a higher prio (rc12)" },

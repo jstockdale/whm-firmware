@@ -260,7 +260,7 @@ CHECK(whm_sync_tx_here);
 #endif
 uint32_t F(whm_sync_lead_ms)(void) { return 333; }
 CHECK(whm_sync_lead_ms);
-void F(whm_sync_lat_apply)(void) { }
+void F(whm_sync_lat_apply)(void) { hx_lat_apply(UNIT); }   /* (0.75.0) */
 CHECK(whm_sync_lat_apply);
 esp_err_t F(whm_sync_dayclock_send)(uint8_t f, uint16_t m)
 { (void)f; (void)m; return ESP_OK; }

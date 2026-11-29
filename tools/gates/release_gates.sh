@@ -282,6 +282,61 @@ g "A TIMESTAMPED LINE IS ONE WRITE (rc12; the virtual fleet's bench at rc11 fail
 g "A PANEL WITHOUT THE KEY WAITS FOR ITS FLEET'S (rc13; the virtual fleet at rc12: an anchor that rebooted alone, back without the key, minted one of its own while its members elected on theirs - two anchors, two keys, once in 11 reboots; rc11 had the same race): a panel without the fleet key that hears verified copies from approved panels neither claims, nor keeps a claim, nor mints - 30 s at most - until its fleet's anchor wraps it the key; an anchor on the network mints only once it has listened there 6 s; a member's first 2 s with a new key elect no one (each said 'no anchor heard' as it took the key); behaviour: video keyless-join, keyless-anchor, key-settle; the reboot itself: vfleet.py reboot" \
   'grep -q "^#define KWAIT_MAX_US    30000000LL" main/sync.c && grep -q "                if (whm_pin_approved(kn)) s_keyed_heard_ms = ms_now();" main/sync.c && grep -q "^    if (kf_have() && key_settling())" main/sync.c && grep -q "^#define MINT_LISTEN_US   6000000LL" main/sync.c && sh tools/video/run_video_harness.sh main keyless-join keyless-anchor key-settle > "$SP/video_kwait13.txt" 2>&1'
 # ---- end 0.74.2-rc13 ------------------------------------------------------
+# ---- 0.75.0-rc1 (the owner, 13:48: "Lets cut 0.75.0 on this next release
+# cycle"): what the rc13 bench found, and the input lag. Behavioural - each
+# run against rc13 (e698c27) and failed there:
+# - every answer goes twice (13:18, "rc14 changes are approved" - Two's
+#   answer to the first 'fleet status brief' after One's reboot never
+#   came): video answer-twice - rc13, each answer one copy; with the first
+#   answer's unicast copy given up, Three's answer never printed (1 of 2).
+#   Its 'none waits' check passes on rc13 by design: it guards the ring
+#   against a second copy that would hold the exec task. Planted, 7 of 7
+#   caught: the second copy inline (a nap on the exec task: the fourth of
+#   four lines due together ran +93 ms late), no flush in the loop, a new
+#   number on the copy, no gap, the receive task's copy once, the sender's
+#   filter gone (printed twice), rc13's send. The reboot path (both
+#   copies, then whatever waits, before 'reboot' or 'ota' restarts the
+#   panel) has no harness: structural here, and the virtual fleet's
+#   'fleet @Two reboot';
+# - an input takes the next frame (13:35, "use our rollback implementation
+#   to reduce input lag ... 33ms instead of 25ms is fine"): the walker
+#   harness now draws each frame 8 ms before its line, as a panel does
+#   (until 0.75.0 just after it - 8 ms more for an input to reach the other
+#   panel than a panel gives it), types each input at any phase in the
+#   frame, and times 'walk lat' as a panel does - with rc13's stamp it
+#   measures what the rc13 bench did (medians 35-73 ms a run; the bench
+#   44-57). INPUTLAT-FAST, 600 inputs from one panel: rc13, median 49.7
+#   ms, max 73.4 - NOT ONE FRAME; 0.75.0, 27.3 and 50.6, the sender never
+#   re-running its own input (WK_INPUT_LEAD_US past the draw-ahead, a
+#   static assert), the other panel healed within STRICT_HEAL_US (100 ms)
+#   of the one input it heard after drawing its step;
+# - 'walk speed' says the speed asked for (13:35, "the rest of your
+#   proposed fixes are approved" - rc13 said "slewing to 1.00x" for 1.5):
+#   the bench's E13 and its model's planted fault speed-says-old;
+# - the event task's stack (13:48, "A15 task stack change approved"): 2304
+#   B left 356 B never used on the panels (the bench's A15) - 2816 B;
+# - the Matrix palette, one time a frame (the owner: "Include the fix"): with
+#   frames drawn ahead the DIRECT gate's Matrix run came out one frame of
+#   844 px apart - on rc13's firmware too: the palette read the wall clock
+#   pixel by pixel as the frame drew, and turned its mode mid-draw. A new
+#   run, MATRIX-LAN, cross-renders every frame through the whole show (on,
+#   its text, the colour wipe, off): rc13, 30 of 3600 frames apart (853 px
+#   at most); 0.75.0, none. Planted, 6 of 8 caught: the pixel's, the
+#   shimmer's and the overlay's wall clock, no frame line, no turns, rc13's
+#   clock; not caught: the wall clock read at the frame's start alone (the
+#   turns' check, the wipe's stamp) - there the two panels' moments are
+#   0.1-0.3 ms apart, and no step of the show fell between them.
+g "EVERY ANSWER GOES TWICE (0.75.0; the rc13 bench: Two's answer to the first 'fleet status brief' after One's reboot never reached One, though Two ran the next line and answered it): a panel's answer to another panel's fleet line goes twice, the same bytes 30 ms apart, each copy with tx_dgram's ENOMEM back-off; the sender's filter (rc6) prints the first copy that comes; the second copy waits in a ring the exec task's loop sends, so a line due behind an answered one is not held back; a line that reboots the panel sends both, and whatever waits, before it goes; the receive task's 'dropped' answer goes twice at once; behaviour: video answer-twice, dropped, media-pull" \
+  'grep -q "^#define FRES_AGAIN_US 30000" main/sync.c && grep -q "^        fres_again_flush(false);       /\* (0.75.0) answers. second copies \*/" main/sync.c && grep -q "^    fres_again_flush(true);" main/sync.c && grep -q "^    fres_send(c, s_exec_origin, s_fres_line, rc, FRES_NAP);" main/sync.c && grep -q "^            if (dup7) continue;" main/sync.c && sh tools/video/run_video_harness.sh main answer-twice dropped media-pull > "$SP/video_fres14.txt" 2>&1'
+g "AN INPUT TAKES THE NEXT FRAME (0.75.0; the owner relaxed the law to 33 ms - one frame - for an input typed at a panel, the rollback healing a panel that hears it after drawing its step): an input from a panel's console, /walk, a pad or the watch is stamped for the first step that starts 10 ms after it (the frame is drawn 8 ms ahead); a fleet line keeps 1-2 steps after its deadline; the walker harness draws 8 ms ahead as the panels do; its 600 inputs (INPUTLAT-FAST) keep a median walk lat of 33 ms and none above 52, and the panel that took each never re-runs it; a strict run heals within 100 ms of an input; the panel keeps the last 64 inputs' walk lat and the bench's E10 times 66 (a median over six missed 33 ms one run in four by chance), its model's slow-input failing E10 alone; behaviour: INPUTLAT and the strict input runs - the fast path, a plain LAN, by three, the glide" \
+  'grep -q "^#define WK_INPUT_LEAD_US 10000LL" main/ui.c && grep -q "^        lead = WK_INPUT_LEAD_US;            /\* (0.75.0) typed here: the" main/ui.c && grep -q "^    int64_t lead = WK_TICK_US + 1;          /\* a fleet line: 1-2 steps \*/" main/ui.c && grep -q "^_Static_assert(WK_INPUT_LEAD_US >= UI_AHEAD_US + 1000," main/ui.c && grep -q "^#define UI_AHEAD_US 8000LL" main/ui.c && grep -q "^#define HX_AHEAD_US 8000LL" tools/walker/driver.c && grep -q "^#define HX_INPUT_LAW_MS 33.0" tools/walker/driver.c && grep -q "^#define STRICT_HEAL_US 100000" tools/walker/driver.c && for s in INPUTLAT INPUT-FAST LAN-INPUT RACE-FAST SPEEDS-FAST THREE-FAST GLIDE-FAST; do HX_ONLY=$s sh tools/walker/run_walker_harness.sh main 400; done > "$SP/input75.txt" 2>&1 && [ "$(grep -c " | walk lat n=.* | PIXEL-PERFECT$" "$SP/input75.txt")" = 7 ] && grep -q "^INPUTLAT-FAST seed 1 .* walk lat n=600 .*(ONE FRAME: A never re-ran its own input) | PIXEL-PERFECT$" "$SP/input75.txt" && ! grep -q "NOT PIXEL-PERFECT" "$SP/input75.txt" && grep -q "^#define WHM_LAT_N 64" main/sync.c && grep -q "ok    slow-input         FAIL E10" "$SP/bench_tool9.txt"'
+g "WALK SPEED SAYS THE SPEED ASKED FOR (0.75.0; rc13 printed the target before the change applied at its step: \"slewing to 1.00x\" for 1.5): the clamped speed asked for, the tip only at the panel's own console; the bench's E13 checks every panel's answer, and its model's planted fault (speed-says-old) fails E13 alone" \
+  'grep -q "^        printf(\"walk: slewing to %.2fx%s\\\\n\", v, whm_sync_exec_at() > 0 ? \"\"" main/console.c && grep -q "\"speed-says-old\": {\"E13\"}," tools/bench/test_bench.py && grep -q "^BENCH TOOL TESTS: ALL PASS" "$SP/bench_tool9.txt" && grep -q "ok    speed-says-old     FAIL E13" "$SP/bench_tool9.txt"'
+g "THE EVENT TASK'S STACK (0.75.0; the rc13 bench's A15: the default event loop's task - the Wi-Fi and IP handlers - left 356 B of 2304 never used): 2816 B, in sdkconfig, sdkconfig.defaults and the build's own config" \
+  'grep -q "^CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2816$" sdkconfig && grep -q "^CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2816$" sdkconfig.defaults && grep -q "^#define CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE 2816$" build/config/sdkconfig.h'
+g "THE MATRIX PALETTE, ONE TIME A FRAME (0.75.0; drawn ahead as the panels draw, the walker harness found its glass apart between two panels - rc13 too): every pixel of a frame reads the frame's own line, and its turns (on, its text, the colour wipe, off) happen at the frame's start; behaviour: MATRIX-LAN, the whole show cross-rendered on every frame, and the DIRECT gate's Matrix run" \
+  'grep -q "^static int64_t mx_frame(void) { return s_mx_ft ? s_mx_ft : mx_now(); }" main/ui.c && grep -q "^    s_mx_ft = t;                       /\* (0.75.0) the palette.s clock \*/" main/ui.c && grep -q "^    mx_turns();                        /\* ... and its turns, here \*/" main/ui.c && ! grep -q "int64_t mt = mx_now() - s_mx_t0" main/ui.c && grep -q "^DIRECT FIELD-LAN + Matrix palette: .* the same glass$" "$SP/direct.txt" && HX_ONLY=MATRIX sh tools/walker/run_walker_harness.sh main 400 > "$SP/matrix75.txt" 2>&1 && grep -q "^MATRIX-LAN .* glass 0/3600 differ .* the palette.s modes drawn 0x1f/0x1f, last 0/0 .* | PIXEL-PERFECT$" "$SP/matrix75.txt"'
+# ---- end 0.75.0-rc1 -------------------------------------------------------
 g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
   'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
 g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; frames and uploads need the write token (0.74.2: the window is gone)" \

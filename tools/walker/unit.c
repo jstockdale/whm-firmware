@@ -43,6 +43,7 @@ void hx_state(hx_state_t *o)
     o->wld_ok = s_wk_wld_ok; o->wld_defer = s_wk_wld_defer;
     o->wld_stale = s_wk_wld_stale;
 #endif
+    o->mx = (int)s_mx;                 /* (0.75.0) */
 }
 
 /* the frame grid's wait, exercised directly (FS-3): every screen's frame

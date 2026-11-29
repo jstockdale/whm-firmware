@@ -17,13 +17,13 @@ or Stonehenge, depending on where his panel believes it lives.
 | World | Deterministic walker sim (pure f(anchor, step)); flora, birds-in-formation, sun v3, World Wonders; platform hops + style hop-offs |
 | Sync | WiFi TSF shared clock (+-us); elections (rc12: the higher prio claims first after a power-up, and a member above the anchor's prio takes over once it holds the fleet key; equal prios keep their anchor; higher-name tiebreak between two claims); the walker's whole world is one record, pure f(anchor, step, inputs); the owner's WORLD (type 18) every 16 steps is compared byte for byte and adopted on any difference; inputs name their window and step, and a late one re-runs the past into its step (64-step rollback); timing-critical packets go by unicast to every peer with a broadcast net, and the fleet lead follows the measured one-way delay (0.74.2) |
 | Ownership | The Baton (grace-until-successor-heard), the Edge Law (closest-panel off-world), the Cold Open (deterministic strip-0 crown at every respawn) |
-| Convergence | Exact: a follower holds the owner's world at the same step or adopts it and re-runs to now (`RESYNC`), whatever the cause - no thresholds, no deltas. Type-9 keyframes carry ownership and diagnostics (the promise court still judges them); every frame is drawn ahead of its 60 Hz grid line and flipped AT it (0.74.2) |
+| Convergence | Exact: a follower holds the owner's world at the same step or adopts it and re-runs to now (`RESYNC`), whatever the cause - no thresholds, no deltas. Type-9 keyframes carry ownership and diagnostics (the promise court still judges them); every frame is drawn ahead of its 60 Hz grid line and flipped AT it (0.74.2); an input typed at a panel applies at its next walker step, 10-43 ms on (0.75.0: `walk lat` ~27 ms median, the law one frame - 33 ms), and a panel that hears it after drawing that step re-runs from it (the rollback) and draws the right pose at its next frame |
 | Oracle | Type-16 state-hash rungs every 32 steps: canonical-manifest FNV64 strict core + soft tag over seen/visits; divergences confess with step, both hashes and the full manifest |
 | Telemetry | 1Hz `[W]` ledger per unit; UTC-stamped SNAP tapes and ORACLE confessions; passive browser fleet viewer (tools/) - any number of silent observers ride the broadcast for free |
 | Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
 | Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; one lane fleet-wide; writes (casts, uploads) need the fleet's write token (`http token`) - docs/MEDIA.md |
 | Security | EdDSA identity (edwards25519 + BLAKE2b, Monocypher) + APPROVED pins (0.74.2-rc9: a person approves each panel, `keys approve`; a heard identity is pending until then); signed IDENTs; signed command envelope (284B, replay-windowed) - only an approved panel's runs, never an unsigned one; X25519 fleet keywrap (type-14) to approved panels only; keyed-BLAKE2b tags on the state plane (the Seal; strict once keyed; only the bare announce rides unsealed - docs/SEAL.md, docs/SECURITY.md); `secure strict`, `secure rekey` |
-| Ops | OTA (self-judging; the source feeds three panels at once, a panel retries - 0.74.2-rc6), HTTP media replicate + sidecar hash cache (the source logs each file it sends), a fleet line's result line back on the console that sent it (rc6), console over USB-JTAG, status/keys/secure/audio diagnostics |
+| Ops | OTA (self-judging; the source feeds three panels at once, a panel retries - 0.74.2-rc6), HTTP media replicate + sidecar hash cache (the source logs each file it sends), a fleet line's result line back on the console that sent it (rc6; 0.75.0: each sent twice, 30 ms apart, printed once), console over USB-JTAG, status/keys/secure/audio diagnostics |
 
 - SSH remote console — wolfSSH, public-key only, per-device NVS host
   key (fail-closed); the FULL fleet console over the channel plus the
@@ -125,7 +125,8 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
                             # the walker's buttons at http://<panel>/walk
                             # (paste it there once, or open /walk#t=<token>;
                             # from a computer: ssh <panel> http token)
-    walk lat | walk stats   # input latency + one-way delay; states seen
+    walk lat | walk stats   # input latency (law: 33 ms median - one frame,
+                            # 0.75.0) + one-way delay; states seen
     fleet [@<panel>] <line> # on the anchor only ('sync anchor' first):
                             # every panel (or one) runs it at one deadline;
                             # each answers here with its last output line:
@@ -334,6 +335,13 @@ accumulates; that inequality held for eight hours.
   after), and takes the anchor back 11 s after it has the key; and the
   copies it goes by cannot be checked without the key, so one replayed by
   a forger delays a keyless panel's election that long, no more.
+- An input typed at a panel takes the next frame (0.75.0); a panel that
+  hears it after drawing that step - about one input in four, estimated
+  from the one-way delays the rc13 bench measured (median 8.7 ms, p95 80,
+  a tail to 287) - re-runs from it and shows the walker a step or two
+  on: a skip on that panel, never a split. `fleet walk ...` lines keep
+  their 1-2 steps after the deadline (the line already waited out the
+  fleet's lead).
 
 - wolfSSH first on-device handshake pending (the bundle's own
   [VERIFY-HW] marker) — the API paths meet real silicon at first login.

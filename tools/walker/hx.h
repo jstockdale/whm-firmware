@@ -15,6 +15,7 @@ typedef struct {
     int wlx;                 /* walker sprite column on this panel      */
     int64_t org;             /* the window's world origin (0.74.2; 0 old) */
     uint32_t rollbacks, resyncs, wld_ok, wld_defer, wld_stale;
+    int mx;                  /* (0.75.0) the Matrix palette's mode (s_mx) */
 } hx_state_t;
 
 /* driver services the per-unit stubs call (tools/walker/stubs.c) */
@@ -36,6 +37,8 @@ const uint32_t *hx_direct_spread(void);
 /* a fleet line running on this unit's fleet_exec task (0 = none) */
 int64_t hx_exec_deadline(int unit);
 int     hx_exec_every(int unit);
+/* (0.75.0) 'walk lat': an input applied at its step (whm_sync_lat_apply) */
+void    hx_lat_apply(int unit);
 
 /* packet payloads on the simulated wire (what sync.c would carry) */
 typedef struct {

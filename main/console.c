@@ -1702,8 +1702,8 @@ static int cmd_walk(int argc, char **argv)
             uint16_t med, p95, mx; uint8_t n2;
             whm_sync_lat_stats(&med, &p95, &mx, &n2);
             printf("walk lat: n=%u median=%ums p95=%ums max=%ums "
-                   "(input sent here -> applied here; law: <=25ms "
-                   "median)\n", n2, med, p95, mx);
+                   "(input sent here -> applied here; law: <=33ms "
+                   "median, one frame)\n", n2, med, p95, mx);
             whm_sync_owd_stats(&med, &p95, &mx, &n2);
             printf("net:      n=%u median=%u.%ums p95=%u.%ums max=%u.%ums "
                    "(one-way, fleet lines + keyframes heard here, on the "
@@ -1759,10 +1759,17 @@ static int cmd_walk(int argc, char **argv)
         return 0;
     }
     if (argc >= 3 && strcmp(argv[1], "speed") == 0) {
-        whm_ui_walk_speed(strtof(argv[2], NULL));
-        whm_ui_walk_speed_get(&cur, &tgt);
-        printf("walk: slewing to %.2fx (tip: 'fleet walk speed' keeps "
-           "panels lock-step)\n", tgt);
+        /* (0.75.0) the speed asked for, as whm_ui_walk_send clamps it: the
+           change is an input that applies at its step, so the target read
+           back here was still the old one ('walk speed 1.5' said "slewing
+           to 1.00x" - the rc13 bench). The tip only where it helps: not on
+           a panel running 'fleet walk speed' itself */
+        float v = strtof(argv[2], NULL);
+        whm_ui_walk_speed(v);
+        if (!(v >= -2.0f)) v = -2.0f;          /* NaN included */
+        if (v > 2.0f) v = 2.0f;
+        printf("walk: slewing to %.2fx%s\n", v, whm_sync_exec_at() > 0 ? ""
+               : " (tip: 'fleet walk speed' keeps panels lock-step)");
         return 0;
     }
     whm_ui_walk_speed_get(&cur, &tgt);

@@ -205,7 +205,9 @@ typedef struct __attribute__((packed)) {
    the last line it printed and the command's return code, sealed with the
    fleet key, to the sender alone (unicast; broadcast while its address is
    unknown); the sender prints it. A line that reboots the panel ('ota',
-   'reboot') sends it before it goes (whm_sync_fleet_result_now). */
+   'reboot') sends it before it goes (whm_sync_fleet_result_now). (0.75.0)
+   Each answer goes twice, 30 ms apart, one number: EVERY ANSWER GOES
+   TWICE, at fres_send_text. */
 typedef struct __attribute__((packed)) {
     char magic[4];
     uint8_t ver;            /* 2 */
@@ -3151,8 +3153,11 @@ void whm_sync_defer_line_ex(const char *line, int64_t at,
     defer_line(line, at, origin, bcast, true);  /* this unit's own line */
 }
 
+/* (0.75.0) how an answer's two copies go: the second later, from the exec
+   task's loop; after a nap, before a reboot; at once (the receive task) */
+enum { FRES_LATER, FRES_NAP, FRES_NOW };
 static void fres_send_text(const char *to, const char *line, int rc,
-                           const char *out);
+                           const char *out, int how);
 /* sig: the line came Ed25519-signed, or from this unit (0.74.1) */
 static void defer_line(const char *line, int64_t at, const char *origin,
                        bool bcast, bool sig)
@@ -3185,7 +3190,7 @@ static void defer_line(const char *line, int64_t at, const char *origin,
             char why[80];
             snprintf(why, sizeof(why), "dropped - %d lines were already "
                      "waiting here; it did not run", FQ_N);
-            fres_send_text(origin, line, WHM_FRES_DROPPED, why);
+            fres_send_text(origin, line, WHM_FRES_DROPPED, why, FRES_NOW);
         }
         return;
     }
@@ -3291,8 +3296,43 @@ static ssize_t fres_write(void *ck, const char *b, size_t n)
     }
     return (ssize_t)n;
 }
+/* EVERY ANSWER GOES TWICE (0.75.0; the owner approved it after the
+   rc13 bench, where Two's answer to the first 'fleet status brief' after
+   One's reboot never came - Two ran the next line and answered that). An
+   answer was one datagram, sent once and without even tx_dgram's ENOMEM
+   back-off: one lost, and the console showed a panel missing. Now each
+   copy rides tx_dgram, and the same bytes go again FRES_AGAIN_US later:
+   the same number, so the sender's filter (seen7, in the receive task)
+   prints the first copy that comes and drops the other, as rc6-rc13
+   panels already do. The second copy waits in s_fres_again for the exec
+   task's loop, so a line due right behind an answered one is not held
+   back; a line about to reboot the panel ('reboot', 'ota') sends both
+   before it goes, and whatever still waits; the receive task's one answer
+   ('dropped - ... it did not run') sends both at once - that task never
+   waits. */
+#define FRES_AGAIN_US 30000
+#define FRES_AGAIN_N  4
+typedef struct { uint8_t b[sizeof(whm_fres_t) + 16]; int n; uint32_t ip;
+                 int64_t at; } fres_again_t;
+EXT_RAM_BSS_ATTR static fres_again_t s_fres_again[FRES_AGAIN_N];
+static uint8_t s_fres_again_n;          /* the exec task's alone */
+static void fres_again_flush(bool all)  /* the second copies now due */
+{
+    int64_t now = esp_timer_get_time();
+    uint8_t k = 0;
+    for (uint8_t i = 0; i < s_fres_again_n; i++) {
+        fres_again_t *a = &s_fres_again[i];
+        if (all || now >= a->at) {
+            tx_dgram(a->b, a->n, a->ip);
+            continue;
+        }
+        if (k != i) s_fres_again[k] = *a;
+        k++;
+    }
+    s_fres_again_n = k;
+}
 static void fres_send_text(const char *to, const char *line, int rc,
-                           const char *out)
+                           const char *out, int how)
 {
     uint8_t b[sizeof(whm_fres_t) + 16];
     whm_fres_t r;
@@ -3314,11 +3354,27 @@ static void fres_send_text(const char *to, const char *line, int rc,
     memcpy(b, &r, sizeof(r));
     int n = seal_tx(b, (int)sizeof(r));
     uint32_t ip = upeer_ip_named(to);
-    if (ip) tx_once(b, n, ip);
-    else tx_once(b, n, htonl(INADDR_BROADCAST));
+    if (!ip) ip = htonl(INADDR_BROADCAST);
+    if (how == FRES_NOW) {                 /* the receive task: no waiting */
+        tx_once(b, n, ip);
+        tx_once(b, n, ip);
+        return;
+    }
+    tx_dgram(b, n, ip);
+    if (how == FRES_LATER && s_fres_again_n < FRES_AGAIN_N) {
+        fres_again_t *a = &s_fres_again[s_fres_again_n++];
+        memcpy(a->b, b, (size_t)n);
+        a->n = n;
+        a->ip = ip;
+        a->at = esp_timer_get_time() + FRES_AGAIN_US;
+        return;
+    }
+    if (how == FRES_NAP) whm_nap_us(FRES_AGAIN_US);
+    tx_dgram(b, n, ip);                    /* (FRES_LATER, all 4 waiting:
+                                              the second copy at once) */
 }
 static void fres_send(const fres_cap_t *c, const char *to, const char *line,
-                      int rc)
+                      int rc, int how)
 {
     char tmp[160];
     const char *o = c->last;
@@ -3328,17 +3384,19 @@ static void fres_send(const fres_cap_t *c, const char *to, const char *line,
         tmp[c->cn - s0] = 0;
         o = tmp;
     }
-    fres_send_text(to, line, rc, o);
+    fres_send_text(to, line, rc, o, how);
 }
 /* a line that is about to reboot this panel sends its result first (the
-   rest of what it prints is lost with it); no-op outside a fleet line */
+   rest of what it prints is lost with it); no-op outside a fleet line.
+   (0.75.0) Both copies, and any second copy still waiting, before it goes */
 void whm_sync_fleet_result_now(int rc)
 {
     fres_cap_t *c = s_fres_cap;
     if (!c || c->sent || xTaskGetCurrentTaskHandle() != s_fexec_task) return;
     fflush(stdout);
     c->sent = true;
-    fres_send(c, s_exec_origin, s_fres_line, rc);
+    fres_again_flush(true);
+    fres_send(c, s_exec_origin, s_fres_line, rc, FRES_NAP);
 }
 
 /* WHAT THE BRIDGE SIGNS FOR THE WATCH (0.74.2-rc9; rc7-rc8: what an
@@ -3390,6 +3448,7 @@ static void fleet_exec_task(void *arg)
     (void)arg;
     char fl[160];
     for (;;) {
+        fres_again_flush(false);       /* (0.75.0) answers' second copies */
         if (pop_due_ex(fl, sizeof(fl), s_exec_origin,
                        sizeof(s_exec_origin), &s_exec_bcast, &s_exec_sig,
                        &s_exec_at)) {
@@ -3455,7 +3514,8 @@ static void fleet_exec_task(void *arg)
                 } else if (er != ESP_OK) {
                     frc = frc ? frc : 2;
                 }
-                if (!cap.sent) fres_send(&cap, s_exec_origin, fl, frc);
+                if (!cap.sent) fres_send(&cap, s_exec_origin, fl, frc,
+                                         FRES_LATER);
             }
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -3621,9 +3681,17 @@ void whm_sync_set_lead_adapt(bool on)
  * late or missed events self-heal through snap-storm -> replay.
  * 36 bytes packed LE; x3 burst; (from,seq) dedupe. */
 
-/* ---- R2: the 25 ms law, measured at the true apply frame ---- */
+/* ---- R2: the input law, measured at the true apply frame (25 ms until
+   0.75.0; one frame - 33 ms - since, the owner: "33ms instead of 25ms is
+   fine") ---- */
+/* (0.75.0) the last 64 inputs (16 until then): the bench times 66 to
+   judge the median - six would give one above 33 ms one run in four by
+   chance, on the one-frame stamp's own spread (an input at a random time
+   against the step and frame grids: 31% of them above 33 ms, the median
+   27 - the walker harness's 600 inputs: 27.3) */
+#define WHM_LAT_N 64
 static int64_t s_lat_t0;
-static uint16_t s_lat_ring[16];
+EXT_RAM_BSS_ATTR static uint16_t s_lat_ring[WHM_LAT_N];
 static uint8_t s_lat_i, s_lat_n;
 void whm_sync_lat_apply(void)
 {
@@ -3632,13 +3700,13 @@ void whm_sync_lat_apply(void)
     s_lat_t0 = 0;
     if (d < 0 || d > 60000) return;
     s_lat_ring[s_lat_i] = (uint16_t)d;
-    s_lat_i = (s_lat_i + 1) & 15;
-    if (s_lat_n < 16) s_lat_n++;
+    s_lat_i = (uint8_t)((s_lat_i + 1) % WHM_LAT_N);
+    if (s_lat_n < WHM_LAT_N) s_lat_n++;
 }
 void whm_sync_lat_stats(uint16_t *med, uint16_t *p95,
                         uint16_t *mx, uint8_t *n)
 {
-    uint16_t v[16];
+    uint16_t v[WHM_LAT_N];
     uint8_t m = s_lat_n;
     memcpy(v, s_lat_ring, sizeof v);
     for (int i = 1; i < m; i++)
@@ -3680,7 +3748,7 @@ esp_err_t whm_sync_walk_input_send(uint8_t act, int64_t anchor,
 {
     whm_ui_walk_input_rx2(act, anchor, exec_step, arg);   /* self-apply */
     if (s_sock < 0) return ESP_ERR_INVALID_STATE;
-    s_lat_t0 = esp_timer_get_time();      /* 25ms-law: local origin */
+    s_lat_t0 = esp_timer_get_time();      /* the input law: local origin */
     whm_wki3_t k3 = { .k = { .magic = { 'W', 'H', 'M', 'L' }, .ver = 2,
                              .type = 11, .act = act,
                              .exec_step = exec_step,

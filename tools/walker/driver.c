@@ -232,8 +232,65 @@ static char g_unexp[256];
    the other panel cannot apply what has not reached it yet (B-11: it
    applies on arrival, then the owner's keyframes heal the rest) */
 #define INPUT_HEAL_US 1500000
+/* (0.75.0) a strict run's heal: an input stamped one frame ahead (ui.c,
+   WK_INPUT_LEAD_US) can reach another panel after that panel drew the
+   step - it re-runs from the step (the rollback) and draws the right pose
+   at its next frame. A strict run allows that, and nothing after it: no
+   difference later than STRICT_HEAL_US after an input */
+#define STRICT_HEAL_US 100000
+/* (0.75.0) the input law: 'walk lat' median, ms (the owner: "33ms instead
+   of 25ms is fine") */
+#define HX_INPUT_LAW_MS 33.0
+/* ... and no input later than the design's bound: its step starts 10-43
+   ms after it (WK_INPUT_LEAD_US, then up to a step), the frame that runs
+   the step wakes 8 ms before the first line at or after that (a line every
+   16.667 ms) and up to 0.3 ms late: under 52 ms */
+#define HX_INPUT_MAX_MS 52.0
 static int64_t g_last_input = INT64_MIN / 2;
 static long g_snap_outside;
+/* THE FRAME DRAWN AHEAD (0.74.2's FS-5, modelled in 0.75.0): a panel's walker
+   frame for grid line G runs UI_AHEAD_US before G (ui_frame_wait_ex wakes
+   that early, draws, and flips at G). Until 0.75.0 this harness ran it just
+   after G - 8 ms more for an input to reach the other panel than a panel
+   gives it. The gates check this equals main/ui.c's UI_AHEAD_US */
+#if HX_FS5
+#define HX_AHEAD_US 8000LL
+#else
+#define HX_AHEAD_US 0LL
+#endif
+/* (0.75.0) 'walk lat' as a panel measures it (sync.c whm_sync_lat_apply):
+   from the input's send to the frame that applies it at its step, on the
+   panel that sent it; and to the glass (the line that frame flips at) */
+static int64_t g_lat_t0[NU];
+static int64_t g_frame_line;           /* the line of the frame running */
+static double g_lat_ms[4096], g_glass_ms[4096];
+static int g_nlat;
+void hx_lat_apply(int u)
+{
+    if (u < 0 || u >= NU || !g_lat_t0[u]) return;
+    if (g_nlat < 4096) {
+        g_lat_ms[g_nlat] = (g_now - g_lat_t0[u]) / 1000.0;
+        g_glass_ms[g_nlat] = (g_frame_line - g_lat_t0[u]) / 1000.0;
+        g_nlat++;
+    }
+    g_lat_t0[u] = 0;                   /* sync.c: the first apply clears */
+}
+/* an input's phase in the frame: its own stream (splitmix64), so the net's
+   draws are the ones they always were */
+static double in_phase(uint64_t seed, int i)
+{
+    uint64_t x = (seed + 1) * 0xD1B54A32D192ED03ull + (uint64_t)(i + 1) *
+                 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return (double)(x >> 11) / 9007199254740992.0;
+}
+static int dbl_cmp(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
 
 void hx_log(int u, const char *l)
 {
@@ -531,6 +588,8 @@ typedef struct {
                                       the door, per panel, as drawn */
     int pst[NU];
     int turns;                 /* (rc8) windows turned, as the first drew */
+    int mx_seen[NU], mx_end[NU];   /* (0.75.0) the Matrix palette's modes
+                                      drawn (a bit each), the last */
     double land[4];            /* the camera's jump at each (absolute px) */
 } res_t;
 
@@ -627,9 +686,15 @@ static const input_t k_in_glide[] = {         /* 8: hands on the glide (rc8) */
     { 898.8, 0, 2, 0 },    /* walk right, from A */
     { -1, 0, 0, 0 },
 };
+/* 9: ONE FRAME (0.75.0): 600 inputs typed at A, left and right in turn,
+   one every 0.5 s from 10 s - each at its own phase in its frame (the
+   input event) - to measure 'walk lat' as a distribution, and the heal at
+   B, which hears each one 2.5-5.5 ms later (filled in main) */
+#define LAT_N 600
+static input_t k_in_lat[LAT_N + 1];
 static const input_t *const k_scripts[] = {
     NULL, k_in_field, k_in_race, k_in_fw, k_in_speed, k_in_back, k_in_egg,
-    k_in_three, k_in_glide,
+    k_in_three, k_in_glide, k_in_lat,
 };
 static int g_input_lead = 1;   /* steps ahead an input is stamped (HX_LEAD) */
 
@@ -647,7 +712,8 @@ typedef struct {
     float speed_to;
     int pix_every;         /* cross-render the glass every N frames    */
     double secs;           /* run length (0: the command line's)       */
-    int strict;            /* 1: no frame after an input may differ    */
+    int strict;            /* 1: no frame may differ STRICT_HEAL_US    */
+                           /*    after an input (0.75.0; none before) */
     int n;                 /* (rc7) panels: 0 = 2, or 3 (C on all along) */
     int64_t woff2;         /* (rc7) C's own wall-clock error (us)      */
 } scen_t;
@@ -715,6 +781,8 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
     res_t r = { 0 };
     const int n = c->n ? c->n : 2;           /* (rc7) two panels or three */
     g_n = n;
+    g_nlat = 0;                              /* (0.75.0) 'walk lat' */
+    memset(g_lat_t0, 0, sizeof(g_lat_t0));
     r.first_bad_frame = -1;
     r.pix_first_s = r.unp_first_s = -1;
     for (int q = 0; q < NU; q++) r.pst[q] = -1;
@@ -761,23 +829,68 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
         int on[NU] = { 1, b_showing(c, el), n > 2 };   /* C: all along */
         for (int u = 1; u < n; u++) {
             if (on[u] && !was_on[u]) {        /* B (C) (re)enters the walker */
-                g_now = G - 2000; g_unit = u;
+                g_now = G - HX_AHEAD_US - 2000; g_unit = u;
                 UF[u].pattern_set("walker");
                 g_unit = -1;
             }
             was_on[u] = on[u];
         }
-        /* this grid line: every panel wakes within ~0.1-0.3 ms of it */
+        /* HX_MX=s: the Matrix palette comes on at s (its per-pixel path,
+           from the net); (0.75.0) HX_MX=s,s3: and its text at s3, then the
+           colour wipe back - the MATRIX-* runs take 20,40. Each beacon lands
+           1 ms before the line's frames (until 0.75.0, after them: the
+           glass cross-rendered at that line was drawn with the palette the
+           panels' own frames had not had) */
+        {
+            static int mx_init;
+            static double mx_at = -1, mx3_at = -1;
+            if (!mx_init) {
+                mx_init = 1;
+                const char *mx = getenv("HX_MX");
+                if (!mx && !strncmp(c->name, "MATRIX", 6)) mx = "20,40";
+                if (mx) {
+                    mx_at = atof(mx);
+                    const char *cm = strchr(mx, ',');
+                    if (cm) mx3_at = atof(cm + 1);
+                }
+            }
+            for (int md = 1; md <= 3; md += 2) {
+                double *at = md == 1 ? &mx_at : &mx3_at;
+                if (*at < 0 || el < *at) continue;
+                for (int u = 0; u < n; u++) {
+                    if (!UF[u].mx_net) {
+                        fprintf(stderr, "HX_MX: no whm_ui_mx_net here\n");
+                        exit(2);
+                    }
+                    g_now = G - HX_AHEAD_US - 1000; g_unit = u;
+                    UF[u].mx_net((uint8_t)md);
+                }
+                g_unit = -1;
+                *at = -1;
+            }
+        }
+        /* this grid line: every panel wakes within ~0.1-0.3 ms of it -
+           (0.75.0) of HX_AHEAD_US before it, as a panel does */
         int64_t fat[NU] = { 0 };
-        for (int u = 0; u < n; u++) fat[u] = G + 100 + (int64_t)(rnd() * 200.0);
+        for (int u = 0; u < n; u++)
+            fat[u] = G - HX_AHEAD_US + 100 + (int64_t)(rnd() * 200.0);
         int done[NU];
         for (int u = 0; u < NU; u++) done[u] = u >= n || !on[u];
+        /* a scripted input, typed at a console between this line's frames
+           and the next's - (0.75.0) at any phase in that time (until 0.75.0,
+           5 ms after the line, every time), and after whatever the net
+           delivers before it */
+        const input_t *scr = c->inputs ? k_scripts[c->inputs] : NULL;
+        int64_t t_in = -1;
+        if (scr && scr[ni].at >= 0 && el >= scr[ni].at)
+            t_in = G - HX_AHEAD_US + 500 +
+                   (int64_t)(in_phase(seed, ni) * (double)(per - 1000));
         for (;;) {
             int b = next_pkt();
             int u = -1;                       /* the next to wake (ties: A) */
             for (int v = 0; v < n; v++)
                 if (!done[v] && (u < 0 || fat[v] < fat[u])) u = v;
-            int64_t next_ev = u >= 0 ? fat[u] : G + per;
+            int64_t next_ev = u >= 0 ? fat[u] : t_in >= 0 ? t_in : G + per;
             /* a console line due before the next event runs first */
             int su = -1;
             for (int q = 0; q < n; q++)
@@ -798,14 +911,36 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
                 deliver(&k);
                 continue;
             }
+            if (u < 0 && t_in >= 0) {         /* the input, at its moment */
+                const input_t *in = &scr[ni++];
+                int ui = in->unit;
+                g_now = t_in; g_unit = ui;
+                g_last_input = g_now;
+                if (on[ui])         /* (0.75.0) 'walk lat', at a panel */
+                    g_lat_t0[ui] = g_now;           /* drawing the walker */
+                float arg = in->act == 5 ? (float)((double)s[ui].org +
+                                                   s[ui].cam + 100.0) : in->arg;
+#if WK_V3
+                UF[ui].walk_send((uint8_t)in->act, arg);
+#else
+                uint32_t ex = UF[ui].walk_step() + (uint32_t)g_input_lead;
+                UF[ui].walk_input_send((uint8_t)in->act, ex, arg);
+#endif
+                g_unit = -1;
+                t_in = -1;
+                break;
+            }
             if (u < 0) break;
             g_now = fat[u];
             g_unit = u;
+            g_frame_line = G;                  /* (0.75.0) the flip's line */
             fb_sentinel(u);
             UF[u].frame(G);
             UF[u].state(&s[u]);
             g_unit = -1;
             if (g_direct) pl_settle(u);   /* the glass out of the planes */
+            r.mx_seen[u] |= 1 << (s[u].mx & 7);   /* (0.75.0) */
+            r.mx_end[u] = s[u].mx;
             if (s[u].st != r.pst[u]) {            /* the egg's states */
                 if (s[u].st == 24) r.ride_in[u]++;   /* WK_RIDE */
                 if (s[u].st == 15) r.base_in[u]++;   /* WK_BASE */
@@ -824,23 +959,6 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
             }
             memcpy(g_fb_real[u], g_fb[u], sizeof(g_fb[u]));
             done[u] = 1;
-        }
-        /* scripted inputs, typed at a console between frames */
-        const input_t *scr = c->inputs ? k_scripts[c->inputs] : NULL;
-        if (scr && scr[ni].at >= 0 && el >= scr[ni].at) {
-            const input_t *in = &scr[ni++];
-            int u = in->unit;
-            g_now = G + 5000; g_unit = u;
-            g_last_input = g_now;
-            float arg = in->act == 5 ? (float)((double)s[u].org + s[u].cam +
-                                               100.0) : in->arg;
-#if WK_V3
-            UF[u].walk_send((uint8_t)in->act, arg);
-#else
-            uint32_t ex = UF[u].walk_step() + (uint32_t)g_input_lead;
-            UF[u].walk_input_send((uint8_t)in->act, ex, arg);
-#endif
-            g_unit = -1;
         }
         {   /* HX_DUMP=t1,t2,...: the panels' glass, side by side (PPM) */
             static const char *dump;
@@ -871,26 +989,12 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
         {   /* HX_FBHASH=file: the panels' glass, hashed (FNV-1a 64), one
                line a frame. A rendering change that must not change a
                pixel proves it by matching the old tree's lines, frame for
-               frame (0.74.2-rc4: the scene's rects). HX_MX=s: the Matrix
-               palette comes on at s (its per-pixel path, from the net). */
+               frame (0.74.2-rc4: the scene's rects). */
             static FILE *fh;
             static int fh_init;
-            static double mx_at = -1;
             if (!fh_init) {
                 fh_init = 1;
                 if (getenv("HX_FBHASH")) fh = fopen(getenv("HX_FBHASH"), "a");
-                if (getenv("HX_MX")) mx_at = atof(getenv("HX_MX"));
-            }
-            if (mx_at >= 0 && el >= mx_at) {
-                for (int u = 0; u < n; u++) {
-                    if (!UF[u].mx_net) {
-                        fprintf(stderr, "HX_MX: no whm_ui_mx_net here\n");
-                        exit(2);
-                    }
-                    g_unit = u; UF[u].mx_net(1);
-                }
-                g_unit = -1;
-                mx_at = -1;
             }
             if (fh) {
                 uint64_t hh[NU];
@@ -945,7 +1049,8 @@ static res_t run(const scen_t *c, double secs, uint64_t seed)
         }
         int bad = cb || pb || db;
         r.cam_bad += cb; r.pose_bad += pb; r.drawn_bad += db;
-        int healing = !c->strict && G - per - g_last_input <= INPUT_HEAL_US;
+        int healing = G - per - g_last_input <=
+                      (c->strict ? STRICT_HEAL_US : INPUT_HEAL_US);
         if (bad && !healing) r.bad_outside++;
         if (bad && bad_since < 0) bad_since = G;
         if (!bad && bad_since >= 0) {
@@ -1238,7 +1343,30 @@ static int report(const scen_t *c, int seed, const res_t *r)
        its glide - until rc9 the glide stood down there (83.8 px) */
     int glide = c->inputs != 8 || (r->turns >= 2 && r->land[0] < 1.0 &&
                                    r->land[1] < 1.0);
-    int ok = lock && pix && egg && three && glide && g_snap_outside == 0 &&
+    /* ONE FRAME (0.75.0; the owner relaxed the law to 33 ms): the median
+       'walk lat' of the inputs typed at a panel drawing the walker */
+    static double lat_s[4096], glass_s[4096];
+    double lat_med = -1;
+    if (g_nlat > 0) {
+        memcpy(lat_s, g_lat_ms, sizeof(double) * (size_t)g_nlat);
+        memcpy(glass_s, g_glass_ms, sizeof(double) * (size_t)g_nlat);
+        qsort(lat_s, (size_t)g_nlat, sizeof(double), dbl_cmp);
+        qsort(glass_s, (size_t)g_nlat, sizeof(double), dbl_cmp);
+        lat_med = lat_s[g_nlat / 2];
+    }
+    /* (the law is judged over the 600 inputs of INPUTLAT alone: six inputs
+       a run are too few for a median - FIELD-INPUT's three seeds gave 15,
+       39 and 25 ms. Elsewhere the figures are printed) */
+    double lat_max = g_nlat > 0 ? lat_s[g_nlat - 1] : -1;
+    /* THE MATRIX RUN (0.75.0): each panel drew the palette coming on, on,
+       its text and the colour wipe (modes 1-4), and ends with it off */
+    int mxr = 1;
+    if (!strncmp(c->name, "MATRIX", 6))
+        for (int q = 0; q < n; q++)
+            if ((r->mx_seen[q] & 0x1E) != 0x1E || r->mx_end[q] != 0) mxr = 0;
+    int law = c->inputs != 9 || (g_nlat >= LAT_N - 10 && lat_med <= HX_INPUT_LAW_MS &&
+                                 lat_max <= HX_INPUT_MAX_MS && r->rb[0] == 0);
+    int ok = mxr && law && lock && pix && egg && three && glide && g_snap_outside == 0 &&
              odiv == 0 && cs == 0 && hand > 0 && r->or_ok > 0 && unexp == 0;
     printf("%s seed %d | frames %ld | out of step %ld (camera %ld, pose %ld; "
            "outside an input's heal %ld, longest %.2f s) | cam max %.3f px | "
@@ -1285,10 +1413,22 @@ static int report(const scen_t *c, int seed, const res_t *r)
         printf(" | turns %d: the camera's jump at the 1st %.3f px, at the 2nd (USER "
                "mode) %.3f px%s", r->turns, r->land[0], r->land[1],
                glide ? "" : " (NO GLIDE ONTO THE NEXT WINDOW)");
+    if (!strncmp(c->name, "MATRIX", 6))
+        printf(" | the palette's modes drawn %#x/%#x, last %d/%d%s", r->mx_seen[0],
+               r->mx_seen[1], r->mx_end[0], r->mx_end[1],
+               mxr ? "" : " (NOT ON, ITS TEXT, THE WIPE AND OFF AGAIN)");
     printf(" | unpainted %ld", r->unpainted_max);
     if (r->unp_first_s >= 0)
         printf(" (first @%.2fs %c at %d,%d)", r->unp_first_s,
                'A' + r->unp_unit, r->unp_fx, r->unp_fy);
+    if (c->inputs && g_nlat > 0)       /* (0.75.0) as 'walk lat' measures */
+        printf(" | walk lat n=%d median %.1f ms p95 %.1f max %.1f, to the "
+               "line median %.1f max %.1f%s", g_nlat, lat_med,
+               lat_s[(g_nlat * 95) / 100], lat_s[g_nlat - 1],
+               glass_s[g_nlat / 2], glass_s[g_nlat - 1],
+               c->inputs != 9 ? "" : law ? " (ONE FRAME: A never re-ran its own input)"
+               : " (NOT ONE FRAME: a median above 33 ms, an input above 52 ms, too few "
+                 "inputs timed, or A re-ran its own)");
     printf("%s%s | %s\n", g_unexp[0] ? " | UNSTUBBED: " : "", g_unexp,
            ok ? "PIXEL-PERFECT" : "NOT PIXEL-PERFECT");
     fflush(stdout);
@@ -1625,6 +1765,9 @@ int main(int argc, char **argv)
     if (getenv("HX_LEAD")) g_input_lead = atoi(getenv("HX_LEAD"));
     g_direct = getenv("HX_DIRECT") && atoi(getenv("HX_DIRECT"));
     pl_init();
+    for (int i = 0; i < LAT_N; i++)              /* (0.75.0) script 9 */
+        k_in_lat[i] = (input_t){ 10.0 + 0.5 * i, 0, (i & 1) ? 2 : 1, 0 };
+    k_in_lat[LAT_N] = (input_t){ -1, 0, 0, 0 };
     /* FIELD: the owner's router, 92 days of TSF (cam ~7.96e6 px, float
        spacing 0.5 px), entered 580 s into a window - the rollover comes
        20 s in, then a full window. SMALL: a 1-day TSF. JOIN: B shows
@@ -1665,7 +1808,8 @@ int main(int argc, char **argv)
         { "NYE         ", F, 1, 0, 0, 0, 0, 33 * 86400 + 86040, 40000, -30000,
                                                     0, 0, 4, 1320 },
         /* 0.74.2 W10: the owner's AP with the fast path - inputs must be
-           STRICT (no frame after an input differs) as on a plain LAN */
+           STRICT as on a plain LAN (0.75.0: healed within STRICT_HEAL_US;
+           until then no frame after an input could differ) */
         { "FIELD-FAST  ", F, 3, 0, 0, 0, 0,        D, 0, 0, 0, 0, 10 },
         { "INPUT-FAST  ", F, 3, 1, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
         { "RACE-FAST   ", F, 3, 2, 0, 0, 0,        D, 0, 0, 0, 0, 2, 0, 1 },
@@ -1700,6 +1844,16 @@ int main(int argc, char **argv)
         /* ... and behind a DTIM AP, where an input lands late and the panels
            roll back through the glide (an input's heal excepted) */
         { "GLIDE-DTIM  ", G, 1, 8, 0, 0, 0,        D, 0, 0, 10, 0.5f, 4, 930 },
+        /* (0.75.0) ONE FRAME: 600 inputs from A on the owner's fast path -
+           the median 'walk lat' 33 ms at most, none above 52, A never
+           re-running its own input; strict: B, re-running an input it heard
+           after drawing its step, heals within STRICT_HEAL_US */
+        { "INPUTLAT-FAST", F, 3, 9, 0, 0, 0,       D, 0, 0, 0, 0, 10, 320, 1 },
+        /* (0.75.0) THE MATRIX PALETTE, ONE TIME A FRAME: on at 20 s, its
+           text at 40 s, the colour wipe back - the glass cross-rendered on
+           every frame (its steps, 18 ms to 4.2 s, fall between the two
+           panels' moments in a frame now and then: rc13 drew them apart) */
+        { "MATRIX-LAN  ", F, 0, 0, 0, 0, 0,        D, 0, 0, 0, 0, 1, 60 },
         { "XREJ", F, 1, 0, 0, 0, 0,                D, 0, 0, 0, 0, 10 },   /* debug */
     };
     if (getenv("HX_CENSUS")) {             /* the ritual census */
