@@ -1,6 +1,36 @@
 # WHM roadmap
 
-Status: v0.69.1 - phase 0 long complete. Originals in docs/.
+Status: 0.74.2-rc11 on the walker-0742-wip branch (main holds 0.74.1);
+phase 0 long complete. Originals in docs/. What each release found and
+fixed since 0.73: docs/AUDIT-2026-11-27.md.
+
+## Done since 0.69 (by release)
+
+- 0.70.0 R1: Bluetooth gamepads walk the fleet (whpad, a HOGP central).
+- 0.71.0 R2: the /walk page and the /walk/<verb> API (the DualSense rides
+  the browser's Gamepad API).
+- 0.72.x: star anchors that never vanish, the SD race, the first SSH MOTD
+  crash decoded, the camera on the timeline, the splice window, wh-link
+  r11 vendored; the viewer and the monitors kept in step.
+- 0.73.0-0.73.3: Mode A v4 - one show, one truth (the mp3 rewrite); the
+  architecture and adversarial reviews' fixes; every beacon admitted at
+  the door again; the DJ followers' stack overflow, measured from the
+  compiled code (tools/gates/stackcheck.py).
+- 0.74.0: the walker in lockstep on the TSF again; `mp3 fleet vol`.
+- 0.74.1: the video path end to end - live, whmcast, SD files, uploads.
+- 0.74.2 (rc1-rc11; through rc9 benched on the three panels): the
+  walker's world as one record (rollback, WORLD, ownership); the draw at
+  -O2 and the HUB75 driver's fast paths; fleet OTA that pulls together;
+  every fleet line signed, approved pins, the write token, verified
+  announces for the election and the clock; the bench run (tools/bench); the screen simulator
+  (tools/screens); the music screen as one display; `help` listing every
+  word; the virtual fleet (tools/vfleet: the release's firmware on virtual
+  panels, the bench's A-D against them).
+
+Next: the rounds in docs/AUDIT-2026-11-27.md section B that 0.74.2 did not
+close (Round M's robustness items; a full stack audit - the main task is
+not in the stack gate), and the slices 2 and 3 of the virtual fleet
+(music, media and the walker; OTA, SSH, reboots).
 
 ## Media pipeline status (owner's question, answered in-doc)
 
