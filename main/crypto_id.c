@@ -129,7 +129,7 @@ void whm_id_init(void)
     sv("cid.xsk", s_xsk, 32);
     sv("cid.xpk", s_xpk, 32);
     char fp[17]; whm_id_fp(s_pk, fp);
-    whm_lts(); printf("identity: NEW keypair minted, fp %s\n", fp);
+    whm_ltsf("identity: NEW keypair minted, fp %s\n", fp);
     s_up = true;
     pins_load();
 }
@@ -419,23 +419,20 @@ static void pins_load(void)
     portEXIT_CRITICAL(&s_pmux);
     s_pins_up = true;
     if (nself) {
-        whm_lts();
-        printf("identity: the pin of %s%s is this panel's own key - rc8 pinned "
-               "its own IDENT, heard back; not kept\n", self_name,
-               nself > 1 ? " (and others)" : "");
+        whm_ltsf("identity: the pin of %s%s is this panel's own key - rc8 pinned "
+                 "its own IDENT, heard back; not kept\n", self_name,
+                 nself > 1 ? " (and others)" : "");
     }
     if (dropped) {
-        whm_lts();
-        printf("identity: %d pinned name%s not kept (no key stored for it, "
-               "a key rc8 cut and shared with another name, or more than %d): "
-               "%s%s - approve %s again\n", dropped, dropped == 1 ? "" : "s",
-               WHM_PIN_MAX, dropped_names, over ? " and names past the 40th" : "",
-               dropped == 1 ? "it" : "them");
+        whm_ltsf("identity: %d pinned name%s not kept (no key stored for it, "
+                 "a key rc8 cut and shared with another name, or more than %d): "
+                 "%s%s - approve %s again\n", dropped, dropped == 1 ? "" : "s",
+                 WHM_PIN_MAX, dropped_names, over ? " and names past the 40th" : "",
+                 dropped == 1 ? "it" : "them");
     }
     if (bad) {
-        whm_lts();
-        printf("identity: %d entr%s in the pin list %s not a name - dropped\n",
-               bad, bad == 1 ? "y" : "ies", bad == 1 ? "was" : "were");
+        whm_ltsf("identity: %d entr%s in the pin list %s not a name - dropped\n",
+                 bad, bad == 1 ? "y" : "ies", bad == 1 ? "was" : "were");
     }
     /* THE REVIEW (the owner: "keep them approved; I review"): the list as
        rc9 first finds it - and again whenever it changed while rc9 was not
@@ -453,12 +450,11 @@ static void pins_load(void)
         pmx_give();
     }
     if (review && kept) {
-        whm_lts();
-        printf("identity: %s %d pin%s approved - review %s ('keys'; 'keys "
-               "forget <name>' for any you do not know):\n",
-               was[0] ? "the pin list changed while rc9 was not running:"
-                      : "rc9 keeps the pins this panel had as",
-               kept, kept == 1 ? "" : "s", kept == 1 ? "it" : "them");
+        whm_ltsf("identity: %s %d pin%s approved - review %s ('keys'; 'keys "
+                 "forget <name>' for any you do not know):\n",
+                 was[0] ? "the pin list changed while rc9 was not running:"
+                        : "rc9 keeps the pins this panel had as",
+                 kept, kept == 1 ? "" : "s", kept == 1 ? "it" : "them");
         for (int i = 0; i < kept; i++) {
             char fp[17];
             whm_id_fp(s_pin[i].pk, fp);
@@ -466,11 +462,10 @@ static void pins_load(void)
                    s_pin[i].x ? "" : "  (no exchange key yet)");
         }
     } else {
-        whm_lts();
         char fp[17];
         whm_id_fp(s_pk, fp);
-        printf("identity: %d approved pin%s; this panel is fp %s\n", kept,
-               kept == 1 ? "" : "s", fp);
+        whm_ltsf("identity: %d approved pin%s; this panel is fp %s\n", kept,
+                 kept == 1 ? "" : "s", fp);
     }
 }
 

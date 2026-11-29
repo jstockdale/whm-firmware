@@ -53,6 +53,12 @@ TASKS = [
     ("announce_task",   "main/sync.c",       r'xTaskCreateWithCaps\(announce_task,\s*"whm_sync_tx",\s*(\w+)'),
     # rc9: the anchor's signed 'keys' lines, from a task of their own
     ("keys_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(keys_tx_task,\s*"whm_keys_tx",\s*(\w+)'),
+    # rc12: the main task - IDF's main_task, which calls app_main; app_main
+    # never returns (telemetry every 5 s). Its size is the build's own
+    # config (ESP_TASK_MAIN_STACK). Until rc12 no gate measured it (the
+    # virtual fleet's A15 found the gap; on the bench at rc7 'mem tasks'
+    # showed 2,156 B of its 4,608 left)
+    ("main_task",       "build/config/sdkconfig.h", r'#define CONFIG_ESP_MAIN_TASK_STACK_SIZE (\d+)'),
 ]
 # the httpd task: IDF's server loop up to the handler call (httpd_uri calls
 # uri->handler), then each handler http_svc.c registers

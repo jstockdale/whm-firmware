@@ -1,4 +1,4 @@
-# The virtual fleet (tools/vfleet, 0.74.2-rc11)
+# The virtual fleet (tools/vfleet, 0.74.2-rc11; rc12)
 
 The firmware - `main/*.c` exactly as released, `app_main` and all - built
 for this computer and run as virtual panels: each panel one process, on a
@@ -40,7 +40,7 @@ Everything it writes is under `build/vfleet/`.
 | The firmware | `main/*.c` | the same files, compiled with `-m32 -O2 -ffp-contract=off -fno-strict-aliasing` as the release (plus `--coverage`); `display_hal.cpp` and `whlink_glue.c` (the HUB75 and BLE drivers' glue) are the runtime's |
 | FreeRTOS | ESP-IDF's SMP kernel, 2 cores, 100 Hz | every task a host thread (`rt/vf_rtos.c`): queues, semaphores, mutexes (a give by a task that does not hold it asserts, as `CONFIG_FREERTOS_CHECK_MUTEX_GIVEN_BY_OWNER`), notifications, event groups, ticks on the panel's crystal; priorities and pinning recorded, not enforced - every task can run at once |
 | stdout | newlib's, one per task (IDF gives each task's reent its own; the console's until the task sets another) | the same (`inc/stdio.h`, `rt/vf_rtos.c`): for the firmware's and IDF's sources `stdout` is the running task's, and printf, vprintf, puts, putchar and ESP_LOG write to it - so the display task's deferred console and a fleet line's captured answer take only their own task's output, as on the device (glibc's one `stdout` would take every task's). The build refuses a firmware object that reaches the process's stdout |
-| Stacks | the size each task asks for | the host's (512 KB each); `mem tasks` reports the deepest the task's frames went on this computer against what it asked for. Not the device's figure: i386 GCC inlines differently and glibc's printf is not newlib's - the main task's `whm_id_init` is a 2,236 B frame here, 240 B on the ESP32-S3, so `main` always reads 0 B left here (the bench's A15 warns; on the board it had 2,156 B left at rc7, and the method of tools/gates/stackcheck.py puts its worst case at 3,024 B of 4,608). Where both were read, the other tasks went 300-700 B deeper here than on the board at rc7 (whm_ui, whm_repl, whm_tsf, nvs_broker - different workloads: a long bench session there, minutes here) |
+| Stacks | the size each task asks for | the host's (512 KB each); `mem tasks` reports the deepest the task's frames went on this computer against what it asked for. Not the device's figure: i386 GCC inlines differently and glibc's printf is not newlib's - the main task's `whm_id_init` is a 2,236 B frame here, 240 B on the ESP32-S3, so `main` always reads 0 B left here (the bench's A15 warns; on the board it had 2,156 B left at rc7, and the method of tools/gates/stackcheck.py puts its worst case at 3,072 B of 4,608 - main_task through app_main, a release gate since rc12). Where both were read, the other tasks went 300-700 B deeper here than on the board at rc7 (whm_ui, whm_repl, whm_tsf, nvs_broker - different workloads: a long bench session there, minutes here) |
 | Heap | internal RAM + 16 MB PSRAM | a model (`rt/vf_heap.c`): two pools sized to what the bench's boards print at `app_main` (276 KB internal, 16242 KB PSRAM); every allocation charged where IDF would take it (malloc under 8 KB internal, larger PSRAM, the 64 KB reserve kept), and what runs on the device but not here (Wi-Fi and lwIP, the HUB75 and I2S DMA, mDNS) charged once where it starts; no fragmentation; an overdraft is logged, never refused. `kill -USR1` a panel: who holds what (by call site), and every NVS key's reads and writes |
 | NVS | the `nvs` partition | `nvs.txt` in the panel's folder, IDF 5.5's semantics (typed entries - a get as another type is `ESP_ERR_NVS_TYPE_MISMATCH`, a set of another type replaces; 15-character keys; a read-only open of a namespace never written is `NOT_FOUND`; strings and blobs answer their length; 5 pages of 126 entries); every set reaches the file before it returns, as IDF's does. Faults on demand: `VFLEET_NVS_FAIL=whm/ntp_en:1` fails the next read of that key with an error other than "no such key" (as a broker timeout or a flash error would), and says so on stderr |
 | Wi-Fi | a station on the home AP | a network namespace per panel: its own 127.0.0.1, `wlan0` on the fleet's bridge (10.77.0.11, .12, .13; the bench computer .2); `esp_wifi` posts IDF's events (start, connected, got IP - and a beacon timeout when the link's carrier goes, `Panel.link(False)` in vfleet.py); broadcasts reach every panel and the bench, the sender too, as on the air. The radio's own tasks (wifi, tiT) and IDLE are not modelled; the runtime's tasks (`vf_...`) are left out of `mem tasks` |
@@ -83,22 +83,27 @@ Found by it already:
   frame (`ntp_en`: 1,093 reads in one smoke run, 14 seconds on the
   screens) - fixed in rc11, where no key is read more than 5 times in the
   same run.
-- After a power-up the anchor is whichever panel's election timer runs out
-  first, and the timer (3-6 s) is hashed from the name, not the `sync
-  prio`: powered up together, Three is the anchor in every run here (its
-  name hashes to a 4.6 s wait, One's to 5.8 s), though One was made the
-  anchor with `sync anchor` (prio 200). A member never takes
-  over a live anchor, whatever its prio - only an anchor steps down for a
-  better one (sync.c's `election_tick`; its comment says a better unit
-  returning takes over). The bench claims One itself (A03). Reported in
-  0.74.2-rc11, not changed.
-- A timestamped console line is two writes (`whm_lts()`, then the line):
-  another task's line can land between them. On One, a member's fleet
-  result (the receive task) and One's own `status brief` (the fleet
-  task) met once in four bench runs - `[ts] brief: ...` and `[Two]
-  ... ` without its time - and the bench, reading `^brief:`, failed D27.
-  Both tasks write the console's one FILE on the device too. Reported in
-  0.74.2-rc11, not changed.
+- After a power-up the anchor was whichever panel's election timer ran
+  out first, and the timer (3-6 s) was hashed from the name, not the
+  `sync prio`: powered up together, Three was the anchor in every run here
+  (its name hashed to a 4.6 s wait, One's to 5.8 s), though One was made
+  the anchor with `sync anchor` (prio 200). A member never took over a
+  live anchor, whatever its prio - only an anchor stepped down for a
+  better one (sync.c's comment said a better unit returning takes over;
+  no path did). The bench claimed One itself (A03). Found in rc11; fixed
+  in rc12: the wait falls 20 ms a step of prio, and a member above the
+  anchor's prio, holding the fleet key, takes over after a hold
+  (tools/video's elect-prio and prio-* scenarios; the provisioning here
+  still runs `sync anchor` on One, as README's 'A new panel' does).
+- A timestamped console line was two writes (`whm_lts()`, then the
+  line): another task's line could land between them. On One, a member's
+  fleet result (the receive task) and One's own `status brief` (the fleet
+  task) met once in four bench runs - `[ts] brief: ...` and `[Two] ... `
+  without its time - and the bench, reading `^brief:`, failed D27. Both
+  tasks write the console's one FILE on the device too. Found in rc11;
+  fixed in rc12: the stamp and the line are written holding the stream
+  (`whm_ltsf`; `whm_lts_begin`/`_end` for a line in pieces), gated by
+  tools/gates/lts_check.py and lts_test.sh.
 
 The provisioning is README's 'A new panel', typed at each console as a
 person would: `name`, `tz`, `wifi join`, `sync auto`, `wander <i> 3`; then

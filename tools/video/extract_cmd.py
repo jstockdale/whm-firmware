@@ -8,6 +8,7 @@ whatever the tree under test says these verbs do is what runs.
   static int cmd_http(...)     -> int hv_cmd_http(...)      (0.74.2; else a stub)
   static int cmd_keys(...)     -> int hv_cmd_keys(...)      (rc9 runs it; else a stub)
   static int cmd_secure(...)   -> int hv_cmd_secure(...)    (rc9 runs it; else a stub)
+  static int cmd_sync(...)     -> int hv_cmd_sync(...)      (rc12 runs it; else a stub)
   the static helpers they call (line_add_arg, keys_cb, keys_own_name,
   keys_tell), kept static, where the tree has them
 
@@ -53,7 +54,7 @@ for name, ret in (("line_add_arg", "bool"), ("keys_cb", "void"),
         print(sig.rstrip())
         print(body)
 for name, required in (("media", True), ("fleet", True), ("http", False),
-                       ("keys", False), ("secure", False)):
+                       ("keys", False), ("secure", False), ("sync", False)):
     sig, body = grab("cmd_" + name, "int", required)
     print("int hv_cmd_%s(int argc, char **argv)" % name)
     if body:

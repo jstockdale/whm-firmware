@@ -30,6 +30,7 @@
 
 #include <string.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <ctype.h>
 #include <time.h>
@@ -105,13 +106,45 @@ static void tame(char *s)
 
 
 #include <sys/time.h>
-void whm_lts(void)
+/* A TIMESTAMPED LINE IS ONE WRITE (0.74.2-rc12). Until rc11 whm_lts()
+   printed the stamp and the caller printed the line after it: two writes,
+   and another task's line could land between them - '[ts] brief: ...' on
+   One, then '[Two] status brief -> ...' without its time (the virtual
+   fleet's bench run, D27). Now the stamp and the line are written with
+   this task's stdout held (flockfile: newlib's recursive FILE lock, IDF's
+   own logger does the same), so another task's printf to it waits for the
+   whole line. whm_ltsf: a line in one call. whm_lts_begin/_end: a line
+   written in pieces - nothing between them may wait on another task. */
+static void lts_stamp(FILE *f)
 {
     struct timeval tv; struct tm lt;
     gettimeofday(&tv, NULL);
     localtime_r(&tv.tv_sec, &lt);
-    printf("[%02d:%02d:%02d.%03ld] ", lt.tm_hour, lt.tm_min,
-           lt.tm_sec, (long)(tv.tv_usec / 1000));
+    fprintf(f, "[%02d:%02d:%02d.%03ld] ", lt.tm_hour, lt.tm_min,
+            lt.tm_sec, (long)(tv.tv_usec / 1000));
+}
+
+void whm_ltsf(const char *fmt, ...)
+{
+    FILE *f = stdout;
+    va_list ap;
+    flockfile(f);
+    lts_stamp(f);
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    funlockfile(f);
+}
+
+void whm_lts_begin(void)
+{
+    flockfile(stdout);
+    lts_stamp(stdout);
+}
+
+void whm_lts_end(void)
+{
+    funlockfile(stdout);
 }
 
 static const char *TAG = "whm_sync";
@@ -355,8 +388,8 @@ esp_err_t whm_sync_rekey(const char *why)
     kf_set(nk);
     crypto_wipe(nk, 32);
     s_wrap_now = true;
-    whm_lts(); printf("SEAL: fleet key replaced (%s) - wrapped to the approved "
-                      "panels at once; the http token changes with it\n", why);
+    whm_ltsf("SEAL: fleet key replaced (%s) - wrapped to the approved "
+             "panels at once; the http token changes with it\n", why);
     return ESP_OK;
 }
 /* STRICT ONCE KEYED (0.74.2-rc9; the owner: "we absolutely should not let
@@ -408,10 +441,11 @@ static void seal_say(int kind, const char *fmt, const char *what)
     int64_t now = esp_timer_get_time();
     if (last[kind] && now - last[kind] < 10000000LL) { held[kind]++; return; }
     last[kind] = now;
-    whm_lts();
+    whm_lts_begin();
     printf(fmt, what);
     if (held[kind]) printf(" (+%lu more in the last 10 s)", (unsigned long)held[kind]);
     printf("\n");
+    whm_lts_end();
     held[kind] = 0;
 }
 
@@ -427,10 +461,9 @@ static bool seal_rx(const uint8_t *b, int n, int base,
             return false;
         }
         if ((s_seal_grace_warns++ % 64) == 0) {
-            whm_lts();
-            printf("SEAL: unsealed %s honored (%s)\n", what,
-                   s_sec_mode == 2 ? "'secure strict off'"
-                                   : "no fleet key here yet");
+            whm_ltsf("SEAL: unsealed %s honored (%s)\n", what,
+                     s_sec_mode == 2 ? "'secure strict off'"
+                                     : "no fleet key here yet");
         }
         return true;
     }
@@ -603,6 +636,13 @@ bool whm_sync_is_conductor(void)
     return s_role == WHM_SYNC_CONDUCTOR;
 }
 static char s_peer_name[16] = "";
+/* (rc12) THE PIN, APART. s_peer_name is the panel this one follows (what
+   'sync status' shows), and the election set it to every anchor it took -
+   so claim_rank_gt, reading it as the 'sync follow <name>' pin, ranked the
+   anchor a member had taken above any other claim. s_pin_name is the pin
+   alone: set by 'sync follow <name>' and 'sync join' (and NVS sync_peer at
+   boot), cleared by 'sync anchor', 'sync conduct' and 'sync off' */
+static char s_pin_name[16] = "";
 
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -970,7 +1010,7 @@ static void announce_task(void *arg)
                     esp_fill_random(nk, 32);
                     kf_set(nk);
                     crypto_wipe(nk, 32);
-                    whm_lts(); printf("SEAL: fleet key minted (anchor)\n");
+                    whm_ltsf("SEAL: fleet key minted (anchor)\n");
                 }
                 /* (rc8) THE WRAPS WAIT FOR THE KEY. An anchor that comes to
                    the role with no key has none until its mint hold is over
@@ -1673,14 +1713,14 @@ static void recv_task(void *arg)
             /* THE DOOR GATE that silently ate every v2 cmd for three
                releases - now it counts and confesses instead */
             s_ctr_drop_ver++;
-            whm_lts(); printf("fleet: DROP ver %u pkt type %u (%dB) - mixed "
+            whm_ltsf("fleet: DROP ver %u pkt type %u (%dB) - mixed "
                    "firmware?\n", rbuf[4], rbuf[5], n);
             continue;
         }
         /* version-skew becomes a log line, not a mystery */
         if (rbuf[5] == 3 && n != (int)sizeof(whm_cmd_t) && n != 284) {
             s_ctr_drop_size++;
-            whm_lts(); printf("fleet: DROP bad cmd size %d (want %d) - "
+            whm_ltsf("fleet: DROP bad cmd size %d (want %d) - "
                    "mixed firmware? flash all units\n",
                    n, (int)sizeof(whm_cmd_t));
             continue;
@@ -1789,11 +1829,12 @@ static void recv_task(void *arg)
                 tame(c.from);
                 tame(c.line);
                 if (say_ok(SAY_UNSIGNED, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("fleet: REFUSED an unsigned line from '%s' at %s: "
                            "'%.60s' - every fleet line runs signed (rc9)",
                            c.from, src3, c.line);
                     say_held(held);
+                    whm_lts_end();
                 }
                 continue;
             }
@@ -1806,11 +1847,12 @@ static void recv_task(void *arg)
                 s_ctr_unapproved++;
                 tame(c.from);
                 if (say_ok(SAY_UNAPPROVED, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("fleet: a line from %s (%s) DROPPED - %s is not "
                            "approved here ('keys'; 'keys approve %s <fp>')",
                            c.from, src3, c.from, c.from);
                     say_held(held);
+                    whm_lts_end();
                 }
                 continue;
             }
@@ -1840,20 +1882,22 @@ static void recv_task(void *arg)
             }
             if (!whm_id_verify_budget()) {
                 if (say_ok(SAY_BUSY, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("fleet: a line from %s not checked - more than 10 "
                            "signatures a second (a flood?)", c.from);
                     say_held(held);
+                    whm_lts_end();
                 }
                 continue;
             }
             if (!whm_id_verify(ppk, rbuf, 220, rbuf + 220)) {
                 s_ctr_badsig++;
                 if (say_ok(SAY_BADSIG, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("fleet: BAD SIGNATURE on a line from %s (%s) - "
                            "DROPPED", c.from, src3);
                     say_held(held);
+                    whm_lts_end();
                 }
                 continue;
             }
@@ -1883,7 +1927,7 @@ static void recv_task(void *arg)
             if (rt[ri].max && nn2 >= nw2 - 10000000LL &&
                 nn2 <= nw2 + 10000000LL &&
                 nn2 < rt[ri].max - 30000000LL) {
-                whm_lts(); printf("fleet: %s's clock restarted (a new "
+                whm_ltsf("fleet: %s's clock restarted (a new "
                        "TSF timeline) - its replay window starts "
                        "over\n", c.from);
                 rt[ri].max = 0; rt[ri].w = 0; rt[ri].n = 0;
@@ -1902,9 +1946,10 @@ static void recv_task(void *arg)
                 nn2 < lo) {
                 s_ctr_replay++;
                 if (say_ok(SAY_REPLAY, &held)) {
-                    whm_lts(); printf("fleet: REPLAY/EXPIRED cmd from %s - "
+                    whm_lts_begin(); printf("fleet: REPLAY/EXPIRED cmd from %s - "
                            "DROPPED", c.from);
                     say_held(held);
+                    whm_lts_end();
                 }
                 continue;
             }
@@ -1973,11 +2018,10 @@ static void recv_task(void *arg)
                 if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7e) *p = '?';
             for (char *p = r.line; *p; p++)
                 if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7e) *p = '?';
-            whm_lts();
             if (r.rc)
-                printf("[%s] %s -> rc %d: %s\n", r.from, r.line, (int)r.rc, r.out);
+                whm_ltsf("[%s] %s -> rc %d: %s\n", r.from, r.line, (int)r.rc, r.out);
             else
-                printf("[%s] %s -> %s\n", r.from, r.line, r.out);
+                whm_ltsf("[%s] %s -> %s\n", r.from, r.line, r.out);
             continue;
         }
         if (rbuf[5] == 9 && (n == (int)sizeof(whm_wkb_t) || n == (int)sizeof(whm_wkb_t) + 16)) {
@@ -2117,7 +2161,7 @@ static void recv_task(void *arg)
                 int64_t nw = esp_timer_get_time();
                 if (nw - warn15 > 10000000LL) {
                     warn15 = nw;
-                    whm_lts(); printf("fleet: DROP type-15 %dB, layout %u - "
+                    whm_ltsf("fleet: DROP type-15 %dB, layout %u - "
                            "mixed firmware? flash all units\n", n,
                            n > 6 ? rbuf[6] : 0);
                 }
@@ -2193,8 +2237,9 @@ static void recv_task(void *arg)
             if (!whm_pinx_get(wr.from, axpk)) {
                 uint32_t held;
                 if (say_ok(SAY_WRAP, &held)) {
-                    whm_lts();
-                    if (whm_pin_approved(wr.from))
+                    bool appr = whm_pin_approved(wr.from);   /* not held */
+                    whm_lts_begin();
+                    if (appr)
                         printf("SEAL: a keywrap from %s waits - its exchange "
                                "key comes with its next signed IDENT", wr.from);
                     else
@@ -2202,6 +2247,7 @@ static void recv_task(void *arg)
                                "approved here ('keys'; 'keys approve %s <fp>')",
                                wr.from, wr.from, wr.from);
                     say_held(held);
+                    whm_lts_end();
                 }
                 continue;
             }
@@ -2220,7 +2266,7 @@ static void recv_task(void *arg)
                 crypto_wipe(cur, 32);
                 if (chg) {
                     kf_set(nk);
-                    whm_lts(); printf("SEAL: fleet key %s from %s\n",
+                    whm_ltsf("SEAL: fleet key %s from %s\n",
                            had ? "updated" : "received", wr.from);
                 }
             }
@@ -2250,23 +2296,25 @@ static void recv_task(void *arg)
             switch (r) {
             case WHM_PI_PEND_NEW:
                 if (say_ok(SAY_IDNEW, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("identity: %s fp %s heard%s - not approved here; "
                            "'keys approve %s %s' once that matches 'keys' on "
                            "%s itself", idr.name, fp,
                            sgn ? "" : " (an unsigned rc8 IDENT)", idr.name, fp,
                            idr.name);
                     say_held(held);
+                    whm_lts_end();
                 }
                 break;
             case WHM_PI_PEND_FULL:
                 if (say_ok(SAY_IDNEW, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("identity: %s fp %s heard - not listed: %d "
                            "identities are pending already (a flood?); "
                            "approve it by its whole key ('keys' on %s prints "
                            "it)", idr.name, fp, WHM_PEND_MAX, idr.name);
                     say_held(held);
+                    whm_lts_end();
                 }
                 break;
             case WHM_PI_MISMATCH: {
@@ -2274,63 +2322,65 @@ static void recv_task(void *arg)
                 if (!whm_pin_get(idr.name, pin)) break;
                 whm_id_fp(pin, fpo);
                 if (say_ok(SAY_MISMATCH, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("identity: MISMATCH for %s! approved fp %s, this "
                            "IDENT %s - REJECTED ('keys forget %s' only if you "
                            "re-keyed it on purpose)", idr.name, fpo, fp,
                            idr.name);
                     say_held(held);
+                    whm_lts_end();
                 }
                 break;
             }
             case WHM_PI_XREFUSED:
                 if (say_ok(SAY_XREF, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("identity: an unsigned IDENT for %s carries another "
                            "exchange key - ignored (rc9 takes one only "
                            "signed by %s's own key)", idr.name, idr.name);
                     say_held(held);
+                    whm_lts_end();
                 }
                 break;
             case WHM_PI_PEND_DISPUTED:
                 if (say_ok(SAY_XREF, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("identity: unsigned IDENTs for %s (fp %s) disagree "
                            "on its exchange key - an approval takes none; its "
                            "signed IDENT (rc9) will give it", idr.name, fp);
                     say_held(held);
+                    whm_lts_end();
                 }
                 break;
             case WHM_PI_BADSIG:
                 if (say_ok(SAY_IDBAD, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("identity: a signed IDENT for %s (fp %s) fails its "
                            "signature - ignored", idr.name, fp);
                     say_held(held);
+                    whm_lts_end();
                 }
                 break;
             case WHM_PI_BUSY:
                 if (say_ok(SAY_BUSY, &held)) {
-                    whm_lts();
+                    whm_lts_begin();
                     printf("identity: an IDENT for %s not checked - more than "
                            "10 signatures a second (a flood?)", idr.name);
                     say_held(held);
+                    whm_lts_end();
                 }
                 break;
             case WHM_PI_XLEARNED:
-                whm_lts();
-                printf("identity: %s's exchange key learned (signed IDENT)\n",
-                       idr.name);
+                whm_ltsf("identity: %s's exchange key learned (signed IDENT)\n",
+                         idr.name);
                 break;
             case WHM_PI_XUPDATED:
-                whm_lts();
-                printf("identity: %s's exchange key REPLACED (a signed IDENT "
-                       "from its approved key)\n", idr.name);
+                whm_ltsf("identity: %s's exchange key REPLACED (a signed IDENT "
+                         "from its approved key)\n", idr.name);
                 break;
             case WHM_PI_CONFIRMED:
-                whm_lts();
-                printf("identity: %s's exchange key confirmed (signed IDENT)\n",
-                       idr.name);
+                whm_ltsf("identity: %s's exchange key confirmed (signed IDENT)\n",
+                         idr.name);
                 break;
             default:
                 break;                     /* same, seen, signed, bad name */
@@ -2397,12 +2447,11 @@ static void recv_task(void *arg)
                 if (!warned || nw - warned > 60000000LL) {
                     warned = nw;
                     uint32_t a = ntohl(from.sin_addr.s_addr);
-                    whm_lts();
-                    printf("SEAL: an announce copy from %u.%u.%u.%u fails "
-                           "its tag (another key, or replayed from a new "
-                           "address) - not trusted\n", (unsigned)(a >> 24),
-                           (unsigned)((a >> 16) & 255),
-                           (unsigned)((a >> 8) & 255), (unsigned)(a & 255));
+                    whm_ltsf("SEAL: an announce copy from %u.%u.%u.%u fails "
+                             "its tag (another key, or replayed from a new "
+                             "address) - not trusted\n", (unsigned)(a >> 24),
+                             (unsigned)((a >> 16) & 255),
+                             (unsigned)((a >> 8) & 255), (unsigned)(a & 255));
                 }
                 continue;
             }
@@ -2420,26 +2469,25 @@ static void recv_task(void *arg)
                 s_ann_stale++;
                 if (!said || nw - said > 60000000LL) {
                     said = nw;
-                    whm_lts();
                     /* (rc8, M-7) with what it was judged on */
                     if (aw.why == 1)
-                        printf("SEAL: a stale or repeated announce copy from "
-                               "'%.16s' - not used: no shared clock (its TSF "
-                               "%lld, ours %lld) (%lu so far)\n", vp.name,
-                               (long long)aw.tsf, (long long)aw.now,
-                               (unsigned long)s_ann_stale);
+                        whm_ltsf("SEAL: a stale or repeated announce copy from "
+                                 "'%.16s' - not used: no shared clock (its TSF "
+                                 "%lld, ours %lld) (%lu so far)\n", vp.name,
+                                 (long long)aw.tsf, (long long)aw.now,
+                                 (unsigned long)s_ann_stale);
                     else if (aw.why == 2)
-                        printf("SEAL: a stale or repeated announce copy from "
-                               "'%.16s' - not used: its TSF is %+lld ms from "
-                               "ours (2 s at most) (%lu so far)\n", vp.name,
-                               (long long)((aw.tsf - aw.now) / 1000),
-                               (unsigned long)s_ann_stale);
+                        whm_ltsf("SEAL: a stale or repeated announce copy from "
+                                 "'%.16s' - not used: its TSF is %+lld ms from "
+                                 "ours (2 s at most) (%lu so far)\n", vp.name,
+                                 (long long)((aw.tsf - aw.now) / 1000),
+                                 (unsigned long)s_ann_stale);
                     else
-                        printf("SEAL: a stale or repeated announce copy from "
-                               "'%.16s' - not used: its TSF %lld is not after "
-                               "the last copy's %lld (%lu so far)\n", vp.name,
-                               (long long)aw.tsf, (long long)aw.last,
-                               (unsigned long)s_ann_stale);
+                        whm_ltsf("SEAL: a stale or repeated announce copy from "
+                                 "'%.16s' - not used: its TSF %lld is not after "
+                                 "the last copy's %lld (%lu so far)\n", vp.name,
+                                 (long long)aw.tsf, (long long)aw.last,
+                                 (unsigned long)s_ann_stale);
                 }
                 continue;
             }
@@ -2471,20 +2519,36 @@ static void recv_task(void *arg)
  *  - claim = a fresh announce with role==CONDUCTOR; rank = (prio, name),
  *    name lexical as the deterministic tiebreak; a `sync follow <name>`
  *    pin outranks everything while that name is alive.
- *  - no fresh claim for a jittered 3-6s (hashed from our name so units
- *    don't stampede) and prio>0 -> self-promote.
+ *  - no fresh claim for a while on the network and prio>0 -> self-promote:
+ *    (rc12) 3 s, then 20 ms for each step of prio below 255, then up to
+ *    2 s hashed from our name (equal prios don't stampede): 'sync anchor's
+ *    200 waits 4.1-6.1 s, the default 100 6.1-8.1 s - a prio 100 steps
+ *    higher always claims first. Until rc11 the wait was 3-6 s from the
+ *    name alone, so a fleet powered up together took the anchor its names
+ *    hashed to (Three, before One's 200).
  *  - claiming and a strictly better claim stays fresh -> step down.
- *  - preemption: a better unit returning takes over via the same rule;
- *    its claim must survive the freshness window, which is the hold-down.
+ *  - (rc12) A HIGHER PRIO TAKES OVER. A member whose prio is strictly
+ *    above the live anchor's, holding the fleet key (so the claim it
+ *    weighs is verified, and it brings the fleet's own key: no mint, no
+ *    split), on the network, not pinned to that anchor, claims once that
+ *    has held PREEMPT_HOLD_US (+ the same 20 ms a step) - and the anchor
+ *    steps down by the rule above. Until rc11 nothing did this (this
+ *    comment said a better unit returning takes over; no path did): a
+ *    member never claimed while any anchor was live. Equal prios keep the
+ *    anchor they have.
  * SoftAP mode (SM_SOFTAP) never elects: the conductor IS the radio. */
 
 #define CLAIM_FRESH_US   8000000LL
+#define PREEMPT_HOLD_US 10000000LL       /* the anchor's claim stood longer
+                                            than the freshness window */
+static int64_t s_outrank_since;          /* when this member began to
+                                            outrank the live anchor, 0 none */
 static bool claim_rank_gt(uint8_t ap, const char *an,
                           uint8_t bp, const char *bn)
 {
-    if (s_peer_name[0]) {                 /* pin outranks while alive */
-        bool a_pin = strncmp(an, s_peer_name, 16) == 0;
-        bool b_pin = strncmp(bn, s_peer_name, 16) == 0;
+    if (s_pin_name[0]) {                  /* pin outranks while alive */
+        bool a_pin = strncmp(an, s_pin_name, 16) == 0;
+        bool b_pin = strncmp(bn, s_pin_name, 16) == 0;
         if (a_pin != b_pin) return a_pin;
     }
     if (ap != bp) return ap > bp;
@@ -2562,7 +2626,7 @@ static void election_tick(void)
                the key it has: the anchor's wrap replaces it if it differs
                (the wrap from the anchor always wins, compared first). */
             if (kf_have()) {
-                whm_lts(); printf("SEAL: stepping down - keeping the fleet key "
+                whm_ltsf("SEAL: stepping down - keeping the fleet key "
                        "until %s's keywrap (it replaces it if different)\n", bn);
             }
         }
@@ -2579,15 +2643,38 @@ static void election_tick(void)
                                         heard; keeps "heard Xs
                                         ago" honest for members */
         s_promote_at = 0;
+        /* (rc12) a higher prio takes over (above) */
+        bool pinned = s_pin_name[0] && strncmp(s_pin_name, bn, 16) == 0;
+        if (s_prio > bp && net && kf_have() && !pinned) {
+            int64_t hold = PREEMPT_HOLD_US + (int64_t)(255 - s_prio) * 20000LL;
+            if (!s_outrank_since) {
+                s_outrank_since = now;
+                ESP_LOGI(TAG, "prio %u above anchor '%s' (%u) - taking over "
+                         "after %lld.%lld s if it holds", (unsigned)s_prio, bn,
+                         (unsigned)bp, (long long)(hold / 1000000),
+                         (long long)(hold / 100000 % 10));
+            } else if (now - s_outrank_since >= hold) {
+                s_outrank_since = 0;
+                s_role = WHM_SYNC_CONDUCTOR;
+                strlcpy(s_anchor_name, me, sizeof(s_anchor_name));
+                mdns_role_update();
+                ESP_LOGI(TAG, "taking over from '%s': prio %u above its %u",
+                         bn, (unsigned)s_prio, (unsigned)bp);
+            }
+        } else {
+            s_outrank_since = 0;
+        }
         return;
     }
     /* no live anchor */
+    s_outrank_since = 0;
     if (s_prio == 0) return;               /* follower-only */
     /* (rc7) THE ELECTION WAITS FOR THE NETWORK. A panel that booted before
        its Wi-Fi was up heard no one, made itself anchor and minted a fleet
        key, then outranked the anchor it found (the rc6 bench: One, 8 s
        after a flash, before Wi-Fi - then seconds of BAD TAG). The count-
-       down runs only on the network, so a panel listens there 3-6 s first.
+       down runs only on the network, so a panel listens there 3 s first
+       (and more: rc12's wait above).
        Off it, a panel that has been on it waits (a router reboot elects no
        one); one never on it elects after 60 s, as a panel on its own. */
     if (!net && (s_net_seen || now < ELECT_NET_WAIT_US)) {
@@ -2599,7 +2686,8 @@ static void election_tick(void)
     if (!s_promote_at) {
         uint32_t h = 5381;
         for (const char *p = me; *p; p++) h = h * 33 + (uint8_t)*p;
-        s_promote_at = now + 3000000LL + (int64_t)(h % 3000) * 1000LL;
+        s_promote_at = now + 3000000LL + (int64_t)(255 - s_prio) * 20000LL
+                       + (int64_t)(h % 2000) * 1000LL;      /* (rc12) */
         ESP_LOGI(TAG, "no anchor heard - election in %lldms",
                  (long long)((s_promote_at - now) / 1000));
         return;
@@ -2644,6 +2732,7 @@ esp_err_t whm_sync_init(void)
     if (r <= WHM_SYNC_MEMBER) s_role = (whm_sync_role_t)r;
     if (s_smode == SM_AUTO) s_role = WHM_SYNC_MEMBER;  /* re-elect fresh */
     whm_settings_get_str("sync_peer", s_peer_name, sizeof(s_peer_name));
+    strlcpy(s_pin_name, s_peer_name, sizeof(s_pin_name));   /* (rc12) */
 
     if (mdns_init() == ESP_OK) {
         char nm[16];
@@ -2689,7 +2778,7 @@ esp_err_t whm_sync_init(void)
     if (xTaskCreate(fleet_exec_task, "fleet_exec", 4608, NULL, 4,
                     &s_fexec_task)
         != pdPASS) {
-        whm_lts(); printf("fleet: exec task FAILED to start (internal=%u free) - "
+        whm_ltsf("fleet: exec task FAILED to start (internal=%u free) - "
                "commands would queue forever\n",
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     } else {
@@ -2762,6 +2851,7 @@ esp_err_t whm_sync_anchor(void)
     whm_settings_set_u8("sync_role", (uint8_t)WHM_SYNC_MEMBER);
     whm_settings_erase("sync_peer");
     s_peer_name[0] = 0;
+    s_pin_name[0] = 0;
     strlcpy(s_anchor_name, "", sizeof(s_anchor_name));
     mdns_role_update();
     ESP_LOGI(TAG, "anchoring (prio %u) on current network (wifi "
@@ -2780,6 +2870,7 @@ esp_err_t whm_sync_follow(const char *conductor_name)
     if (conductor_name && conductor_name[0]) {
         whm_settings_set_str("sync_peer", conductor_name);
         strlcpy(s_peer_name, conductor_name, sizeof(s_peer_name));
+        strlcpy(s_pin_name, conductor_name, sizeof(s_pin_name));
     }
     s_wall_applied = false;
     mdns_role_update();
@@ -2818,6 +2909,7 @@ esp_err_t whm_sync_conduct(void)
     whm_settings_set_u8("sync_role", (uint8_t)s_role);
     whm_settings_erase("sync_peer");
     s_peer_name[0] = 0;
+    s_pin_name[0] = 0;
     mdns_role_update();
     ESP_LOGI(TAG, "conducting: SSID %s, announcing on udp/%d",
              whm_wifi_ssid(), WHM_SYNC_PORT);
@@ -2835,6 +2927,7 @@ esp_err_t whm_sync_join(const char *conductor_name)
     whm_settings_set_u8("sync_role", (uint8_t)s_role);
     whm_settings_set_str("sync_peer", conductor_name);
     strlcpy(s_peer_name, conductor_name, sizeof(s_peer_name));
+    strlcpy(s_pin_name, conductor_name, sizeof(s_pin_name));
     s_wall_applied = false;
     mdns_role_update();
     ESP_LOGI(TAG, "joining flock of '%s'", conductor_name);
@@ -2848,6 +2941,7 @@ esp_err_t whm_sync_off(void)
     whm_settings_set_u8("sync_mode", 0);
     whm_settings_set_u8("sync_role", 0);
     whm_settings_erase("sync_peer");
+    s_pin_name[0] = 0;                     /* (rc12) its pin, gone with it */
     mdns_role_update();
     ESP_LOGI(TAG, "sync role cleared (wifi left as-is)");
     return ESP_OK;
@@ -2974,8 +3068,8 @@ static void defer_line(const char *line, int64_t at, const char *origin,
            'queued'), and a line from another panel tells its sender, who
            would otherwise wait for a result line that never comes */
         s_ctr_drop_full++;
-        whm_lts(); printf("fleet: DROPPED '%s' - %d lines were already "
-                          "waiting to run here\n", line, FQ_N);
+        whm_ltsf("fleet: DROPPED '%s' - %d lines were already "
+                 "waiting to run here\n", line, FQ_N);
         char me[17] = "";
         my_name(me, sizeof(me));
         if (origin && origin[0] && strncmp(origin, me, 16)) {
@@ -2989,9 +3083,9 @@ static void defer_line(const char *line, int64_t at, const char *origin,
     {
         int rem = (int)((at - now) / 1000);
         if (rem >= 0) {
-            whm_lts(); printf("fleet: queued '%s' (T-%dms)\n", line, rem);
+            whm_ltsf("fleet: queued '%s' (T-%dms)\n", line, rem);
         } else {
-            whm_lts(); printf("fleet: queued '%s' (late %dms at rx - running "
+            whm_ltsf("fleet: queued '%s' (late %dms at rx - running "
                    "now)\n", line, -rem);
         }
     }
@@ -3054,7 +3148,7 @@ static fres_cap_t *s_fres_cap;          /* the line running now (exec task) */
 static char s_fres_line[160];
 static uint32_t s_fres_seq;
 /* (rc7) the length of a log line's own time stamp, '[hh:mm:ss.mmm] '
-   (whm_lts), at the start of s[0..n) - 0 if it has none: it is not part of
+   (lts_stamp), at the start of s[0..n) - 0 if it has none: it is not part of
    the answer, the sender stamps its own */
 static size_t lts_len(const char *s, size_t n)
 {
@@ -3199,11 +3293,11 @@ static void fleet_exec_task(void *arg)
             bool refused = !s_exec_sig;
             if (refused) {
                 s_ctr_refused++;
-                whm_lts(); printf("fleet: REFUSED '%s' from %s - not "
+                whm_ltsf("fleet: REFUSED '%s' from %s - not "
                        "signed\n", fl, s_exec_origin[0] ? s_exec_origin : "?");
             } else {
                 s_ctr_cmd_exec++;
-                whm_lts(); printf("fleet: exec '%s' (%+dms vs deadline)\n",
+                whm_ltsf("fleet: exec '%s' (%+dms vs deadline)\n",
                        fl, (int)((nw - s_fq_last_at) / 1000));
             }
             int frc = refused ? WHM_FRES_REFUSED : 0;
@@ -3308,9 +3402,8 @@ static bool pop_due_ex(char *out, size_t olen, char *origin,
     }
     portEXIT_CRITICAL(&s_fq_mux);
     for (int k = 0; k < nlost; k++) {          /* every one, said so */
-        whm_lts();
-        printf("fleet: dropped '%s' - its deadline was set on a clock this "
-               "unit no longer has (TSF restarted)\n", lost[k]);
+        whm_ltsf("fleet: dropped '%s' - its deadline was set on a clock this "
+                 "unit no longer has (TSF restarted)\n", lost[k]);
     }
     return got;
 }
@@ -3841,13 +3934,12 @@ static esp_err_t fleet_send(const char *target, const char *line, bool self)
         if (n == (int)sizeof(u.sc)) {
             sent++;
         } else {
-            whm_lts();
-            printf("fleet: tx shot %d FAILED (%d/%d, errno %d)\n",
-                   shot + 1, n, (int)sizeof(u.sc), errno);
+            whm_ltsf("fleet: tx shot %d FAILED (%d/%d, errno %d)\n",
+                     shot + 1, n, (int)sizeof(u.sc), errno);
         }
     }
     if (sent || nu3) {
-        whm_lts(); printf("fleet: tx %dB cmd v3 SIGNED -> %d of %d peer%s by "
+        whm_ltsf("fleet: tx %dB cmd v3 SIGNED -> %d of %d peer%s by "
                "unicast + broadcast:7777 x%d\n", (int)sizeof(u.sc), nu3, np3,
                np3 == 1 ? "" : "s", sent);
         return ESP_OK;
@@ -3867,17 +3959,15 @@ static esp_err_t fleet_send(const char *target, const char *line, bool self)
 esp_err_t whm_sync_tunnel_line(const char *target, const char *line)
 {
     if (!line || !tunnel_line_ok(line)) {
-        whm_lts();
-        printf("whlink: the watch's fleet line '%.60s' refused - over the "
-               "tunnel it may change what is shown or played, or read (its "
-               "CONSOLE messages run any verb on this panel)\n",
-               line ? line : "");
+        whm_ltsf("whlink: the watch's fleet line '%.60s' refused - over the "
+                 "tunnel it may change what is shown or played, or read (its "
+                 "CONSOLE messages run any verb on this panel)\n",
+                 line ? line : "");
         return ESP_ERR_NOT_ALLOWED;
     }
     s_ctr_tunnel++;
-    whm_lts();
-    printf("whlink: the watch's fleet line '%.60s' - signed by this panel "
-           "and sent\n", line);
+    whm_ltsf("whlink: the watch's fleet line '%.60s' - signed by this panel "
+             "and sent\n", line);
     return fleet_send(target, line, true);
 }
 bool whm_sync_tunnel_state(const uint8_t *buf, int len)
@@ -3954,12 +4044,11 @@ static void keys_tx_task(void *arg)
         }
         crypto_wipe(&pi, sizeof(pi));
     }
-    whm_lts();
-    printf("keys: %d of %d signed line%s sent%s%s - a panel takes them only "
-           "from its own anchor, once it has approved this one\n", sent,
-           tried, tried == 1 ? "" : "s", j->verb == 2 ? "" : " to ",
-           j->verb == 2 ? "" : j->verb == 1 ? j->name
-                         : j->to[0] ? j->to : "every panel");
+    whm_ltsf("keys: %d of %d signed line%s sent%s%s - a panel takes them only "
+             "from its own anchor, once it has approved this one\n", sent,
+             tried, tried == 1 ? "" : "s", j->verb == 2 ? "" : " to ",
+             j->verb == 2 ? "" : j->verb == 1 ? j->name
+                           : j->to[0] ? j->to : "every panel");
     heap_caps_free(j);
     vTaskDeleteWithCaps(NULL);
 }
@@ -4149,8 +4238,8 @@ void whm_sync_status_print(void)
            "worst %u.%u ms, %u queued\n", (unsigned)s_txq_sent,
            (unsigned)s_txq_drop, (unsigned)(s_txq_worst_us / 1000),
            (unsigned)(s_txq_worst_us % 1000 / 100), (unsigned)s_txq_n);
-    whm_lts(); printf("fleet:  exec=%u q=%u | drop: ver=%u size=%u dup=%u self=%u "
-                      "full=%u | refused unsigned=%u\n",
+    whm_ltsf("fleet:  exec=%u q=%u | drop: ver=%u size=%u dup=%u self=%u "
+             "full=%u | refused unsigned=%u\n",
            (unsigned)s_ctr_cmd_exec, (unsigned)s_fq_n,
            (unsigned)s_ctr_drop_ver, (unsigned)s_ctr_drop_size,
            (unsigned)s_ctr_drop_dup, (unsigned)s_ctr_drop_self,

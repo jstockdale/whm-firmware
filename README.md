@@ -15,7 +15,7 @@ or Stonehenge, depending on where his panel believes it lives.
 | Area | What ships |
 |---|---|
 | World | Deterministic walker sim (pure f(anchor, step)); flora, birds-in-formation, sun v3, World Wonders; platform hops + style hop-offs |
-| Sync | WiFi TSF shared clock (+-us); elections (prio, higher-name tiebreak); the walker's whole world is one record, pure f(anchor, step, inputs); the owner's WORLD (type 18) every 16 steps is compared byte for byte and adopted on any difference; inputs name their window and step, and a late one re-runs the past into its step (64-step rollback); timing-critical packets go by unicast to every peer with a broadcast net, and the fleet lead follows the measured one-way delay (0.74.2) |
+| Sync | WiFi TSF shared clock (+-us); elections (rc12: the higher prio claims first after a power-up, and a member above the anchor's prio takes over once it holds the fleet key; equal prios keep their anchor; higher-name tiebreak between two claims); the walker's whole world is one record, pure f(anchor, step, inputs); the owner's WORLD (type 18) every 16 steps is compared byte for byte and adopted on any difference; inputs name their window and step, and a late one re-runs the past into its step (64-step rollback); timing-critical packets go by unicast to every peer with a broadcast net, and the fleet lead follows the measured one-way delay (0.74.2) |
 | Ownership | The Baton (grace-until-successor-heard), the Edge Law (closest-panel off-world), the Cold Open (deterministic strip-0 crown at every respawn) |
 | Convergence | Exact: a follower holds the owner's world at the same step or adopts it and re-runs to now (`RESYNC`), whatever the cause - no thresholds, no deltas. Type-9 keyframes carry ownership and diagnostics (the promise court still judges them); every frame is drawn ahead of its 60 Hz grid line and flipped AT it (0.74.2) |
 | Oracle | Type-16 state-hash rungs every 32 steps: canonical-manifest FNV64 strict core + soft tag over seen/visits; divergences confess with step, both hashes and the full manifest |
@@ -80,6 +80,14 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
     status                  # sync, ident (fp/pins/seal), audio servo, heap;
                             # each peer's whole version (rc7: rc10 too)
     sync auto|anchor|prio   # elections; 'sync media <host>' replicates SD
+                            # (rc12) the higher prio is the anchor: it
+                            # claims first after a power-up (its wait 20 ms
+                            # shorter a step), and a member above the live
+                            # anchor's prio, holding the fleet key, takes
+                            # over after 10 s + 20 ms a step below 255
+                            # ('sync anchor' saves 200: 11.1 s); equal
+                            # prios keep the anchor; a 'sync follow' pin
+                            # holds
     sync status             # peers, counters - 'full=' (fleet lines
                             # dropped), 'refused unsigned=' - and the
                             # sender: the display task's packets sent by
@@ -311,15 +319,14 @@ accumulates; that inequality held for eight hours.
 - A fork now heals exactly at the next WORLD (<= 16 steps); a `RESYNC`
   line names the step it adopted. Between a broadcast-only (0.74.1)
   panel and a 0.74.2 one, inputs wait for the AP's DTIM as before.
-- After a power-up the anchor is whichever panel's election timer runs
-  out first (3-6 s on the network, hashed from its name): `sync prio`
-  decides only between two panels that both claim, and a member never
-  takes over a live anchor - `sync anchor` again after a fleet power-up
-  (the bench does, A03). Found on the virtual fleet, 0.74.2-rc11.
-- A timestamped console line is two writes (the time, then the line):
-  another task's line can land between them - `[ts] brief: ...` - and a
-  script reading the console misses it (the bench's D27 failed so once in
-  four virtual runs). Found on the virtual fleet, 0.74.2-rc11.
+- A member's first election tick with the fleet key weighs no claim yet
+  (a keyed panel takes claims from verified copies alone - rc9 - and the
+  anchor's next is up to a second away): it prints `no anchor heard -
+  election in ...` once, then hears the anchor. A log line, not an
+  election (the wait is at least 3 s). Seen in the video harness, rc12.
+- A member without the fleet key (approved by no one yet) never takes
+  over a lower anchor, whatever its prio: it would mint a key of its own
+  and split the fleet. Approve it; it takes over once keyed (rc12).
 
 - wolfSSH first on-device handshake pending (the bundle's own
   [VERIFY-HW] marker) — the API paths meet real silicon at first login.

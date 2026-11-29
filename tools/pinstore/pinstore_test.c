@@ -59,7 +59,14 @@ void esp_fill_random(void *b, size_t n)
 {
     for (size_t i = 0; i < n; i++) ((uint8_t *)b)[i] = (uint8_t)(esp_random() >> 16);
 }
-void whm_lts(void) { printf("[lts] "); }
+void whm_ltsf(const char *fmt, ...)
+{
+    va_list ap;
+    printf("[lts] ");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+}
 
 struct t_sem { pthread_mutex_t m; };
 SemaphoreHandle_t xSemaphoreCreateMutex(void)

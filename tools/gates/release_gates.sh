@@ -255,6 +255,21 @@ g "NO SETTING READ EVERY FRAME (rc11): timesync.c keeps ntp_en and the NTP inter
 g "A VIRTUAL PANEL (rc11): tools/vfleet builds the release's own main/*.c for this computer over a runtime that plays ESP-IDF and the board (FreeRTOS on threads, NVS on a file with IDF's semantics, the glass, the SD card, the clocks, IDF's own HTTP server and console) - one panel from a fresh flash boots through app_main; 'help', status, mem tasks, sysinfo, wifi, sd, tsf and keys answer as on the panel; the home, clock, net and auto screens draw; no NVS key is read more than the clock screen's 3-second refresh allows (rc10: ntp_en 1093 times); 'ntp off|on' and 'ntp interval' change what 'ntp' says; no crash; it powers off clean; then it boots again with NTP off and 45 minutes saved and the first read of each failing (VFLEET_NVS_FAIL): 'ntp' still comes to say disabled and 45 min" \
   'python3 -I tools/vfleet/smoke.py > "$SP/vsmoke11.txt" 2>&1 && grep -q "^vsmoke: PASS" "$SP/vsmoke11.txt"'
 # ---- end 0.74.2-rc11 ------------------------------------------------------
+# ---- 0.74.2-rc12: the higher prio is the anchor; a timestamped line is one
+# write; the main task's stack measured (the owner: "Lets fix the issues we
+# found in rc12 please" - the virtual fleet's findings at rc11). Behavioural
+# - each was run against rc11 (f8daf87) and failed there: video elect-prio
+# (Three the anchor, as on the virtual fleet), elect-prio-late, prio-takeover,
+# prio-relay and prio-netdrop (no member ever took over); lts_test (nbf 2,508
+# lines of 15,000 split, lbf 907 - '[ts] brief: ...', the D27 shape);
+# lts_check (86 two-write calls). prio-equal, prio-pin and prio-keyless pass
+# on rc11 (it never takes over): they guard the takeover against taking too
+# much - planted in rc12, 9 of 9 election faults caught, 8 of 8 lts_check
+g "THE HIGHER PRIO IS THE ANCHOR (rc12; the virtual fleet at rc11: powered up together, Three was the anchor in every run - its name hashed to the shortest wait - though One had been made it with 'sync anchor', prio 200; and no member ever took over a live anchor, whatever its prio): the election's wait falls 20 ms for each step of prio (3 s + 20 ms a step below 255 + up to 2 s from the name); a member whose prio is above the live anchor's, holding the fleet key, on the network and not pinned to it by 'sync follow', claims after 10 s + 20 ms a step below 255, on the fleet's own key, and the anchor steps down; equal prios keep their anchor; the pin is 'sync follow's alone (rc11 read the anchor a member followed as its pin - a taker would step down for the anchor it took over from); behaviour: video elect-prio, elect-prio-late, prio-takeover, prio-relay, prio-netdrop, prio-equal, prio-pin, prio-keyless (the harness console runs the tree's own cmd_sync)" \
+  'grep -q "        if (s_prio > bp && net && kf_have() && !pinned) {" main/sync.c && grep -q "^#define PREEMPT_HOLD_US 10000000LL" main/sync.c && grep -q "        s_promote_at = now + 3000000LL + (int64_t)(255 - s_prio) \* 20000LL" main/sync.c && grep -q "        bool a_pin = strncmp(an, s_pin_name, 16) == 0;" main/sync.c && grep -q "(\"sync\", False)" tools/video/extract_cmd.py && sh tools/video/run_video_harness.sh main elect-prio elect-prio-late prio-takeover prio-relay prio-netdrop prio-equal prio-pin prio-keyless > "$SP/video_elect12.txt" 2>&1'
+g "A TIMESTAMPED LINE IS ONE WRITE (rc12; the virtual fleet's bench at rc11 failed D27 once in four runs: a member's fleet result printed its time, One's own 'status brief' landed after it - '[ts] brief: ...' - and the bench, reading ^brief:, saw none): whm_ltsf writes the stamp and the line holding the task's stdout (flockfile), whm_lts_begin/_end a line in pieces; no whm_lts() is left; every whm_ltsf format ends the line; a begin/end region holds only printf and say_held, ends the line and closes in its block; behaviour: tools/gates/lts_test.sh (the tree's own functions, five threads on one console stream, unbuffered with a yield after every piece and line-buffered: 15,000 lines whole, twice)" \
+  'python3 -I tools/gates/lts_check.py . > "$SP/lts12.txt" 2>&1 && sh tools/gates/lts_test.sh > "$SP/lts12_test.txt" 2>&1 && grep -q "^LTS TESTS: ALL PASS" "$SP/lts12_test.txt"'
+# ---- end 0.74.2-rc12 ------------------------------------------------------
 g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
   'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
 g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; frames and uploads need the write token (0.74.2: the window is gone)" \
@@ -304,6 +319,8 @@ g "MP3 FLEET VOL: one signed line, the broadcast copy sets locally" \
 # behavioural - each run against the code it cures and failed there:
 g "STACK: mp3, DJ and console tasks fit with 1 KB (compiled code)" \
   'python3 -I tools/gates/stackcheck.py > "$SP/stack.txt" 2>&1'
+g "THE MAIN TASK'S STACK (rc12; the virtual fleet's A15 found no gate measured it): IDF's main_task and app_main, which never returns (telemetry every 5 s), fit the build's CONFIG_ESP_MAIN_TASK_STACK_SIZE with 1 KB to spare" \
+  'grep -q "(\"main_task\", " tools/gates/stackcheck.py && grep -q "^PASS  main_task " "$SP/stack.txt"'
 g "LAW 1 on real MP3s (shipped playback path, 48 runs)" \
   'sh tools/modea/run_law1_harness.sh > "$SP/law1.txt" 2>&1'
 g "FAULT SUITE: beacon loss, clock jumps, joins (two real engines)" \

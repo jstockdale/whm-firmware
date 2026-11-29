@@ -42,6 +42,18 @@ From 0.74.2-rc10 (rc11): nothing to do - no new setting, no new key.
 the info screens no longer read the NTP setting from NVS on every
 frame (they asked the settings broker 2 to 9 times a frame).
 
+From 0.74.2-rc11 (rc12): nothing to do - no new setting, no new key.
+After a power-up the panel with the higher `sync prio` is the anchor
+(the one you ran `sync anchor` on saved 200; the others keep 100), so
+`sync anchor` after a fleet power-up is no longer needed. A member
+whose prio is above the live anchor's takes over once it holds the
+fleet key - 11.1 s at 200, plus up to a second - and the anchor steps
+down; so when that panel reboots alone, another holds the anchor until
+it is back and keyed. Flash every panel: an rc11 panel never takes
+over (it still steps down for a higher claim). Timestamped console
+lines are written whole (another task's line can no longer land
+between the time and the text).
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity

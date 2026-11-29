@@ -132,8 +132,21 @@ esp_err_t F(gptimer_set_alarm_action)(gptimer_handle_t t,
 }
 CHECK(gptimer_set_alarm_action);
 uint32_t F(esp_random)(void) { return 0x12345678u; }
-void F(whm_lts)(void) { }
-CHECK(whm_lts);
+/* (rc12) a stamped line: the line, as printf would give it (no stamp) */
+void F(whm_ltsf)(const char *fmt, ...)
+{
+    static char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    hx_log(UNIT, buf);
+}
+CHECK(whm_ltsf);
+void F(whm_lts_begin)(void) { }
+CHECK(whm_lts_begin);
+void F(whm_lts_end)(void) { }
+CHECK(whm_lts_end);
 
 /* ---- console: every line the panel prints goes to the driver -------- */
 int F(printf)(const char *fmt, ...)

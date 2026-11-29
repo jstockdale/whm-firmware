@@ -57,8 +57,6 @@ DECL_AS(whm_ui_screen_set);
 DECL_AS(whm_ui_pattern_set);
 DECL_AS(whm_ui_pattern_off);
 DECL_AS(whm_sync_fleet_send_to);
-DECL_AS(whm_media_sync);
-DECL_AS(whm_sync_anchor);           /* (rc7) the console's "sync anchor" */
 
 /* ---- clocks and tasks ---------------------------------------------- */
 int64_t F(whm_wifi_tsf_now)(void) { return hv_tsf(UNIT); }
@@ -250,6 +248,9 @@ static FILE *out_stream(void)
     if (!F(stdout)) F(stdout) = mine;
     return F(stdout);
 }
+/* (rc12) whm_ltsf (sync.c) holds the panel's stdout itself - flockfile -
+   and may come before any printf has made the stream: made at the start */
+__attribute__((constructor)) static void out_init(void) { (void)out_stream(); }
 int F(printf)(const char *fmt, ...)
 {
     va_list ap;
@@ -888,15 +889,16 @@ void F(whm_mp3_progress)(uint32_t *a, uint32_t *b) { if (a) *a = 0; if (b) *b = 
 CHECK(whm_mp3_progress);
 
 /* ---- the console: esp_console_run for fleet_exec, and the driver's
-        console task. 'media' runs the real cmd_media (extracted from
-        console.c at build time, gen_console.c) ----------------------- */
+        console task. 'media', 'fleet', 'http', 'keys', 'secure' and (rc12)
+        'sync' run the real verbs (extracted from console.c at build time,
+        gen_console.c) ------------------------------------------------- */
 extern int F(hv_cmd_media)(int argc, char **argv);
 extern int F(hv_cmd_fleet)(int argc, char **argv);
 extern int F(hv_cmd_http)(int argc, char **argv);
 extern int F(hv_cmd_keys)(int argc, char **argv);     /* (rc9) the real verbs */
 extern int F(hv_cmd_secure)(int argc, char **argv);
+extern int F(hv_cmd_sync)(int argc, char **argv);   /* (rc12) the real verb */
 extern void F(hv_sync_strict)(int on);
-extern void F(whm_sync_status_print)(void);         /* (rc9) 'sync status' */
 /* ESP-IDF's own splitter (components/console/split_argv.c, compiled in by
    run_video_harness.sh): quotes and escapes split exactly as on a panel */
 size_t hv_split_argv(char *line, char **argv, size_t argv_size);
@@ -917,14 +919,10 @@ static int run_line(const char *line)
     }
     if (!strcmp(argv[0], "keys")) return F(hv_cmd_keys)(argc, argv);
     if (!strcmp(argv[0], "secure")) return F(hv_cmd_secure)(argc, argv);
-    if (!strcmp(argv[0], "sync") && argc > 2 && !strcmp(argv[1], "media"))
-        return F(whm_media_sync)(argv[2]) == ESP_OK ? 0 : 1;
-    if (!strcmp(argv[0], "sync") && argc == 2 && !strcmp(argv[1], "anchor"))
-        return F(whm_sync_anchor)() == ESP_OK ? 0 : 1;      /* (rc7) */
-    if (!strcmp(argv[0], "sync") && argc == 2 && !strcmp(argv[1], "status")) {
-        F(whm_sync_status_print)();          /* (rc9) as cmd_sync does */
-        return 0;
-    }
+    /* (rc12) every 'sync' line runs the tree's own cmd_sync (until rc11
+       'media', 'anchor' and 'status' were wired here by hand, and 'sync
+       prio' / 'sync follow' not at all) */
+    if (!strcmp(argv[0], "sync")) return F(hv_cmd_sync)(argc, argv);
     char m[240];
     snprintf(m, sizeof(m), "(harness console: '%s' not wired)\n", line);
     hv_log(UNIT, m);

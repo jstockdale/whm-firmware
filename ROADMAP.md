@@ -1,6 +1,6 @@
 # WHM roadmap
 
-Status: 0.74.2-rc11 on the walker-0742-wip branch (main holds 0.74.1);
+Status: 0.74.2-rc12 on the walker-0742-wip branch (main holds 0.74.1);
 phase 0 long complete. Originals in docs/. What each release found and
 fixed since 0.73: docs/AUDIT-2026-11-27.md.
 
@@ -18,19 +18,22 @@ fixed since 0.73: docs/AUDIT-2026-11-27.md.
   compiled code (tools/gates/stackcheck.py).
 - 0.74.0: the walker in lockstep on the TSF again; `mp3 fleet vol`.
 - 0.74.1: the video path end to end - live, whmcast, SD files, uploads.
-- 0.74.2 (rc1-rc11; through rc9 benched on the three panels): the
+- 0.74.2 (rc1-rc12; through rc9 benched on the three panels): the
   walker's world as one record (rollback, WORLD, ownership); the draw at
   -O2 and the HUB75 driver's fast paths; fleet OTA that pulls together;
   every fleet line signed, approved pins, the write token, verified
   announces for the election and the clock; the bench run (tools/bench); the screen simulator
   (tools/screens); the music screen as one display; `help` listing every
   word; the virtual fleet (tools/vfleet: the release's firmware on virtual
-  panels, the bench's A-D against them).
+  panels, the bench's A-D against them) and what it found: the higher
+  `sync prio` the anchor after a power-up, and a takeover by a higher prio
+  once keyed (rc12); a timestamped console line written whole (rc12).
 
 Next: the rounds in docs/AUDIT-2026-11-27.md section B that 0.74.2 did not
-close (Round M's robustness items; a full stack audit - the main task is
-not in the stack gate), and the slices 2 and 3 of the virtual fleet
-(music, media and the walker; OTA, SSH, reboots).
+close (Round M's robustness items; a full stack audit - since rc12 the
+main task is in the stack gate, but the gate is an estimate, not a
+bound), and the slices 2 and 3 of the virtual fleet (music, media and
+the walker; OTA, SSH, reboots).
 
 ## Media pipeline status (owner's question, answered in-doc)
 
@@ -215,6 +218,11 @@ Fleet & OTA
 
 ## Bench queue
 
+- rc12's election on the three panels: power them up together - One
+  (prio 200) is the anchor with no `sync anchor` (A03 says nothing to
+  claim); power-cycle One alone - Two or Three holds the anchor, and One
+  takes it back about 12 s after its `fleet key received`, one key, no
+  BAD TAG; console lines whole through a bench run (D27)
 - Matched-fw walker soak: walk stats verdict (ok climbing, snap ~0);
   seam jumps; reverse crossings; 10-min anchor rollover as non-event
 - First full-theater OTA watch (ERASING -> ... -> REBOOTING)

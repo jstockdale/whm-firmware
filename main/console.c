@@ -1790,9 +1790,8 @@ static int cmd_fw(int argc, char **argv)   /* hidden: fireworks test */
     if (strcmp(argv[1], "test") == 0) {
         int fast = argc >= 3 && strcmp(argv[2], "fast") == 0;
         whm_ui_fw_test(1, fast);
-        whm_lts();
-        printf("fw: nightly show armed%s on every panel (chair at 2 s, "
-               "shells from 8 s)\n", fast ? " (10x)" : "");
+        whm_ltsf("fw: nightly show armed%s on every panel (chair at 2 s, "
+                 "shells from 8 s)\n", fast ? " (10x)" : "");
     } else if (strcmp(argv[1], "nye") == 0) {
         int fast = argc >= 3 && strcmp(argv[2], "fast") == 0;
         whm_ui_fw_test(2, fast);
@@ -1994,7 +1993,7 @@ static int cmd_sync(int argc, char **argv)
             printf("usage: sync auto              join elections\n");
             printf("       sync anchor            claim now (prio>=200)\n");
             printf("       sync follow [name]     member; name = pin\n");
-            printf("       sync prio <0-255>      election weight (ties: higher name wins)\n");
+            printf("       sync prio <0-255>      election weight: the higher claims first and takes over\n");
             printf("       sync conduct|join <n>  own-SoftAP flock (no "
                    "elections)\n");
             printf("       sync media <host>      pull tracks from a "

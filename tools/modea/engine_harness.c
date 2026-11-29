@@ -58,7 +58,15 @@ static int hprintf(const char *fmt, ...)
     if (g_verbose) fputs(b, stdout);
     return n;
 }
-static void whm_lts(void) {}
+static void whm_ltsf(const char *fmt, ...)        /* (rc12) */
+{
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    hprintf("%s", b);
+}
 
 /* ---- DAC model --------------------------------------------------- */
 #define DESC  240

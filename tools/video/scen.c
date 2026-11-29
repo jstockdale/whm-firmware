@@ -2241,6 +2241,226 @@ static void s_boot_alone(void)
           "after; %d key%s)", (t_key - t_prom) / 1e6, count(sim_log(0), "key minted"),
           count(sim_log(0), "key minted") == 1 ? "" : "s");
 }
+/* THE HIGHER PRIO IS THE ANCHOR (0.74.2-rc12). The virtual fleet, rc11: One
+   made the anchor with 'sync anchor' (prio 200), the fleet powered up
+   together, and Three was the anchor - its name hashed to the shortest wait
+   (4.6 s; One's 5.8 s) and a member never took over a live anchor. rc12:
+   the wait falls 20 ms for every step of prio, and a member whose prio is
+   above the anchor's, holding the fleet key, takes over after a hold. */
+static int sum_logs(const char *w)
+{
+    int n = 0;
+    for (int u = 0; u < g_nunits; u++) n += count(sim_log(u), w);
+    return n;
+}
+static void s_elect_prio(void)
+{
+    hv_boot_prio[0] = 200;                    /* One, after 'sync anchor' */
+    hv_net_down_until[0] = HV_T0 + 1000000;   /* ... its Wi-Fi a second late */
+    boot(3);
+    int a = conductor();
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n    Three:\n%s\n", sim_log(0), sim_log(2));
+    CHECK(a == 0 && strstr(sim_log(0), "promoted to anchor (prio 200)") &&
+          sum_logs("key minted") == 1 && sum_logs("taking over") == 0,
+          "powered up together, One (prio 200, its Wi-Fi a second late) elects itself first: the "
+          "anchor is %s, %d key minted, %d takeovers", k_names[a], sum_logs("key minted"),
+          sum_logs("taking over"));
+}
+/* ... and when its Wi-Fi is so late that another panel elects first, it
+   takes the anchor back once it holds the fleet key: one key throughout */
+static void s_elect_prio_late(void)
+{
+    hv_boot_prio[0] = 200;
+    hv_net_down_until[0] = HV_T0 + 6000000;   /* One's Wi-Fi 6 s late */
+    boot(3);
+    int first = -1, nokey_end = 0;
+    for (int u = 1; u < 3; u++) if (strstr(sim_log(u), "promoted to anchor")) first = u;
+    for (int k = 0; k < 600 && conductor() != 0; k++) sim_run_for(50000);   /* 30 s */
+    sim_run_for(3000000);                     /* the old anchor's step-down */
+    int nc = 0;
+    for (int u = 0; u < 3; u++) {
+        nokey_end += !U[u].hv_sync_keyed();
+        nc += U[u].hv_sync_role() == 1;
+    }
+    if (getenv("HV_DEBUG")) printf("    One:\n%s\n", sim_log(0));
+    CHECK(first > 0 && !strstr(sim_log(0), "promoted to anchor"), "One's Wi-Fi 6 s late: %s "
+          "elected first (One promoted itself %d times)", first > 0 ? k_names[first] : "no one",
+          count(sim_log(0), "promoted to anchor"));
+    CHECK(conductor() == 0 && strstr(sim_log(0), "taking over from") &&
+          (first < 0 || strstr(sim_log(first), "stepping down")) && nc == 1,
+          "One (prio 200) takes the anchor back once keyed, and %s steps down (the anchor %s, "
+          "%d anchors)", first > 0 ? k_names[first] : "?", k_names[conductor()], nc);
+    CHECK(sum_logs("key minted") == 1 && sum_logs("BAD TAG") == 0 && !nokey_end && all_ready(),
+          "one key, minted once by the first anchor (%d), no BAD TAG (%d), every panel on it "
+          "(%s)", sum_logs("key minted"), sum_logs("BAD TAG"), all_ready() ? "yes" : "NO");
+}
+static void s_prio_takeover(void)
+{
+    boot(3);                                  /* every panel at prio 100 */
+    /* a member's first second with the key has no verified claim to weigh
+       (rc9, B-4: verified copies alone, and the next is up to a tick away) */
+    sim_run_for(2000000);
+    int a = conductor(), m = (a + 1) % 3;
+    uint32_t fp = U[a].hv_sync_key_fp();
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    sim_console(m, "sync prio 200");          /* a member, now above the anchor */
+    int64_t t0 = g_now, t_claim = -1, t_down = -1;
+    int nokey = 0, both = 0;                  /* sampled every 50 ms */
+    for (int k = 0; k < 400; k++) {           /* 20 s */
+        sim_run_for(50000);
+        for (int u = 0; u < 3; u++) nokey += !U[u].hv_sync_keyed();
+        bool mc = U[m].hv_sync_role() == 1, ac = U[a].hv_sync_role() == 1;
+        if (t_claim < 0 && mc) t_claim = g_now;
+        if (t_claim >= 0 && t_down < 0 && !ac) t_down = g_now;
+        both += mc && ac;
+    }
+    if (getenv("HV_DEBUG")) printf("    %s:\n%s\n    %s:\n%s\n", k_names[m], sim_log(m),
+                                   k_names[a], sim_log(a));
+    CHECK(conductor() == m && strstr(sim_log(m), "taking over from") &&
+          strstr(sim_log(a), "stepping down"), "%s given prio 200 takes over from %s (the "
+          "anchor now %s) and %s steps down", k_names[m], k_names[a], k_names[conductor()],
+          k_names[a]);
+    /* the hold starts at its first election tick after the prio (within
+       1 s) and is counted on 1 s ticks: 11.1 s is reached on the 12th */
+    CHECK(t_claim >= t0 + 11100000 && t_claim <= t0 + 13100000, "it claims after its hold - "
+          "10 s, and 20 ms for each of its 55 steps below 255, on 1 s election ticks (at %.1f s)",
+          t_claim < 0 ? -1.0 : (t_claim - t0) / 1e6);
+    CHECK(t_down > t_claim && t_down - t_claim <= 1100000 && both <= 22, "%s steps down at its "
+          "next tick: two anchors for %.2f s (%d samples)", k_names[a],
+          t_down < 0 ? -1.0 : (t_down - t_claim) / 1e6, both);
+    CHECK(sum_logs("key minted") == 0 && sum_logs("BAD TAG") == 0 && nokey == 0 && all_ready() &&
+          U[0].hv_sync_key_fp() == fp, "the fleet's own key throughout: none minted (%d), no BAD "
+          "TAG (%d), every panel keyed (%d samples without), one key, the one it had (%s)",
+          sum_logs("key minted"), sum_logs("BAD TAG"), nokey,
+          U[0].hv_sync_key_fp() == fp && all_ready() ? "yes" : "NO");
+}
+/* ... in turn, and back: Two from One at 200, One from Two at 250, Two
+   from One at 255 - each typed a second later than the last, so the old
+   anchor steps down at a different point of its 5-tick member announce
+   (until that, its claim stands in the others' tables). A taker never
+   steps down for the anchor it followed: (rc12) the pin is 'sync follow's
+   alone, not the anchor followed - which, read as the pin, outranked the
+   taker's own claim. The third panel follows each new anchor. */
+static void s_prio_relay(void)
+{
+    boot(3);
+    sim_run_for(2000000);
+    CHECK(conductor() == 0, "the fleet's anchor at boot: One, booted first (%s)",
+          k_names[conductor()]);
+    static const struct { int u; const char *cmd; } R[] = {
+        { 1, "sync prio 200" }, { 0, "sync prio 250" }, { 1, "sync prio 255" } };
+    for (int r = 0; r < 3; r++) {
+        int old = conductor(), m = R[r].u;
+        sim_run_for(1000000 * (int64_t)(r + 1));
+        for (int u = 0; u < 3; u++) sim_log_clear(u);
+        sim_console(m, R[r].cmd);
+        int64_t t_claim = -1, t_third = -1;
+        int both = 0;
+        for (int k = 0; k < 400; k++) {       /* 20 s */
+            sim_run_for(50000);
+            bool mc = U[m].hv_sync_role() == 1, oc = U[old].hv_sync_role() == 1;
+            if (t_claim < 0 && mc) t_claim = g_now;
+            both += mc && oc;
+            char an[16];
+            U[2].hv_sync_anchor(an);
+            if (t_claim >= 0 && t_third < 0 && !strcmp(an, k_names[m])) t_third = g_now;
+        }
+        if (getenv("HV_DEBUG")) printf("    round %d, %s:\n%s\n", r + 1, k_names[m], sim_log(m));
+        CHECK(conductor() == m && count(sim_log(m), "taking over from") == 1 &&
+              !strstr(sim_log(m), "outranks me") && count(sim_log(old), "outranks me") == 1 &&
+              both <= 22, "'%s' on %s: it takes over from %s and holds the anchor (%d takeover, "
+              "%d step-downs of its own, %s's %d; two anchors %d samples)", R[r].cmd, k_names[m],
+              k_names[old], count(sim_log(m), "taking over from"),
+              count(sim_log(m), "outranks me"), k_names[old], count(sim_log(old), "outranks me"),
+              both);
+        CHECK(t_third >= 0 && t_third - t_claim <= 1100000, "Three follows %s at its next tick "
+              "(%.2f s after the claim)", k_names[m], t_third < 0 ? -1.0 : (t_third - t_claim) / 1e6);
+    }
+    CHECK(sum_logs("key minted") == 0 && sum_logs("BAD TAG") == 0 && all_ready(), "three anchors "
+          "in turn on the fleet's one key (%d minted, %d BAD TAG, one key: %s)",
+          sum_logs("key minted"), sum_logs("BAD TAG"), all_ready() ? "yes" : "NO");
+}
+/* ... and not off the network: a member mid-hold whose Wi-Fi drops makes
+   no claim while off it (the anchor's claim, heard before, is fresh there
+   for up to 8 s more); back on, it holds again and takes over then */
+static void s_prio_netdrop(void)
+{
+    boot(3);
+    sim_run_for(2000000);
+    int a = conductor(), m = (a + 1) % 3;
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    sim_console(m, "sync prio 200");
+    sim_run_for(9000000);                     /* 9 s into its 11.1 s hold */
+    hv_net_down_until[m] = g_now + 20000000;  /* its Wi-Fi gone for 20 s */
+    int64_t back = hv_net_down_until[m], t_take = -1;
+    int off = 0;
+    for (int k = 0; k < 400; k++) {           /* the 20 s off */
+        sim_run_for(50000);
+        off += U[m].hv_sync_role() == 1;
+    }
+    for (int k = 0; k < 400 && t_take < 0; k++) {   /* back on: 20 s */
+        sim_run_for(50000);
+        if (U[m].hv_sync_role() == 1) t_take = g_now;
+    }
+    sim_run_for(3000000);
+    if (getenv("HV_DEBUG")) printf("    %s:\n%s\n", k_names[m], sim_log(m));
+    CHECK(strstr(sim_log(m), "above anchor") && off == 0, "%s (prio 200), its Wi-Fi gone 9 s "
+          "into its hold, makes no claim while off the network (%d samples as anchor)",
+          k_names[m], off);
+    CHECK(t_take >= back + 11100000 && t_take <= back + 15000000 && conductor() == m &&
+          sum_logs("key minted") == 0 && sum_logs("BAD TAG") == 0 && all_ready(),
+          "back on, it holds again and takes over %.1f s later, on the fleet's key (%d minted, "
+          "%d BAD TAG, one key: %s)", t_take < 0 ? -1.0 : (t_take - back) / 1e6,
+          sum_logs("key minted"), sum_logs("BAD TAG"), all_ready() ? "yes" : "NO");
+}
+static void s_prio_equal(void)
+{
+    boot(3);
+    sim_console(0, "sync anchor");            /* One the anchor, at 200 ... */
+    sim_run_for(5000000);
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    sim_console(0, "sync prio 100");          /* ... then at everyone's 100 */
+    sim_run_for(25000000);
+    CHECK(strstr(sim_log(0), "sync prio: 100 (saved)") && conductor() == 0 &&
+          sum_logs("taking over") == 0 && sum_logs("stepping down") == 0 &&
+          sum_logs("above anchor") == 0, "at equal prios the anchor stays: One (100), though "
+          "Two's and Three's names rank above it (the anchor %s; %d takeovers, %d step-downs, %d "
+          "holds begun in 25 s)", k_names[conductor()], sum_logs("taking over"),
+          sum_logs("stepping down"), sum_logs("above anchor"));
+}
+static void s_prio_pin(void)
+{
+    boot(3);
+    sim_console(0, "sync anchor");
+    sim_run_for(5000000);
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    sim_console(0, "sync prio 100");          /* One: the anchor at 100 */
+    sim_console(2, "sync follow One");        /* Three: pinned to One ... */
+    sim_console(2, "sync prio 250");          /* ... and above it */
+    sim_run_for(25000000);
+    CHECK(strstr(sim_log(2), "following 'One'") && strstr(sim_log(2), "sync prio: 250 (saved)") &&
+          conductor() == 0 && !strstr(sim_log(2), "taking over") &&
+          !strstr(sim_log(2), "above anchor"), "'sync follow One' holds: Three at prio 250 "
+          "leaves One (100) the anchor (the anchor %s)", k_names[conductor()]);
+}
+static void s_prio_keyless(void)
+{
+    g_hv_seed_pins = 0;                       /* nobody approved: no wraps */
+    boot_ex(3, false);
+    sim_run_for(15000000);                    /* an anchor, keyed alone */
+    int a = conductor(), m = (a + 1) % 3;
+    int mint0 = sum_logs("key minted");
+    for (int u = 0; u < 3; u++) sim_log_clear(u);
+    sim_console(m, "sync prio 200");
+    sim_run_for(25000000);
+    CHECK(strstr(sim_log(m), "sync prio: 200 (saved)") && !U[m].hv_sync_keyed() &&
+          conductor() == a && !strstr(sim_log(m), "taking over") && sum_logs("key minted") == 0,
+          "a member without the fleet key never takes over (it would mint a key of its own): "
+          "%s (prio 200, no key) leaves %s the anchor (%s; %d minted before, %d since)",
+          k_names[m], k_names[a], k_names[conductor()], mint0, sum_logs("key minted"));
+    g_hv_seed_pins = 1;
+}
+
 /* THE ROUTER REBOOTS (rc7's rule; rc8's test): the whole fleet off the
    network for 90 s. A panel that has been on it holds its election while
    off it - the anchor's claim long stale - so no member makes itself anchor
@@ -3201,6 +3421,14 @@ static const scen_t k_scen[] = {
     { "boot-cross",  "e2e", s_boot_cross, "crossing claims: one steps down before either mints (rc7)" },
     { "fresh-keys",  "e2e", s_fresh_keys, "a fleet booting with no key: no keywrap before the mint (rc8)" },
     { "boot-alone",  "e2e", s_boot_alone, "never on the network: elects after 60 s, not before (rc7 rule, rc8 test)" },
+    { "elect-prio",  "e2e", s_elect_prio, "powered up together, the higher prio is the anchor (rc12)" },
+    { "elect-prio-late", "e2e", s_elect_prio_late, "the higher prio's Wi-Fi late: it takes the anchor back, keyed (rc12)" },
+    { "prio-takeover", "e2e", s_prio_takeover, "a member above the anchor's prio takes over, on the fleet's key (rc12)" },
+    { "prio-relay",  "e2e", s_prio_relay, "takeovers in turn: a taker holds the anchor it took, the third follows (rc12)" },
+    { "prio-netdrop", "e2e", s_prio_netdrop, "a member mid-hold off the network makes no claim; back on, it takes over (rc12)" },
+    { "prio-equal",  "e2e", s_prio_equal, "equal prios keep the anchor they have (rc12)" },
+    { "prio-pin",    "e2e", s_prio_pin,   "a 'sync follow' pin holds against a higher prio (rc12)" },
+    { "prio-keyless", "e2e", s_prio_keyless, "a member without the fleet key never takes over (rc12)" },
     { "router-off",  "e2e", s_router_off, "90 s off the network: no one elects; back on, the same anchor and key (rc8 test)" },
     { "sender",      "e2e", s_sender,     "the display task's packets leave from a sender task (rc7)" },
     { "dropped",     "e2e", s_dropped,    "a full fleet queue drops the line, says so, tells its sender (rc7)" },

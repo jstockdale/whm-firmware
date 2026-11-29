@@ -200,4 +200,11 @@ bool whm_sync_life_edge(uint8_t peer_idx, uint8_t side, uint8_t *out64,
 }
 #endif
 
-void whm_lts(void);   /* UTC wall-clock stamp [HH:MM:SS.mmm] */
+/* a console line stamped with the local wall clock, [HH:MM:SS.mmm], the
+   stamp and the line one write (0.74.2-rc12: this task's stdout held -
+   another task's line cannot land between them) */
+void whm_ltsf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* a stamped line written in pieces: the stamp, then printf... until the
+   line's last piece, then _end - nothing between may wait on a task */
+void whm_lts_begin(void);
+void whm_lts_end(void);

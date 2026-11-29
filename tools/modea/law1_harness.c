@@ -114,7 +114,6 @@ static int64_t esp_timer_get_time(void) { return T; }
 static esp_err_t whm_sync_mab_send(int64_t e, int64_t t, int32_t p) { (void)e; (void)t; (void)p; return ESP_OK; }
 static esp_err_t whm_sync_play_send(uint8_t f, int64_t a, int64_t b, const char *n, const char *s, int k)
 { (void)f; (void)a; (void)b; (void)n; (void)s; (void)k; return ESP_OK; }
-static void whm_lts(void) {}
 static bool g_verbose;
 static int g_catchups;
 static int hprintf(const char *fmt, ...)
@@ -126,6 +125,15 @@ static int hprintf(const char *fmt, ...)
     if (strstr(b, "catching up")) g_catchups++;
     if (g_verbose) fputs(b, stdout);
     return n;
+}
+static void whm_ltsf(const char *fmt, ...)        /* (rc12) */
+{
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    hprintf("%s", b);
 }
 static void dj_tee(const int16_t *pcm, int frames) { (void)pcm; (void)frames; }
 static void art_load(const track_t *t, const char *path) { (void)t; (void)path; }

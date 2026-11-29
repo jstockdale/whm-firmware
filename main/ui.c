@@ -424,7 +424,7 @@ static __attribute__((noinline)) void wp_print(void)   /* [P] */
                  " | naps %lu, wake +%lu us worst, %lu past",
                  (unsigned long)s_un_n, (unsigned long)s_un_late_max,
                  (unsigned long)s_un_over);
-    printf("%s\n", line);
+    whm_ltsf("%s\n", line);                       /* stamped: one write */
     memset(s_wp_sum, 0, sizeof(s_wp_sum));
     memset(s_wp_max, 0, sizeof(s_wp_max));
     memset(s_wp_hist, 0, sizeof(s_wp_hist));
@@ -804,21 +804,20 @@ static void wk_oracle_judge(int i)
             s_or_a8[q] != s_orx[i].a8) continue;
         if (s_or_h[q] == s_orx[i].h) { s_or_ok++; }
         else {
-            whm_lts();
-            printf("walker: ORACLE DIVERGENCE @%lu core "
-                   "%016llx vs %016llx soft %04x vs %04x "
-                   "now{x=%.2f y=%.2f vx=%.2f vy=%.2f "
-                   "spd=%.2f tgt=%.1f st=%d dir=%d sd=%d "
-                   "ph=%d cd=%d fr=%d tm=%d cam=%.2f}\n",
-                   (unsigned long)s_orx[i].step,
-                   (unsigned long long)s_or_h[q],
-                   (unsigned long long)s_orx[i].h,
-                   (unsigned)s_or_hs[q], (unsigned)s_orx[i].hs,
-                   s_wk.x, s_wk.y, s_wk.vx, s_wk.vy, s_wk.spd,
-                   s_wk.tgt, (int)s_wk.st, (int)s_wk.dir,
-                   (int)s_wk.sdir, (int)s_wk.phase,
-                   (int)s_wk.turn_cd, (int)s_wk.fresh,
-                   (int)s_wk.timer, (float)s_cam_acc);
+            whm_ltsf("walker: ORACLE DIVERGENCE @%lu core "
+                     "%016llx vs %016llx soft %04x vs %04x "
+                     "now{x=%.2f y=%.2f vx=%.2f vy=%.2f "
+                     "spd=%.2f tgt=%.1f st=%d dir=%d sd=%d "
+                     "ph=%d cd=%d fr=%d tm=%d cam=%.2f}\n",
+                     (unsigned long)s_orx[i].step,
+                     (unsigned long long)s_or_h[q],
+                     (unsigned long long)s_orx[i].h,
+                     (unsigned)s_or_hs[q], (unsigned)s_orx[i].hs,
+                     s_wk.x, s_wk.y, s_wk.vx, s_wk.vy, s_wk.spd,
+                     s_wk.tgt, (int)s_wk.st, (int)s_wk.dir,
+                     (int)s_wk.sdir, (int)s_wk.phase,
+                     (int)s_wk.turn_cd, (int)s_wk.fresh,
+                     (int)s_wk.timer, (float)s_cam_acc);
         }
         s_orx[i].valid = 0; return;
     }
@@ -1659,9 +1658,8 @@ static void wk_world_judge(uint8_t n)
         int64_t up9 = esp_timer_get_time();
         if (!bad_say || up9 - bad_say > 10000000LL) {
             bad_say = up9;
-            whm_lts();
-            printf("walker: a WORLD packet out of range - refused (%lu so "
-                   "far)\n", (unsigned long)s_wk_wld_bad);
+            whm_ltsf("walker: a WORLD packet out of range - refused (%lu so "
+                     "far)\n", (unsigned long)s_wk_wld_bad);
         }
         return;
     }
@@ -1688,9 +1686,8 @@ static void wk_world_judge(uint8_t n)
     wk_resim(to, n);
     s_wk_resyncs++;
     s_wk_synced = true;
-    whm_lts();
-    printf("walker: RESYNC @%lu - adopted the owner's world (%lu steps "
-           "re-run)\n", (unsigned long)st, (unsigned long)(to - st));
+    whm_ltsf("walker: RESYNC @%lu - adopted the owner's world (%lu steps "
+             "re-run)\n", (unsigned long)st, (unsigned long)(to - st));
 }
 
 /* the owner, after the step loop: its world every 16 steps, and at once
@@ -3563,12 +3560,11 @@ static void wk_show_eval(int64_t ts)
             if (s_wk.st == WK_SIT) { s_wk.st = WK_PACK; s_wk.timer = 8; }
         }
         if (!s_wk_shadowing && !s_wk_replaying) {
-            whm_lts();
-            printf("walker: %s%s @%lu\n",
-                   kind == WKS_NYE ? "the NYE show begins"
-                   : kind ? "the nightly show begins" : "the show is over",
-                   kind && sh.test ? " (test)" : "",
-                   (unsigned long)s_wk_steps);
+            whm_ltsf("walker: %s%s @%lu\n",
+                     kind == WKS_NYE ? "the NYE show begins"
+                     : kind ? "the nightly show begins" : "the show is over",
+                     kind && sh.test ? " (test)" : "",
+                     (unsigned long)s_wk_steps);
         }
         memset(&s_wks, 0, sizeof(s_wks));
         if (kind) {
@@ -4058,7 +4054,7 @@ static void wk_kf_apply(const wk_kfq_t *k)
         if (!was_me && wk_i_own()) {
             s_wko.burst = 2;
             s_wko.ho_to = 0xFF;
-            whm_lts(); printf("walker: adopted - I own strip %u now\n", s_w_idx);
+            whm_ltsf("walker: adopted - I own strip %u now\n", s_w_idx);
         }
     }
     if ((step + 120u < s_wk_steps) ||
@@ -5479,48 +5475,46 @@ static __attribute__((noinline)) void wk_diag_lines(uint32_t want, float cam)
         "BASE","GOFR","FIRB","FIRS","FIRD",
         "GOHM","HAMS","HAMI","HAMD","RIDE" };
     uint8_t sti = s_wk.st < WK_NSTATES ? s_wk.st : 0;
-    whm_lts();
-    printf("[W] step=%lu lag=%ld st=%s own=%u%s "
-           "sx=%+.1f cam=%.1f kf ok=%lu or=%lu snap=%lu "
-           "stale=%lu wm=%lu ms=%lu pr=%d pn=%ld "
-           "tx=%lu rx=%lu draw<=%.1fms flip late=%lu/%.1fms "
-           "lost=%lu%s\n",
-           (unsigned long)s_wk_steps,
-           (long)((int64_t)want - (int64_t)s_wk_steps),
-           stn[sti],
-           (unsigned)s_wko.owner,
-           wk_i_own() ? "/ME" : "",
-           (double)(s_wk.x - cam),
-           (double)cam,
-           (unsigned long)s_wkf_ok,
-           (unsigned long)s_or_ok,
-           (unsigned long)s_wkf_snap,
-           (unsigned long)s_wkf_stale,
-           (unsigned long)s_wk_wm,
-           (unsigned long)s_wk_ms,
-           ({ int pr9 = 0;
-              for (int q9 = 0; q9 < WKF_N; q9++)
-                  if (s_wkf[q9].valid &&
-                      s_wkf[q9].step > s_wk_steps) pr9++;
-              pr9; }),
-           ({ long pn9 = -1;
-              for (int q9 = 0; q9 < WKF_N; q9++)
-                  if (s_wkf[q9].valid &&
-                      s_wkf[q9].step > s_wk_steps) {
-                      long d9 = (long)(s_wkf[q9].step
-                                - s_wk_steps);
-                      if (pn9 < 0 || d9 < pn9) pn9 = d9;
-                  }
-              pn9; }),
-           (unsigned long)s_wk_txn,
-           (unsigned long)s_wk_rxn,
-           (double)s_ln_draw_max / 1000.0,
-           (unsigned long)s_ln_late,
-           (double)s_ln_late_max / 1000.0,
-           (unsigned long)s_ln_lost,
-           s_wk_replaying ? " REPLAY" : "");
+    whm_ltsf("[W] step=%lu lag=%ld st=%s own=%u%s "
+             "sx=%+.1f cam=%.1f kf ok=%lu or=%lu snap=%lu "
+             "stale=%lu wm=%lu ms=%lu pr=%d pn=%ld "
+             "tx=%lu rx=%lu draw<=%.1fms flip late=%lu/%.1fms "
+             "lost=%lu%s\n",
+             (unsigned long)s_wk_steps,
+             (long)((int64_t)want - (int64_t)s_wk_steps),
+             stn[sti],
+             (unsigned)s_wko.owner,
+             wk_i_own() ? "/ME" : "",
+             (double)(s_wk.x - cam),
+             (double)cam,
+             (unsigned long)s_wkf_ok,
+             (unsigned long)s_or_ok,
+             (unsigned long)s_wkf_snap,
+             (unsigned long)s_wkf_stale,
+             (unsigned long)s_wk_wm,
+             (unsigned long)s_wk_ms,
+             ({ int pr9 = 0;
+                for (int q9 = 0; q9 < WKF_N; q9++)
+                    if (s_wkf[q9].valid &&
+                        s_wkf[q9].step > s_wk_steps) pr9++;
+                pr9; }),
+             ({ long pn9 = -1;
+                for (int q9 = 0; q9 < WKF_N; q9++)
+                    if (s_wkf[q9].valid &&
+                        s_wkf[q9].step > s_wk_steps) {
+                        long d9 = (long)(s_wkf[q9].step
+                                  - s_wk_steps);
+                        if (pn9 < 0 || d9 < pn9) pn9 = d9;
+                    }
+                pn9; }),
+             (unsigned long)s_wk_txn,
+             (unsigned long)s_wk_rxn,
+             (double)s_ln_draw_max / 1000.0,
+             (unsigned long)s_ln_late,
+             (double)s_ln_late_max / 1000.0,
+             (unsigned long)s_ln_lost,
+             s_wk_replaying ? " REPLAY" : "");
     s_ln_draw_max = 0;           /* per [W] line */
-    whm_lts();
     wp_print();                          /* [P]: the frame's budget */
 }
 
@@ -5544,12 +5538,11 @@ static void pat_walker(int64_t t)
         if (s_wk_anchor >= 0 && !rollover) {
             /* 0.74.0 (FS-13): this compared WINDOW indices with
                1,000,000 (~19 years of windows) and never fired */
-            whm_lts();
-            printf("walker: RE-ANCHOR %+lld windows (%+.0f s) - the clock "
-                   "moved, the world rebases\n",
-                   (long long)(anchor - s_wk_anchor),
-                   (double)(anchor - s_wk_anchor) *
-                       ((double)WK_ANCHOR_US / 1e6));
+            whm_ltsf("walker: RE-ANCHOR %+lld windows (%+.0f s) - the clock "
+                     "moved, the world rebases\n",
+                     (long long)(anchor - s_wk_anchor),
+                     (double)(anchor - s_wk_anchor) *
+                         ((double)WK_ANCHOR_US / 1e6));
         }
         /* is an owner audible RIGHT NOW? (any authentic keyframe inside
            the seize window - heard even while this unit showed other
@@ -5606,7 +5599,7 @@ static void pat_walker(int64_t t)
             s_wko.owner = 0xFF;
             s_wko.burst = 0;
             s_wk_synced = false;        /* until the owner's WORLD */
-            whm_lts(); printf("walker: re-entry - listening for the owner\n");
+            whm_ltsf("walker: re-entry - listening for the owner\n");
         } else {
             s_wk_synced = true;         /* a turn, or nobody to agree with */
         }
@@ -5742,7 +5735,7 @@ static void pat_walker(int64_t t)
                 s_wko.ho_to = (uint8_t)ns;      /* ...until it claims */
                 s_wko.ho_at = s_wko.own_tsf;
                 s_wko.ho_heard = 0;
-                whm_lts(); printf("walker: handoff -> strip %d\n", ns);
+                whm_ltsf("walker: handoff -> strip %d\n", ns);
             }
         }
         s_wk_steps++;
@@ -5772,9 +5765,8 @@ static void pat_walker(int64_t t)
             s_wko.own_tsf = whm_wifi_tsf_now();
             s_wko.burst = 2;
             s_wko.grace_until = 0;
-            whm_lts();
-            printf("walker: strip %u isn't showing me - keeping the "
-                   "walker\n", (unsigned)gone);
+            whm_ltsf("walker: strip %u isn't showing me - keeping the "
+                     "walker\n", (unsigned)gone);
         }
     }
     if (s_w_n > 1) {
@@ -6223,7 +6215,7 @@ static void pat_walker(int64_t t)
                     static int64_t seize_mute;
                     if (t - seize_mute > 1000000) {
                         seize_mute = t;
-                        whm_lts(); printf("walker: owner silent - seizing "
+                        whm_ltsf("walker: owner silent - seizing "
                                "(strip %u)\n", s_w_idx);
                     }
                 }
@@ -6830,7 +6822,7 @@ bool whm_ui_pattern_set(const char *name)
         /* ENTRY = REPLAY POINT (doctrine 14): a resuming unit and a
            fresh one must rebuild identically. Force respawn + full
            catch-up from the shared anchor on every entry. */
-        whm_lts(); printf("walker: anchor INVALIDATED (site %d)\n", __LINE__);
+        whm_ltsf("walker: anchor INVALIDATED (site %d)\n", __LINE__);
         s_wk_anchor = INT64_MIN;
     }
             return true;

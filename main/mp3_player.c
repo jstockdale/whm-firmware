@@ -502,8 +502,8 @@ static void bf_pump_task(void *arg)
         }
         if (!s_bf.on) break;
         if (whm_audio_spk_open(rate, 2, s_vol) != ESP_OK) {
-            whm_lts(); printf("mode B: speaker busy - not tuning in to %s\n",
-                              s_bf.dj);
+            whm_ltsf("mode B: speaker busy - not tuning in to %s\n",
+                     s_bf.dj);
             s_bf.on = false;              /* never write to, or close, a
                                              speaker this task didn't open */
             break;
@@ -516,8 +516,8 @@ static void bf_pump_task(void *arg)
         s_e.waited = true;
         s_e.servo_at = whm_wifi_tsf_now() + MA_SERVO_AT_US;
         s_due_fn = bf_due;
-        whm_lts(); printf("mode B: locked to %s at %u Hz, playing\n",
-                          s_bf.dj, (unsigned)rate);
+        whm_ltsf("mode B: locked to %s at %u Hz, playing\n",
+                 s_bf.dj, (unsigned)rate);
         while (s_bf.on) {
             uint32_t r2;
             portENTER_CRITICAL(&s_bf_mux);
@@ -525,8 +525,8 @@ static void bf_pump_task(void *arg)
             r2 = s_bf.rate;
             portEXIT_CRITICAL(&s_bf_mux);
             if (r2 != rate) {             /* the DJ's next track: re-lock */
-                whm_lts(); printf("mode B: %s now %u Hz - re-locking\n",
-                                  s_bf.dj, (unsigned)r2);
+                whm_ltsf("mode B: %s now %u Hz - re-locking\n",
+                         s_bf.dj, (unsigned)r2);
                 break;
             }
             int64_t avail = w - s_bf.ridx;
@@ -558,14 +558,14 @@ static void bf_pump_task(void *arg)
             }
             if (s_e.fault) {              /* the engine lost the stream's
                                              clock: end, never spin */
-                whm_lts(); printf("mode B: %s - leaving %s's stream\n",
-                                  s_e.fault, s_bf.dj);
+                whm_ltsf("mode B: %s - leaving %s's stream\n",
+                         s_e.fault, s_bf.dj);
                 s_bf.on = false;
             }
             if (!whm_audio_spk_busy()) {  /* closed under us: never spin a
                                              prio-7 loop on failing writes */
-                whm_lts(); printf("mode B: speaker taken - leaving %s's "
-                                  "stream\n", s_bf.dj);
+                whm_ltsf("mode B: speaker taken - leaving %s's "
+                         "stream\n", s_bf.dj);
                 s_bf.on = false;
             }
         }
@@ -666,14 +666,14 @@ static void bf_preempt(void)
     for (int i = 0; s_bf.pump_live && i < 100; i++)
         vTaskDelay(1);                    /* <= 1 s; a write is ~5 ms */
     if (s_bf.pump_live) {
-        whm_lts(); printf("mode B: pump still running after 1 s\n");
+        whm_ltsf("mode B: pump still running after 1 s\n");
     }
     if (was) {
         portENTER_CRITICAL(&s_bf_mux);
         strlcpy(s_bf.left, s_bf.dj, sizeof(s_bf.left));
         portEXIT_CRITICAL(&s_bf_mux);
-        whm_lts(); printf("mode B: left %s's stream - back when it "
-                          "restarts\n", s_bf.left);
+        whm_ltsf("mode B: left %s's stream - back when it "
+                 "restarts\n", s_bf.left);
     }
 }
 
@@ -808,7 +808,7 @@ static void eng_diag(int64_t t)
     if (!s_ma_diag || t - last < 1000000) return;
     last = t;
     if (s_eng_mode == ENG_MASTER) {
-        whm_lts(); printf("[A] M conducting phase=%+.2fms content=%lld\n",
+        whm_ltsf("[A] M conducting phase=%+.2fms content=%lld\n",
                (double)(s_e.ema_us / 1000.0f), (long long)s_e.content);
         return;
     }
@@ -818,7 +818,7 @@ static void eng_diag(int64_t t)
     nb = s_bcn.n;
     rx = s_bcn.rx_us;
     portEXIT_CRITICAL(&s_ma_mux);
-    whm_lts(); printf("[A] F err=%+.2fms ppm=%+.0f integ=%+.0f steps=%u "
+    whm_ltsf("[A] F err=%+.2fms ppm=%+.0f integ=%+.0f steps=%u "
            "bcn=%u age=%lldms%s\n",
            (double)(s_e.ema_us / 1000.0f), (double)s_rs_ppm,
            (double)s_e.integ, (unsigned)s_e.steps, (unsigned)nb,
@@ -852,8 +852,8 @@ static bool eng_ref_due(int64_t t, int64_t *due)
            screen says so until a beacon lands. */
         if (s_locked) {
             s_locked = false;
-            whm_lts(); printf("[modeA] lost %s's beacon - holding %+.0f ppm\n",
-                              s_ma.master_name, (double)s_rs_ppm);
+            whm_ltsf("[modeA] lost %s's beacon - holding %+.0f ppm\n",
+                     s_ma.master_name, (double)s_rs_ppm);
         }
         return false;
     }
@@ -904,7 +904,7 @@ static void eng_downbeat(void)
     if (late > MA_LATE_US) {          /* law 2: catch up PHYSICALLY */
         s_e.drop += late * s_hz / 1000000LL;
         s_e.chase = true;
-        whm_lts(); printf("[modeA] missed the downbeat by %lldms - "
+        whm_ltsf("[modeA] missed the downbeat by %lldms - "
                "catching up\n", (long long)(late / 1000));
     }
 }
@@ -961,7 +961,7 @@ static void eng_follow_measure(int64_t t)
     if (!s_locked) {
         s_locked = true;
         if (s_eng_mode == ENG_FOLLOW_A) {
-            whm_lts(); printf("[modeA] locked to %s's beacon (err %+.2fms)\n",
+            whm_ltsf("[modeA] locked to %s's beacon (err %+.2fms)\n",
                    s_ma.master_name, (double)(e / 1000.0f));
         }
     }
@@ -981,7 +981,7 @@ static void eng_follow_measure(int64_t t)
             s_e.ema_ok = false;
             s_e.steps++;
             s_steps_pub = s_e.steps;
-            whm_lts(); printf("[modeA] step: %s %.1fms (sustained %+.1fms)\n",
+            whm_ltsf("[modeA] step: %s %.1fms (sustained %+.1fms)\n",
                    em > 0.0f ? "hold" : "drop", (double)(ae / 1000.0f),
                    (double)(em / 1000.0f));
             return;
@@ -1616,7 +1616,7 @@ static void sess_end(const char *why)
     track_close();
     s_state = WHM_MP3_STOPPED;
     if (was && why) {
-        whm_lts(); printf("[modeA] show over: %s\n", why);
+        whm_ltsf("[modeA] show over: %s\n", why);
     }
 }
 
@@ -1638,7 +1638,7 @@ static void sess_leave_solo(void)
     ma_publish();
     s_eng_mode = ENG_OFF;
     s_awaiting = false;
-    whm_lts(); printf("[modeA] left the show - this unit plays solo\n");
+    whm_ltsf("[modeA] left the show - this unit plays solo\n");
 }
 
 static void sess_begin(const ma_sess_t *ns, int idx)
@@ -1655,10 +1655,10 @@ static void sess_begin(const ma_sess_t *ns, int idx)
     eng_reset(ns->master ? ENG_MASTER : ENG_FOLLOW_A);
     int64_t tn = whm_wifi_tsf_now();
     if (ns->master) {
-        whm_lts(); printf("[modeA] conducting '%s', downbeat in %dms\n",
+        whm_ltsf("[modeA] conducting '%s', downbeat in %dms\n",
                ns->name, (int)((ns->epoch - tn) / 1000));
     } else {
-        whm_lts(); printf("[modeA] following %s: '%s', downbeat in %dms\n",
+        whm_ltsf("[modeA] following %s: '%s', downbeat in %dms\n",
                ns->master_name, ns->name, (int)((ns->epoch - tn) / 1000));
     }
     if (track_open(idx)) s_state = WHM_MP3_PLAYING;
@@ -1782,7 +1782,7 @@ static void player_task(void *arg)
             if (s_count == 0) whm_mp3_scan();
             int idx = track_by_fname(ns.name);
             if (idx < 0) {
-                whm_lts(); printf("[modeA] '%s' is not on this card - run: "
+                whm_ltsf("[modeA] '%s' is not on this card - run: "
                        "sync media %s\n", ns.name, ns.master_name);
                 sess_end("the track is missing here");
                 break;
@@ -1793,7 +1793,7 @@ static void player_task(void *arg)
                 char lsha[65];
                 if (whm_http_media_sha_cached(ns.name, lsha) == ESP_OK &&
                     strcasecmp(lsha, ns.sha) != 0) {
-                    whm_lts(); printf("[modeA] '%s' differs from %s's copy - "
+                    whm_ltsf("[modeA] '%s' differs from %s's copy - "
                            "run: sync media %s\n", ns.name,
                            ns.master_name, ns.master_name);
                     sess_end("the track differs here");
@@ -1919,15 +1919,15 @@ void whm_mp3_on_play_pkt(const char *from, uint8_t flags,
         (start_tsf < now - MA_FRESH_US || start_tsf > now + MA_FRESH_US)) {
         /* 0.73.3 (F7): a STOP/PAUSE carries its issue time. A captured,
            sealed one replayed later used to end whatever show was on. */
-        whm_lts(); printf("[modeA] stale %s from %s ignored\n",
-                          (flags & WHM_PLAY_F_PAUSE) ? "PAUSE" : "STOP", from);
+        whm_ltsf("[modeA] stale %s from %s ignored\n",
+                 (flags & WHM_PLAY_F_PAUSE) ? "PAUSE" : "STOP", from);
         return;
     }
     if (now > 0 && !(flags & WHM_PLAY_F_STOP) &&
         start_tsf > now + MA_AHEAD_MAX_US) {
-        whm_lts(); printf("[modeA] %s's downbeat is %lld s ahead - refused "
-                          "(clock mismatch?)\n", from,
-                          (long long)((start_tsf - now) / 1000000LL));
+        whm_ltsf("[modeA] %s's downbeat is %lld s ahead - refused "
+                 "(clock mismatch?)\n", from,
+                 (long long)((start_tsf - now) / 1000000LL));
         return;                           /* 0.73.3 (F20) */
     }
     portENTER_CRITICAL(&s_ma_mux);
@@ -1960,7 +1960,7 @@ void whm_mp3_on_play_pkt(const char *from, uint8_t flags,
     portEXIT_CRITICAL(&s_ma_mux);
     if (flags & WHM_PLAY_F_STOP) {
         if (active) {
-            whm_lts(); printf("[modeA] %s %s the show\n", from,
+            whm_ltsf("[modeA] %s %s the show\n", from,
                    (flags & WHM_PLAY_F_PAUSE) ? "paused" : "stopped");
             post(OP_SESSION_END, (flags & WHM_PLAY_F_PAUSE) ? 1 : 0);
         } else if (!(flags & WHM_PLAY_F_PAUSE)) {

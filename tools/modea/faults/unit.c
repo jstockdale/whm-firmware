@@ -61,7 +61,15 @@ static int hprintf(const char *fmt, ...)
     drv_log(UNIT_ID, b);
     return n;
 }
-static void whm_lts(void) {}
+static void whm_ltsf(const char *fmt, ...)        /* (rc12) */
+{
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    hprintf("%s", b);
+}
 static esp_err_t whm_audio_spk_write(const void *d, size_t len)
 { drv_spk_write(UNIT_ID, (const int16_t *)d, (int)(len / 4)); return ESP_OK; }
 static uint32_t whm_audio_dma_frames(void) { return (uint32_t)drv_desc(); }
