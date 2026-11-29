@@ -951,7 +951,8 @@ class Bench:
                 m = [re.search(r"median=(\d+)ms", t) for t in L]
                 m = [x for x in m if x]
                 if m:
-                    R.info("A16", "walk lat: %s" % [t for t in L if t.startswith("walk lat")][0])
+                    said = [t for t in L if t.startswith("walk lat:")] or [m[0].string]
+                    R.info("A16", said[0])
         R.check(not bad, "A17", "%d read-only verbs answer as they should%s" %
                 (len(sweep), (" - not: " + "; ".join(bad)) if bad else ""))
 

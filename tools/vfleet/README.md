@@ -10,10 +10,16 @@ the HUB75 glass, the SD card, the sensors, the speaker).
 
     python3 tools/vfleet/smoke.py                 # one panel, checked (a release gate)
     python3 tools/vfleet/vfleet.py build          # the virtual panel (build/vfleet/vpanel)
-    sudo python3 tools/vfleet/vfleet.py up        # the fleet, until Ctrl-C        (see Status)
-    sudo python3 tools/vfleet/vfleet.py bench     # the bench run against it (A-D) (see Status)
+    sudo python3 tools/vfleet/vfleet.py provision # a new fleet: names, Wi-Fi, the anchor, keys
+    sudo python3 tools/vfleet/vfleet.py up        # the fleet, until Ctrl-C (provisions a new one)
+    sudo python3 tools/vfleet/vfleet.py bench     # the bench run against it (A-D), coverage
     python3 tools/vfleet/vfleet.py cover          # the coverage of the runs so far
     python3 tools/vfleet/vfleet.py reset          # forget the panels
+
+A run's folder (`build/vfleet/runs/<when>-<what>/`) holds every panel's
+console (`One.console.log`, with what the runner typed as `>>>` lines) and
+stderr, the bench's report and logs (`bench/`), a picture of the strip at
+each LOOK (`looks/`) and at the end (`end.png`), and `coverage.txt`.
 
 Needs: gcc with 32-bit support (`sudo apt install gcc-multilib`: the panels
 are 32-bit, as the ESP32-S3 - `long` and pointers are 4 bytes), binutils,
@@ -33,10 +39,11 @@ Everything it writes is under `build/vfleet/`.
 |---|---|---|
 | The firmware | `main/*.c` | the same files, compiled with `-m32 -O2 -ffp-contract=off -fno-strict-aliasing` as the release (plus `--coverage`); `display_hal.cpp` and `whlink_glue.c` (the HUB75 and BLE drivers' glue) are the runtime's |
 | FreeRTOS | ESP-IDF's SMP kernel, 2 cores, 100 Hz | every task a host thread (`rt/vf_rtos.c`): queues, semaphores, mutexes (a give by a task that does not hold it asserts, as `CONFIG_FREERTOS_CHECK_MUTEX_GIVEN_BY_OWNER`), notifications, event groups, ticks on the panel's crystal; priorities and pinning recorded, not enforced - every task can run at once |
-| Stacks | the size each task asks for | the host's (512 KB each); `mem tasks` reports the deepest the task's frames went on this computer against what it asked for - x86-32 frames and glibc, near the device's but not the same (tools/gates' stackcheck has the device's worst case) |
+| stdout | newlib's, one per task (IDF gives each task's reent its own; the console's until the task sets another) | the same (`inc/stdio.h`, `rt/vf_rtos.c`): for the firmware's and IDF's sources `stdout` is the running task's, and printf, vprintf, puts, putchar and ESP_LOG write to it - so the display task's deferred console and a fleet line's captured answer take only their own task's output, as on the device (glibc's one `stdout` would take every task's). The build refuses a firmware object that reaches the process's stdout |
+| Stacks | the size each task asks for | the host's (512 KB each); `mem tasks` reports the deepest the task's frames went on this computer against what it asked for. Not the device's figure: i386 GCC inlines differently and glibc's printf is not newlib's - the main task's `whm_id_init` is a 2,236 B frame here, 240 B on the ESP32-S3, so `main` always reads 0 B left here (the bench's A15 warns; on the board it had 2,156 B left at rc7, and the method of tools/gates/stackcheck.py puts its worst case at 3,024 B of 4,608). Where both were read, the other tasks went 300-700 B deeper here than on the board at rc7 (whm_ui, whm_repl, whm_tsf, nvs_broker - different workloads: a long bench session there, minutes here) |
 | Heap | internal RAM + 16 MB PSRAM | a model (`rt/vf_heap.c`): two pools sized to what the bench's boards print at `app_main` (276 KB internal, 16242 KB PSRAM); every allocation charged where IDF would take it (malloc under 8 KB internal, larger PSRAM, the 64 KB reserve kept), and what runs on the device but not here (Wi-Fi and lwIP, the HUB75 and I2S DMA, mDNS) charged once where it starts; no fragmentation; an overdraft is logged, never refused. `kill -USR1` a panel: who holds what (by call site), and every NVS key's reads and writes |
 | NVS | the `nvs` partition | `nvs.txt` in the panel's folder, IDF 5.5's semantics (typed entries - a get as another type is `ESP_ERR_NVS_TYPE_MISMATCH`, a set of another type replaces; 15-character keys; a read-only open of a namespace never written is `NOT_FOUND`; strings and blobs answer their length; 5 pages of 126 entries); every set reaches the file before it returns, as IDF's does. Faults on demand: `VFLEET_NVS_FAIL=whm/ntp_en:1` fails the next read of that key with an error other than "no such key" (as a broker timeout or a flash error would), and says so on stderr |
-| Wi-Fi | a station on the home AP | a network namespace per panel: its own 127.0.0.1, `wlan0` on the fleet's bridge (10.77.0.11, .12, .13; the bench computer .2); `esp_wifi` posts IDF's events (start, connected, got IP - and a beacon timeout when `vfleet.py` takes a link down); broadcasts reach every panel and the bench, the sender too, as on the air |
+| Wi-Fi | a station on the home AP | a network namespace per panel: its own 127.0.0.1, `wlan0` on the fleet's bridge (10.77.0.11, .12, .13; the bench computer .2); `esp_wifi` posts IDF's events (start, connected, got IP - and a beacon timeout when the link's carrier goes, `Panel.link(False)` in vfleet.py); broadcasts reach every panel and the bench, the sender too, as on the air. The radio's own tasks (wifi, tiT) and IDLE are not modelled; the runtime's tasks (`vf_...`) are left out of `mem tasks` |
 | TSF | the AP's beacon clock | the fleet's one clock: every panel reads the same microsecond (the host's monotonic clock from an epoch the runner chose) |
 | The crystal | ~10 ppm off | each panel its own (`PPM` in vfleet.py: +11.5, -7.25, +3.75): its uptime, ticks and esp_timer run that much fast or slow - `tsf` shows the drift |
 | The system clock | RTC-seeded, SNTP-disciplined | the panel's own: seeded from its RTC (the host's local time, then whatever `rtc set` and SNTP write - kept in `rtc.txt`), kept across resets (`wall.txt`), set by SNTP from the host's clock; `settimeofday` moves the panel's clock, never the host's |
@@ -45,7 +52,7 @@ Everything it writes is under `build/vfleet/`.
 | Sensors | QMI8658, SHTC3, PCF85063A | flat and still (gravity on Z, the bench unit's gyro bias, a little noise), a 22.5 C 45 % room, an RTC that keeps its time |
 | Audio | ES8311 + speaker, ES7210 + mics | the codec API takes samples at the I2S rate, no faster (writes block as DMA would); the mics hear a quiet room |
 | Flash, OTA | 32 MB, two app slots | `flash.bin` laid out by `partitions.csv`; the running slot holds the release's image (`GET /fw` serves it); an OTA writes the other slot and is checked as IDF checks it (header, segments, checksum, SHA-256); after the reboot the panel runs this build again and says so |
-| USB console | USB-Serial-JTAG | a pty (`build/vfleet/runs/<run>/tty/<name>`) the bench opens as `/dev/ttyACM0`; CR -> LF in, LF -> CRLF out; output dropped when nobody reads; unplugged and plugged again when the panel resets |
+| USB console | USB-Serial-JTAG | a pty (`build/vfleet/runs/<run>/tty/<name>`) the bench opens (`--port`, `--watch`) as it opens a board's `/dev/ttyACM0`; CR -> LF in, LF -> CRLF out; output dropped when nobody reads; unplugged and plugged again when the panel resets |
 | Resets | `esp_restart`, panics, watchdogs | the process ends with a code the runner restarts it on, and the next boot's `esp_reset_reason()` says why (SW, PANIC); a crash prints what IDF's panic handler prints (`Guru Meditation Error`, `abort() was called`, `assert failed`, the backtrace - the host's), then `Rebooting...` |
 | Bluetooth | wh-link, the BLE pad | none: the link stays down, as a panel with BLE disabled |
 | SSH | wolfSSH on :22 | not yet (slice 3): `ssh` says so |
@@ -70,22 +77,47 @@ computer's frames. What it shows about timing is a hint; what it shows
 about logic - what a panel says, stores, sends and draws - is the firmware's
 own.
 
-Found by it already: rc10's info screens asked the NVS broker for the NTP
-setting on every frame (`ntp_en`: 1,093 reads in one smoke run, 14 seconds
-on the screens - fixed in rc11, where no key is read more than 5 times in
-the same run). What it cannot reach yet: anything that needs the panel's
-station up (SNTP synced, the fleet) - one panel alone has no AP; the
-three-panel LAN is where those run.
+Found by it already:
+
+- rc10's info screens asked the NVS broker for the NTP setting on every
+  frame (`ntp_en`: 1,093 reads in one smoke run, 14 seconds on the
+  screens) - fixed in rc11, where no key is read more than 5 times in the
+  same run.
+- After a power-up the anchor is whichever panel's election timer runs out
+  first, and the timer (3-6 s) is hashed from the name, not the `sync
+  prio`: powered up together, Three is the anchor in every run here (its
+  name hashes to a 4.6 s wait, One's to 5.8 s), though One was made the
+  anchor with `sync anchor` (prio 200). A member never takes
+  over a live anchor, whatever its prio - only an anchor steps down for a
+  better one (sync.c's `election_tick`; its comment says a better unit
+  returning takes over). The bench claims One itself (A03). Reported in
+  0.74.2-rc11, not changed.
+- A timestamped console line is two writes (`whm_lts()`, then the line):
+  another task's line can land between them. On One, a member's fleet
+  result (the receive task) and One's own `status brief` (the fleet
+  task) met once in four bench runs - `[ts] brief: ...` and `[Two]
+  ... ` without its time - and the bench, reading `^brief:`, failed D27.
+  Both tasks write the console's one FILE on the device too. Reported in
+  0.74.2-rc11, not changed.
+
+The provisioning is README's 'A new panel', typed at each console as a
+person would: `name`, `tz`, `wifi join`, `sync auto`, `wander <i> 3`; then
+`sync anchor` on One - before the keys, so One mints the fleet key - then
+`keys` on each, and the approvals: each member approves One, One approves
+each member. While a member waits for its keywrap, One drops its first
+fleet results (`SEAL: UNSEALED fleet result DROPPED`), as a real fleet
+does.
 
 ## Status
 
-- Slice 1, in rc11: the runtime and the build; one panel from a fresh
+- Slice 1 (rc11, done): the runtime and the build; one panel from a fresh
   flash, booted and checked (`smoke.py`, a release gate - each of its
-  checks shown to fail on a planted fault). Written, not yet run end to
-  end: the three-panel LAN in namespaces, the USB consoles, the
-  provisioning (names, Wi-Fi, keys - as a person does at each console), the
-  bench's sections A-D against it, coverage (`up`, `provision`, `bench`,
-  `cover`) - next, as a tools-only change.
+  checks shown to fail on a planted fault); the three-panel LAN in
+  namespaces, the USB consoles, the provisioning, and the bench's sections
+  A-D against it: 106 PASS and the one WARN A15 (above, 'Stacks') in
+  three runs of four; the fourth failed D27 on a split console line
+  (above). 47 % of main/'s lines run (`vfleet.py cover`: ui.c 52 %,
+  sync.c 65 %, console.c 40 %, mp3_player.c 8 % - the music is slice 2).
 - Slice 2: the walker and the media and music sections (a speaker that
   records, the JPEG decoder).
 - Slice 3: OTA between panels, SSH, reboots and persistence (section I).

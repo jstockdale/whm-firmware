@@ -311,6 +311,15 @@ accumulates; that inequality held for eight hours.
 - A fork now heals exactly at the next WORLD (<= 16 steps); a `RESYNC`
   line names the step it adopted. Between a broadcast-only (0.74.1)
   panel and a 0.74.2 one, inputs wait for the AP's DTIM as before.
+- After a power-up the anchor is whichever panel's election timer runs
+  out first (3-6 s on the network, hashed from its name): `sync prio`
+  decides only between two panels that both claim, and a member never
+  takes over a live anchor - `sync anchor` again after a fleet power-up
+  (the bench does, A03). Found on the virtual fleet, 0.74.2-rc11.
+- A timestamped console line is two writes (the time, then the line):
+  another task's line can land between them - `[ts] brief: ...` - and a
+  script reading the console misses it (the bench's D27 failed so once in
+  four virtual runs). Found on the virtual fleet, 0.74.2-rc11.
 
 - wolfSSH first on-device handshake pending (the bundle's own
   [VERIFY-HW] marker) — the API paths meet real silicon at first login.

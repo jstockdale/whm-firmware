@@ -447,8 +447,10 @@ draw, pixel for pixel - are the screen simulator's (tools/screens, a
 release gate); the bench is where a camera sees them. (rc11) The whole
 firmware on a virtual panel - main/*.c as released, its console, screens
 and settings, no hardware - is tools/vfleet's smoke run (a release gate);
-this bench run against three virtual panels is written but not yet run
-end to end (tools/vfleet/README.md).
+this bench run's sections A-D against three virtual panels on this
+computer: `sudo python3 tools/vfleet/vfleet.py bench` (106 PASS at rc11;
+A15's stack figures there are the host's, not the board's - see
+tools/vfleet/README.md).
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

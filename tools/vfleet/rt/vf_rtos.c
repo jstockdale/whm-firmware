@@ -40,6 +40,7 @@ struct vf_task {
     bool deleted;
     bool adopted;
     void *tls[4];
+    FILE *out;                    /* its stdout (inc/stdio.h): NULL - the console's */
     struct vf_task *next;
 };
 
@@ -331,28 +332,65 @@ char *pcTaskGetName(TaskHandle_t t)
 
 const char *vf_task_name_self(void) { return t_self ? t_self->name : "?"; }
 
+/* newlib's stdout, one per task (inc/stdio.h): a task's own until it sets
+   another, the console's (the process's stdout) to start with - as IDF
+   gives each new task's reent the global one */
+FILE **vf_task_stdout(void)
+{
+    struct vf_task *t = self_or_adopt();
+    if (!t->out) t->out = stdout;
+    return &t->out;
+}
+
+int vf_puts(const char *s)
+{
+    FILE *f = *vf_task_stdout();
+    flockfile(f);                 /* the line whole, as glibc's puts */
+    int r = fputs_unlocked(s, f) == EOF || fputc_unlocked('\n', f) == EOF ? EOF : 1;
+    funlockfile(f);
+    return r;
+}
+
+/* what the firmware sees of the task list: its own tasks and IDF's that
+   the runtime plays (sys_evt, esp_timer) - not a thread the runtime
+   adopted, nor the runtime's own tasks ("vf_..." - the radio and the
+   network: the device's wifi, tiT and IDLE tasks are not modelled) */
+static bool listed(const struct vf_task *t)
+{
+    return !(t->adopted && !t->stack_bytes) && strncmp(t->name, "vf_", 3) != 0;
+}
+
 UBaseType_t uxTaskGetNumberOfTasks(void)
 {
     pthread_mutex_lock(&s_tasks_m);
-    UBaseType_t n = s_ntasks;
+    UBaseType_t n = 0;
+    for (struct vf_task *t = s_tasks; t; t = t->next)
+        n += listed(t);
     pthread_mutex_unlock(&s_tasks_m);
     return n;
 }
 
 /* bytes of the device's stack never used: the deepest the task's host
    frames went below its entry, against what it asked for. The host's
-   frames (i386, glibc) are near the device's (Xtensa, newlib) but not the
-   same - tools/gates' stackcheck has the device's worst case. */
-static uint32_t task_hw(struct vf_task *t)
+   frames (i386 GCC, glibc) are not the device's (Xtensa GCC, newlib):
+   inlining differs, and a path can measure kilobytes deeper here - rc11's
+   first boot: the main task's identity mint 5.2 KB on the host, 3.0 KB
+   the device's worst case (tools/gates' stackcheck reads the device's
+   compiled frames). A hint, not the device's figure. */
+static uint32_t task_depth(struct vf_task *t)
 {
-    if (!t->hstack || !t->entry_sp) return t->stack_bytes;
+    if (!t->hstack || !t->entry_sp) return 0;
     const uint8_t *lo = t->hstack;
     size_t i = 0;
     while (i < t->hsize && lo[i] == PAINT) i++;
     uintptr_t deepest = (uintptr_t)lo + i;
-    if (deepest >= t->entry_sp) return t->stack_bytes;
-    uintptr_t used = t->entry_sp - deepest;
-    return used >= t->stack_bytes ? 0 : (uint32_t)(t->stack_bytes - used);
+    return deepest >= t->entry_sp ? 0 : (uint32_t)(t->entry_sp - deepest);
+}
+
+static uint32_t task_hw(struct vf_task *t)
+{
+    uint32_t used = task_depth(t);
+    return used >= t->stack_bytes ? 0 : t->stack_bytes - used;
 }
 
 UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t t)
@@ -366,7 +404,7 @@ UBaseType_t uxTaskGetSystemState(TaskStatus_t *out, UBaseType_t n, uint32_t *tot
     UBaseType_t i = 0;
     pthread_mutex_lock(&s_tasks_m);
     for (struct vf_task *t = s_tasks; t && i < n; t = t->next) {
-        if (t->adopted && !t->stack_bytes) continue;
+        if (!listed(t)) continue;
         TaskStatus_t *s = &out[i++];
         memset(s, 0, sizeof(*s));
         s->xHandle = t;
@@ -855,8 +893,8 @@ void vf_rtos_dump(FILE *f)
 {
     pthread_mutex_lock(&s_tasks_m);
     for (struct vf_task *t = s_tasks; t; t = t->next)
-        fprintf(f, "  %-16s prio %2u core %d stack %5u hw %5u%s\n", t->name, t->prio,
+        fprintf(f, "  %-16s prio %2u core %d stack %5u hw %5u (host depth %u)%s\n", t->name, t->prio,
                 t->core == tskNO_AFFINITY ? -1 : (int)t->core, t->stack_bytes, task_hw(t),
-                t->adopted ? " (runtime)" : "");
+                task_depth(t), t->adopted ? " (runtime)" : "");
     pthread_mutex_unlock(&s_tasks_m);
 }

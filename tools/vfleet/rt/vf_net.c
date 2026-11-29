@@ -214,14 +214,18 @@ static bool link_addr(uint32_t *ip, uint32_t *mask)
     return ok;
 }
 
+/* wlan0 up with a carrier (its veth's other end up). Asked of the panel's
+   own network namespace - an ioctl, not /sys/class/net: sysfs shows the
+   namespace of whoever mounted it, the host's, where there is no wlan0 */
 static bool link_up(void)
 {
-    char p[96], b[8] = "";
-    snprintf(p, sizeof(p), "/sys/class/net/%s/carrier", IFNAME);
-    FILE *f = fopen(p, "r");
-    if (!f) return false;
-    bool up = fgets(b, sizeof(b), f) && b[0] == '1';
-    fclose(f);
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return false;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", IFNAME);
+    bool up = ioctl(s, SIOCGIFFLAGS, &ifr) == 0 && (ifr.ifr_flags & IFF_UP) && (ifr.ifr_flags & IFF_RUNNING);
+    close(s);
     return up;
 }
 

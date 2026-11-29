@@ -16,7 +16,8 @@ reach every panel and the bench, the sender too - and a USB console: a pty
 the bench opens as it would /dev/ttyACM0 (unplugged and plugged again
 when the panel resets, as USB re-enumerates).
 
-  sudo python3 tools/vfleet/vfleet.py build        # compile the virtual panel
+  python3 tools/vfleet/vfleet.py build             # compile the virtual panel
+  sudo python3 tools/vfleet/vfleet.py provision    # a new fleet: names, Wi-Fi, the anchor, keys
   sudo python3 tools/vfleet/vfleet.py up           # run the fleet until Ctrl-C
   sudo python3 tools/vfleet/vfleet.py bench        # provision if new, the bench (A-D), coverage
   sudo python3 tools/vfleet/vfleet.py bench --only A,B -- --ask
@@ -29,7 +30,7 @@ links, routes and its /etc/hosts (one.local ...) live in a namespace of
 their own and vanish with it. Everything it writes is under STATE.
 
 What a virtual panel is not (see tools/vfleet/README.md): no radio timing,
-loss or power save (the LAN is perfect unless 'link' takes one down); no
+loss or power save (the LAN is perfect unless Panel.link takes one down); no
 HUB75 driver or brownouts (the glass holds the colours the firmware drew);
 no flash or SD timing; one host's threads for two cores, priorities not
 enforced; heap figures from a model calibrated to the bench log; stack
@@ -43,7 +44,6 @@ PPM = [11.5, -7.25, 3.75]             # each panel's crystal error (the TSF drif
 WIFI_SSID = "vfleet"                  # what each panel joins (any SSID works: one AP)
 WIFI_PASS = "vfleet-pass"             # the virtual AP checks no password
 TZ = "PST8PDT,M3.2.0,M11.1.0"         # the bench panels' zone
-ANCHOR_PRIO = 200                     # 'sync prio' on the first panel (the rest keep 100)
 IDF_DIRS = ["$IDF_PATH", "~$SUDO_USER/esp-idf-v5.5.2", "~/esp-idf-v5.5.2", "/home/*/esp-idf-v5.5*"]
                                       # ESP-IDF 5.5 (headers and a few sources): the first found
 BRIDGE = "vfbr0"
@@ -97,6 +97,9 @@ IDF_HELPERS = ["esp_common/include/" + h for h in ("esp_check.h", "esp_compiler.
 CFLAGS = ["-m32", "-msse2", "-mfpmath=sse", "-D_GNU_SOURCE", "-D_TIME_BITS=64", "-D_FILE_OFFSET_BITS=64",
           "-std=gnu17", "-O2", "-g", "-fno-strict-aliasing", "-ffp-contract=off", "-fno-omit-frame-pointer",
           "-Wall", "-Wno-unused-parameter"]
+# the runtime's own sources: glibc's stdio as it is (inc/stdio.h gives the
+# firmware's and IDF's sources newlib's - a stdout per task)
+RT_FLAGS = ["-DVF_RUNTIME"]
 # the firmware's calls the runtime answers in its place (objcopy renames them
 # in the firmware's objects): the clock, the file system, the heap, abort
 FW_RENAMES = {"__gettimeofday64": "vf_gettimeofday", "__settimeofday64": "vf_settimeofday",
@@ -115,7 +118,9 @@ FW_FORBIDDEN = {"fopen", "fopen64", "open", "open64", "opendir", "stat", "stat64
                 "__gettimeofday64", "time", "__time64", "settimeofday", "__settimeofday64", "clock_gettime",
                 "__clock_gettime64", "malloc", "calloc", "realloc", "free", "strdup", "strndup", "abort",
                 "__assert_fail", "exit", "_exit", "system", "usleep", "sleep", "nanosleep", "chdir",
-                "realpath", "freopen", "freopen64", "scandir", "scandir64"}
+                "realpath", "freopen", "freopen64", "scandir", "scandir64",
+                # the process's stdout: a task's own is inc/stdio.h's
+                "stdout", "printf", "vprintf", "puts", "putchar", "__printf_chk", "__vprintf_chk"}
 
 
 def say(*a):
@@ -249,7 +254,7 @@ def build(jobs=None, quiet=False):
            "-I" + os.path.join(REPO, "main"), "-I" + os.path.join(REPO, "components", "whssh", "include"),
            "-I" + os.path.join(REPO, "components", "whpad", "include")]
     vdef = '-DWHM_VERSION_STR="%s"' % ver
-    stamp = hashlib.sha256(json.dumps([CFLAGS, inc, vdef, FW_RENAMES, MALLOC_RENAMES]).encode()).hexdigest()[:16]
+    stamp = hashlib.sha256(json.dumps([CFLAGS, RT_FLAGS, inc, vdef, FW_RENAMES, MALLOC_RENAMES]).encode()).hexdigest()[:16]
     stamp_f = os.path.join(b, "obj", "flags.stamp")
     force = not os.path.exists(stamp_f) or open(stamp_f).read() != stamp
     units = []      # (src, obj, flags, renames)
@@ -262,7 +267,7 @@ def build(jobs=None, quiet=False):
     for s in sorted(os.listdir(os.path.join(HERE, "rt"))):
         if s.endswith(".c"):
             units.append((os.path.join(HERE, "rt", s), os.path.join(b, "obj", "rt", s[:-2] + ".o"),
-                          CFLAGS + inc + [vdef], None))
+                          CFLAGS + RT_FLAGS + inc + [vdef], None))
     todo = [u for u in units if force or deps_newer(u[1], u[1][:-2] + ".d")]
     errors = []
     lock = threading.Lock()
@@ -620,20 +625,19 @@ class Panel:
     def glass(self):
         """(flips, uptime_us, tsf_us, rgb): what the panel shows now"""
         path = os.path.join(self.dir, "glass.bin")
-        for _ in range(20):
+        for _ in range(50):
             try:
                 with open(path, "rb") as f:
-                    b = f.read()
-            except OSError:
+                    b = f.read()             # the sequence (offset 8) is read before the pixels
+                    seq2 = struct.unpack("<I", os.pread(f.fileno(), 4, 8))[0]   # ... and again after
+            except (OSError, struct.error):
                 return None
             if len(b) < 64 or b[:8] != b"VFGLASS1":
                 return None
             seq, w, h, flips = struct.unpack_from("<IIII", b, 8)
             up, tsf = struct.unpack_from("<QQ", b, 24)
-            if seq % 2 == 0:
-                seq2 = struct.unpack_from("<I", b, 8)[0]
-                if seq2 == seq:
-                    return flips, up, tsf, b[64:64 + w * h * 3]
+            if seq % 2 == 0 and seq2 == seq:     # no flip began while it was read
+                return flips, up, tsf, b[64:64 + w * h * 3]
             time.sleep(0.002)
         return None
 
@@ -722,20 +726,30 @@ def fleet_ready(fleet, timeout=60):
         if ok:
             return True, got
         time.sleep(1.0)
-    return False, last
+    if one.name not in last:
+        # 'fleet' runs only on the anchor: say what One is instead
+        h = one.cmd("status brief", r"^brief: .*", 5)
+        b = BRIEF.search(h.group(0)) if h else None
+        if b:
+            last[one.name] = b.groupdict()
+    return False, {n: "%s/%s key=%s strict=%s pins=%s" % (g["role"], g["anchor"], g["key"], g["strict"], g["pins"])
+                   for n, g in last.items()}
 
 
 def provision(fleet):
-    """name, Wi-Fi, zone, elections; then the keys: each member approves
-    the anchor, the anchor approves each member (docs/SECURITY.md)"""
+    """what README's 'A new panel' has a person do at each console: name,
+    zone, Wi-Fi, 'sync auto', its place in the strip; the first panel made
+    the anchor ('sync anchor' - an election alone picks whichever panel's
+    timer runs out first); then the keys: each member approves the
+    anchor, the anchor approves each member (docs/SECURITY.md)"""
     names = fleet.names
     say("provisioning a new fleet: %s" % ", ".join(names))
     for i, p in enumerate(fleet.panels):
         steps = [("name %s" % p.name, r"node name: %s" % p.name),
                  ("tz %s" % TZ, r"^tz|timezone"),
+                 ("wifi join %s %s" % (WIFI_SSID, WIFI_PASS), r"joining"),
                  ("sync auto", r"sync|auto"),
-                 ("sync prio %d" % (ANCHOR_PRIO if i == 0 else 100), r"sync prio: \d+"),
-                 ("wifi join %s %s" % (WIFI_SSID, WIFI_PASS), r"joining")]
+                 ("wander %d %d" % (i, len(fleet.panels)), r"^wander: panel %d of %d" % (i + 1, len(fleet.panels)))]
         for line, rx in steps:
             if not p.cmd(line, rx, 8):
                 die("%s: no answer to '%s'" % (p.name, line.split()[0]), 1)
@@ -743,6 +757,9 @@ def provision(fleet):
     for p in fleet.panels:
         if not p.wait(r"STA got IP: %s" % re.escape(p.ip), 0, 30):
             die("%s did not get its address %s" % (p.name, p.ip), 1)
+    one = fleet.panels[0]
+    if not one.cmd("sync anchor", r"anchoring \(prio", 8):
+        die("%s: no answer to 'sync anchor'" % one.name, 1)
     time.sleep(3.0)
     fps = {}
     for p in fleet.panels:
@@ -751,7 +768,6 @@ def provision(fleet):
             die("%s: no fingerprint in 'keys'" % p.name, 1)
         fps[p.name] = h.group(1)
     say("fingerprints: %s" % fps)
-    one = fleet.panels[0]
     # each panel must have heard the others' IDENT (every 15 s) to approve them
     time.sleep(16.0)
     for p in fleet.panels[1:]:
@@ -936,9 +952,11 @@ def cmd_up(a):
 def cmd_bench(a):
     fleet = start_fleet("bench")
     out = os.path.join(fleet.run_dir, "bench")
-    ok, got = fleet_ready(fleet, 120)
+    ok, got = fleet_ready(fleet, 25)
     if not ok:
-        say("the fleet is not ready (%s) - running the bench anyway" % got)
+        # after a power-up the election picks whichever panel's timer runs
+        # out first; the bench makes One the anchor itself (A03)
+        say("not every panel says One is its anchor yet (%s) - the bench claims it (A03)" % got)
     ttys = [p.tty_link for p in fleet.panels]
     cmd = [sys.executable, BENCH, "--port", ttys[0]]
     for t in ttys[1:]:
@@ -948,19 +966,23 @@ def cmd_bench(a):
         cmd += ["--only", a.only]
     if "--no-ssh" not in a.rest:
         cmd += ["--no-ssh"]          # SSH: slice 3
-    if "--no-reboot" not in a.rest and "I" not in (a.only or ""):
-        pass
     cmd += a.rest
     say("the bench: %s" % " ".join(os.path.relpath(c, REPO) if c.startswith(REPO) else c for c in cmd))
     looks = os.path.join(fleet.run_dir, "looks")
     os.makedirs(looks, exist_ok=True)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    stack_warn = False
     for line in p.stdout:
         sys.stdout.write(line)
         m = re.match(r"^(LOOK|LISTEN)\s+(\S+)", line)
         if m:
             snapshot(fleet, os.path.join(looks, "%s-%s.png" % (m.group(2), time.strftime("%H%M%S"))))
+        stack_warn |= line.startswith("WARN  A15")
     rc = p.wait()
+    if stack_warn:
+        say("A15 (stack headroom) reads this computer's frames, not the device's: i386 GCC inlines "
+            "differently - the main task's whm_id_init is a 2.2 KB frame here, 240 B on the ESP32-S3 "
+            "(tools/vfleet/README.md, 'Stacks')")
     snapshot(fleet, os.path.join(fleet.run_dir, "end.png"))
     fleet.stop()
     for pn in fleet.panels:

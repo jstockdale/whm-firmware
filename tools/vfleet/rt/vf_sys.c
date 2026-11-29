@@ -43,7 +43,10 @@ void vf_time_save(void);
 void vf_heap_dump(FILE *f);
 void vf_nvs_dump(FILE *f);
 
-extern void __gcov_dump(void) __attribute__((weak));
+/* the firmware's coverage counters, written out before the process
+   ends (_exit runs no atexit handler). A strong reference: a weak one
+   does not pull libgcov's dump out of the archive, and was NULL */
+extern void __gcov_dump(void);
 
 static pthread_mutex_t s_end_m = PTHREAD_MUTEX_INITIALIZER;
 static shutdown_handler_t s_shutdown[8];
@@ -63,7 +66,7 @@ void vf_exit(int code)
     flush_all();
     vf_board_shutdown();
     vf_time_save();
-    if (__gcov_dump) __gcov_dump();
+    __gcov_dump();
     _exit(code);
 }
 

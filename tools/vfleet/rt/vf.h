@@ -55,6 +55,7 @@ void vf_wall_set_us(int64_t unix_us);
 /* the runtime's own messages: to the console like IDF's, and to the runner */
 void vf_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vf_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+FILE **vf_task_stdout(void);        /* the running task's stdout (inc/stdio.h) */
 void vf_panic(const char *reason, const char *detail) __attribute__((noreturn));
 void vf_exit(int code) __attribute__((noreturn));
 

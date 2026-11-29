@@ -20,7 +20,11 @@ static struct { char tag[24]; esp_log_level_t lvl; } s_tags[MAX_TAGS];
 static int s_ntags;
 static esp_log_level_t s_default = (esp_log_level_t)CONFIG_LOG_DEFAULT_LEVEL;
 static pthread_mutex_t s_lm = PTHREAD_MUTEX_INITIALIZER;
-static vprintf_like_t s_vprintf = vprintf;
+/* IDF's default is newlib's vprintf: the calling task's stdout (each task
+   its own - inc/stdio.h), so the display task's logs take its deferred
+   console as its printf does */
+static int task_vprintf(const char *fmt, va_list ap) { return vfprintf(*vf_task_stdout(), fmt, ap); }
+static vprintf_like_t s_vprintf = task_vprintf;
 
 void esp_log_level_set(const char *tag, esp_log_level_t level)
 {
@@ -56,7 +60,7 @@ vprintf_like_t esp_log_set_vprintf(vprintf_like_t func)
 {
     pthread_mutex_lock(&s_lm);
     vprintf_like_t old = s_vprintf;
-    s_vprintf = func ? func : vprintf;
+    s_vprintf = func ? func : task_vprintf;
     pthread_mutex_unlock(&s_lm);
     return old;
 }
