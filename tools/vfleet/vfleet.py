@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 John Stockdale (jstockdale@gmail.com)
+"""vfleet.py - THE VIRTUAL FLEET (0.74.2-rc11): the real firmware, on virtual
+panels, on a virtual LAN, driven by the real bench.
+
+Each panel is one process running the firmware's own main/*.c (app_main,
+the console, the fleet link, the HTTP server, the screens, the walker, the
+settings, the media and music code) built for this computer, over a
+runtime that plays ESP-IDF and the board (tools/vfleet/rt, tools/vfleet/inc:
+FreeRTOS on threads, NVS on a file, Wi-Fi as a link on a bridge, the HUB75
+glass as a file, the SD card as a folder, the clocks with each panel's own
+crystal error and one shared TSF). Each panel has a network namespace of
+its own - its 127.0.0.1, its wlan0 on the fleet's bridge, broadcasts that
+reach every panel and the bench, the sender too - and a USB console: a pty
+the bench opens as it would /dev/ttyACM0 (unplugged and plugged again
+when the panel resets, as USB re-enumerates).
+
+  sudo python3 tools/vfleet/vfleet.py build        # compile the virtual panel
+  sudo python3 tools/vfleet/vfleet.py up           # run the fleet until Ctrl-C
+  sudo python3 tools/vfleet/vfleet.py bench        # provision if new, the bench (A-D), coverage
+  sudo python3 tools/vfleet/vfleet.py bench --only A,B -- --ask
+  python3 tools/vfleet/vfleet.py cover             # coverage of the runs so far
+  python3 tools/vfleet/vfleet.py reset             # forget the panels (NVS, SD, flash, coverage)
+
+Root is needed for the namespaces (or unprivileged user namespaces, where
+the system allows them); nothing outside them changes: the fleet's bridge,
+links, routes and its /etc/hosts (one.local ...) live in a namespace of
+their own and vanish with it. Everything it writes is under STATE.
+
+What a virtual panel is not (see tools/vfleet/README.md): no radio timing,
+loss or power save (the LAN is perfect unless 'link' takes one down); no
+HUB75 driver or brownouts (the glass holds the colours the firmware drew);
+no flash or SD timing; one host's threads for two cores, priorities not
+enforced; heap figures from a model calibrated to the bench log; stack
+high-water marks measured on this computer's frames; no Bluetooth; SSH and
+album art not yet (slice 3, slice 2).
+"""
+# ==================== EDIT IF NEEDED ====================
+PANELS = ["One", "Two", "Three"]      # the fleet; the first is the anchor (USB in the bench)
+SUBNET = "10.77.0"                    # panels .11, .12, ...; the bench computer .2
+PPM = [11.5, -7.25, 3.75]             # each panel's crystal error (the TSF drift 'tsf' shows)
+WIFI_SSID = "vfleet"                  # what each panel joins (any SSID works: one AP)
+WIFI_PASS = "vfleet-pass"             # the virtual AP checks no password
+TZ = "PST8PDT,M3.2.0,M11.1.0"         # the bench panels' zone
+ANCHOR_PRIO = 200                     # 'sync prio' on the first panel (the rest keep 100)
+IDF_DIRS = ["$IDF_PATH", "~$SUDO_USER/esp-idf-v5.5.2", "~/esp-idf-v5.5.2", "/home/*/esp-idf-v5.5*"]
+                                      # ESP-IDF 5.5 (headers and a few sources): the first found
+BRIDGE = "vfbr0"
+# ========================================================
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+STATE = os.path.join(REPO, "build", "vfleet")
+BENCH = os.path.join(REPO, "tools", "bench", "whm_bench.py")
+FW_IMAGE = os.path.join(REPO, "build", "whm_bringup.bin")
+PARTITIONS = os.path.join(REPO, "partitions.csv")
+SDKCONFIG_H = os.path.join(REPO, "build", "config", "sdkconfig.h")
+
+EXIT_OFF, EXIT_SW, EXIT_PANIC, EXIT_TASK_WDT, EXIT_INT_WDT, EXIT_FATAL = 0, 75, 76, 77, 78, 79
+RESET_OF_EXIT = {EXIT_SW: "SW", EXIT_PANIC: "PANIC", EXIT_TASK_WDT: "TASK_WDT", EXIT_INT_WDT: "INT_WDT"}
+
+# the firmware's sources, built as they are (main/CMakeLists.txt less the
+# drivers this runtime plays: display_hal.cpp - rt/vf_display.c - and
+# whlink_glue.c - rt/vf_stubs.c)
+FW_SOURCES = ["bringup_main", "console", "sync", "http_svc", "ui", "whm_media", "ota", "storage_test",
+              "sensors_test", "audio_test", "mp3_player", "monocypher", "gfx5x7", "tz_table", "whm_defer",
+              "whm_nap", "settings", "crypto_id", "timesync", "wifi_tsf"]
+IDF_SOURCES = ["esp_http_server/src/httpd_main", "esp_http_server/src/httpd_parse",
+               "esp_http_server/src/httpd_sess", "esp_http_server/src/httpd_txrx",
+               "esp_http_server/src/httpd_uri", "esp_http_server/src/util/ctrl_sock",
+               "http_parser/http_parser", "json/cJSON/cJSON", "console/commands", "console/split_argv"] + \
+              ["console/argtable3/" + a for a in
+               ("argtable3", "arg_cmd", "arg_date", "arg_dbl", "arg_dstr", "arg_end", "arg_file",
+                "arg_hashtable", "arg_int", "arg_lit", "arg_rem", "arg_rex", "arg_str", "arg_utils")]
+IDF_HELPERS = ["esp_common/include/" + h for h in ("esp_check.h", "esp_compiler.h", "esp_idf_version.h",
+                                                   "esp_bit_defs.h", "esp_types.h", "esp_macros.h",
+                                                   "esp_assert.h")]
+CFLAGS = ["-m32", "-msse2", "-mfpmath=sse", "-D_GNU_SOURCE", "-D_TIME_BITS=64", "-D_FILE_OFFSET_BITS=64",
+          "-std=gnu17", "-O2", "-g", "-fno-strict-aliasing", "-ffp-contract=off", "-fno-omit-frame-pointer",
+          "-Wall", "-Wno-unused-parameter"]
+# the firmware's calls the runtime answers in its place (objcopy renames them
+# in the firmware's objects): the clock, the file system, the heap, abort
+FW_RENAMES = {"__gettimeofday64": "vf_gettimeofday", "__settimeofday64": "vf_settimeofday",
+              "__time64": "vf_time", "__clock_gettime64": "vf_clock_gettime", "fopen64": "vf_fopen",
+              "opendir": "vf_opendir", "__stat64_time64": "vf_stat", "__lstat64_time64": "vf_lstat",
+              "mkdir": "vf_mkdir", "rmdir": "vf_rmdir", "rename": "vf_rename", "unlink": "vf_unlink",
+              "remove": "vf_remove", "access": "vf_access", "open64": "vf_open", "usleep": "vf_usleep",
+              "sleep": "vf_sleep", "abort": "vf_abort", "__assert_fail": "vf___assert_fail",
+              "exit": "vf_exit_called"}
+MALLOC_RENAMES = {"malloc": "vf_malloc", "calloc": "vf_calloc", "realloc": "vf_realloc", "free": "vf_free",
+                  "strdup": "vf_strdup", "strndup": "vf_strndup"}
+IDF_RENAMES = {"abort": "vf_abort", "__assert_fail": "vf___assert_fail", "exit": "vf_exit_called"}
+# what must not reach the host from the firmware's objects (the build checks)
+FW_FORBIDDEN = {"fopen", "fopen64", "open", "open64", "opendir", "stat", "stat64", "__stat64_time64", "lstat",
+                "mkdir", "rmdir", "rename", "unlink", "remove", "access", "truncate", "gettimeofday",
+                "__gettimeofday64", "time", "__time64", "settimeofday", "__settimeofday64", "clock_gettime",
+                "__clock_gettime64", "malloc", "calloc", "realloc", "free", "strdup", "strndup", "abort",
+                "__assert_fail", "exit", "_exit", "system", "usleep", "sleep", "nanosleep", "chdir",
+                "realpath", "freopen", "freopen64", "scandir", "scandir64"}
+
+
+def say(*a):
+    print("vfleet:", *a, flush=True)
+
+
+def die(msg, code=2):
+    print("vfleet: " + msg, file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, check=True, **kw)
+
+
+# ---------------------------------------------------------------------------
+# dependencies, up front
+# ---------------------------------------------------------------------------
+def find_idf():
+    import glob
+    for d in IDF_DIRS:
+        p = os.path.expanduser(os.path.expandvars(d))
+        for c in sorted(glob.glob(p)) if "*" in p else [p]:
+            if "$" not in c and os.path.isfile(os.path.join(c, "components", "esp_http_server", "src",
+                                                            "httpd_main.c")):
+                return c
+    return None
+
+
+def need_tools(names):
+    miss = [n for n in names if not shutil.which(n)]
+    if miss:
+        die("needs %s (Ubuntu: sudo apt install %s)" % (", ".join(miss), " ".join(
+            {"gcc": "gcc-multilib", "objcopy": "binutils", "nm": "binutils", "gcov": "gcc",
+             "addr2line": "binutils", "ip": "iproute2", "unshare": "util-linux",
+             "nsenter": "util-linux", "mount": "mount"}.get(n, n) for n in miss)))
+
+
+def check_build_deps():
+    need_tools(["gcc", "objcopy", "nm", "gcov"])
+    t = os.path.join(STATE, "probe")
+    os.makedirs(t, exist_ok=True)
+    src = os.path.join(t, "m32.c")
+    with open(src, "w") as f:
+        f.write("#include <stdio.h>\n#include <pthread.h>\nint main(void){return sizeof(long) == 4 ? 0 : 1;}\n")
+    r = subprocess.run(["gcc", "-m32", "-D_TIME_BITS=64", "-D_FILE_OFFSET_BITS=64", src, "-o",
+                        os.path.join(t, "m32"), "-lpthread"], capture_output=True, text=True)
+    if r.returncode:
+        die("gcc cannot build 32-bit programs (the panels are 32-bit, as the ESP32-S3): "
+            "sudo apt install gcc-multilib\n" + r.stderr[-400:])
+    idf = find_idf()
+    if not idf:
+        die("ESP-IDF 5.5 not found (tried %s) - set IDF_PATH" % ", ".join(IDF_DIRS))
+    for s in IDF_SOURCES:
+        if not os.path.isfile(os.path.join(idf, "components", s + ".c")):
+            die("ESP-IDF at %s has no components/%s.c (5.5 needed)" % (idf, s))
+    for f in (SDKCONFIG_H, FW_IMAGE, PARTITIONS):
+        if not os.path.isfile(f):
+            die("%s is missing - build the firmware first (idf.py build): the virtual panel takes "
+                "its configuration and its OTA image from that build" % os.path.relpath(f, REPO))
+    return idf
+
+
+# ---------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------
+def write_if_changed(path, text):
+    old = None
+    if os.path.exists(path):
+        with open(path) as f:
+            old = f.read()
+    if old != text:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+
+def gen_config(idf, b):
+    """the firmware's own sdkconfig.h, its *PASSWORD* values replaced (the
+    virtual panel needs none, and its binary and logs must hold none); an
+    IPv4-only variant for IDF's HTTP server (a host may have no IPv6); IDF's
+    plain header helpers"""
+    with open(SDKCONFIG_H) as f:
+        src = f.read()
+    out = re.sub(r'#define (\w*PASSWORD\w*) "[^"\n]*"', r'#define \1 "vfleet-password"', src)
+    write_if_changed(os.path.join(b, "cfg", "sdkconfig.h"),
+                     "/* the firmware's sdkconfig.h for the virtual fleet: every *PASSWORD* value replaced */\n" + out)
+    write_if_changed(os.path.join(b, "cfg_ip4", "sdkconfig.h"),
+                     "/* IDF's objects in the virtual fleet: IPv4 only */\n#include_next <sdkconfig.h>\n"
+                     "#undef CONFIG_LWIP_IPV6\n")
+    for h in IDF_HELPERS:
+        with open(os.path.join(idf, "components", h)) as f:
+            write_if_changed(os.path.join(b, "idfinc", os.path.basename(h)), f.read())
+
+
+def version():
+    with open(os.path.join(REPO, "version.txt")) as f:
+        return f.read().strip()
+
+
+def deps_newer(obj, dep):
+    """the object is out of date: missing, or a file its .d names is newer"""
+    if not os.path.exists(obj) or not os.path.exists(dep):
+        return True
+    t = os.path.getmtime(obj)
+    with open(dep) as f:
+        text = f.read().replace("\\\n", " ")
+    files = text.split(":", 1)[1].split() if ":" in text else []
+    return any(not os.path.exists(p) or os.path.getmtime(p) > t for p in files)
+
+
+def objcopy_renames(obj, renames):
+    args = ["objcopy"]
+    for a, b in sorted(renames.items()):
+        args += ["--redefine-sym", "%s=%s" % (a, b)]
+    run(args + [obj])
+
+
+def build(jobs=None, quiet=False):
+    idf = check_build_deps()
+    b = STATE
+    gen_config(idf, b)
+    comp = os.path.join(idf, "components")
+    ver = version()
+    inc = ["-I" + os.path.join(HERE, "inc"), "-I" + os.path.join(b, "idfinc"),
+           "-I" + os.path.join(comp, "console"), "-I" + os.path.join(comp, "esp_http_server", "include"),
+           "-I" + os.path.join(comp, "esp_http_server", "src"),
+           "-I" + os.path.join(comp, "esp_http_server", "src", "port", "esp32"),
+           "-I" + os.path.join(comp, "esp_http_server", "src", "util"), "-I" + os.path.join(comp, "http_parser"),
+           "-I" + os.path.join(comp, "json", "cJSON"), "-I" + os.path.join(b, "cfg"),
+           "-I" + os.path.join(REPO, "main"), "-I" + os.path.join(REPO, "components", "whssh", "include"),
+           "-I" + os.path.join(REPO, "components", "whpad", "include")]
+    vdef = '-DWHM_VERSION_STR="%s"' % ver
+    stamp = hashlib.sha256(json.dumps([CFLAGS, inc, vdef, FW_RENAMES, MALLOC_RENAMES]).encode()).hexdigest()[:16]
+    stamp_f = os.path.join(b, "obj", "flags.stamp")
+    force = not os.path.exists(stamp_f) or open(stamp_f).read() != stamp
+    units = []      # (src, obj, flags, renames)
+    for s in FW_SOURCES:
+        units.append((os.path.join(REPO, "main", s + ".c"), os.path.join(b, "obj", "fw", s + ".o"),
+                      CFLAGS + ["--coverage"] + inc + [vdef], dict(FW_RENAMES, **MALLOC_RENAMES)))
+    for s in IDF_SOURCES:
+        units.append((os.path.join(comp, s + ".c"), os.path.join(b, "obj", "idf", os.path.basename(s) + ".o"),
+                      CFLAGS + ["-w", "-I" + os.path.join(b, "cfg_ip4")] + inc, dict(IDF_RENAMES, **MALLOC_RENAMES)))
+    for s in sorted(os.listdir(os.path.join(HERE, "rt"))):
+        if s.endswith(".c"):
+            units.append((os.path.join(HERE, "rt", s), os.path.join(b, "obj", "rt", s[:-2] + ".o"),
+                          CFLAGS + inc + [vdef], None))
+    todo = [u for u in units if force or deps_newer(u[1], u[1][:-2] + ".d")]
+    errors = []
+    lock = threading.Lock()
+
+    def one(u):
+        src, obj, flags, ren = u
+        os.makedirs(os.path.dirname(obj), exist_ok=True)
+        r = subprocess.run(["gcc"] + flags + ["-MMD", "-MF", obj[:-2] + ".d", "-c", src, "-o", obj],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and ren:
+            try:
+                objcopy_renames(obj, ren)
+            except subprocess.CalledProcessError as e:
+                r = e
+        with lock:
+            if r.returncode:
+                errors.append((src, (r.stderr or "")[-3000:]))
+                try:
+                    os.unlink(obj)
+                except OSError:
+                    pass
+            elif r.stderr and r.stderr.strip() and not quiet:
+                print(r.stderr.rstrip())
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 2) as ex:
+        list(ex.map(one, todo))
+    if errors:
+        for src, err in errors:
+            print("---- %s\n%s" % (os.path.relpath(src, REPO), err))
+        die("build failed (%d of %d units)" % (len(errors), len(todo)), 1)
+    with open(stamp_f, "w") as f:
+        f.write(stamp)
+    # nothing of the firmware's reaches the host's clock, files or heap
+    fw_objs = [u[1] for u in units if u[1].startswith(os.path.join(b, "obj", "fw"))]
+    nm = subprocess.run(["nm", "-u"] + fw_objs, capture_output=True, text=True, check=True).stdout
+    leaks = sorted({l.split()[-1] for l in nm.splitlines() if l.strip().startswith("U ")} & FW_FORBIDDEN)
+    if leaks:
+        die("the firmware's objects still call the host directly: %s - add them to FW_RENAMES" %
+            ", ".join(leaks), 1)
+    out = os.path.join(b, "vpanel")
+    objs = [u[1] for u in units]
+    if todo or not os.path.exists(out) or any(os.path.getmtime(o) > os.path.getmtime(out) for o in objs):
+        run(["gcc", "-m32", "-no-pie", "-rdynamic", "--coverage", "-o", out] + objs + ["-lpthread", "-lm"])
+        # a fresh build: last runs' counters no longer match its objects
+        shutil.rmtree(os.path.join(b, "gcov"), ignore_errors=True)
+        if not quiet:
+            say("built %s (%s; %d units compiled)" % (os.path.relpath(out, REPO), ver, len(todo)))
+    elif not quiet:
+        say("%s is up to date (%s)" % (os.path.relpath(out, REPO), ver))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# the namespaces: the fleet's LAN (this process, the bench computer) and one
+# per panel
+# ---------------------------------------------------------------------------
+def pdeathsig():
+    """a child that dies with this process"""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def enter_lan():
+    """re-run this command in a network and mount namespace of its own: its
+    bridge, its /etc/hosts; the host's own network is never touched"""
+    if os.environ.get("VFLEET_INNER") == "1":
+        return
+    need_tools(["ip", "unshare", "nsenter", "mount"])
+    env = dict(os.environ, VFLEET_INNER="1")
+    base = ["unshare", "--net", "--mount", "--fork", "--propagation", "private", "--kill-child"]
+    if os.geteuid() != 0:
+        base = ["unshare", "--user", "--map-root-user"] + base[1:]
+    args = base + ["--", sys.executable, os.path.abspath(__file__)] + sys.argv[1:]
+    try:
+        os.execvpe(args[0], args, env)
+    except OSError as e:
+        die("cannot enter a namespace (%s) - run with sudo" % e)
+
+
+def ip(*a, ns_pid=None):
+    cmd = (["nsenter", "--net=/proc/%d/ns/net" % ns_pid, "--"] if ns_pid else []) + ["ip"] + list(a)
+    run(cmd, stdout=subprocess.DEVNULL)
+
+
+def lan_up(names, run_dir):
+    ip("link", "set", "lo", "up")
+    ip("link", "add", BRIDGE, "type", "bridge")
+    ip("addr", "add", "%s.2/24" % SUBNET, "dev", BRIDGE)
+    ip("link", "set", BRIDGE, "up")
+    hosts = os.path.join(run_dir, "hosts")
+    with open(hosts, "w") as f:
+        f.write("127.0.0.1 localhost\n%s.2 bench\n" % SUBNET)
+        for i, n in enumerate(names):
+            f.write("%s.%d %s.local %s\n" % (SUBNET, 11 + i, n.lower(), n.lower()))
+    run(["mount", "--bind", hosts, "/etc/hosts"])
+
+
+# ---------------------------------------------------------------------------
+# a panel: its namespace, its process, its USB console
+# ---------------------------------------------------------------------------
+class Panel:
+    def __init__(self, fleet, i, name):
+        self.fleet, self.i, self.name = fleet, i, name
+        self.dir = os.path.join(STATE, "panels", name)
+        os.makedirs(self.dir, exist_ok=True)
+        self.ip = "%s.%d" % (SUBNET, 11 + i)
+        self.mac = "02:57:48:4d:00:%02x" % (i + 1)
+        self.ppm = PPM[i % len(PPM)]
+        self.holder = None
+        self.proc = None
+        self.master = self.slave = None
+        self.tty_link = os.path.join(fleet.run_dir, "tty", name)
+        self.boots = self._boots()
+        self.lines = []                     # (t, text): what it printed this run
+        self.lk = threading.Lock()
+        self.partial = b""
+        self.log = open(os.path.join(fleet.run_dir, "%s.console.log" % name), "a", buffering=1)
+        self.errlog_path = os.path.join(fleet.run_dir, "%s.stderr.log" % name)
+        self.stopping = False
+        self.resets = []                    # (t, reason)
+        self.dropped = 0
+
+    def _boots(self):
+        try:
+            with open(os.path.join(self.dir, "boots")) as f:
+                return int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+
+    def netns(self):
+        self.holder = subprocess.Popen(["unshare", "--net", "--", "sleep", "infinity"], preexec_fn=pdeathsig)
+        mine = os.readlink("/proc/self/ns/net")
+        for _ in range(200):
+            try:
+                if os.readlink("/proc/%d/ns/net" % self.holder.pid) != mine:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.01)
+        else:
+            die("%s: its namespace did not come up" % self.name)
+        host_end = "vfh%d" % self.i
+        ip("link", "add", host_end, "type", "veth", "peer", "name", "wlan0", "netns", str(self.holder.pid))
+        ip("link", "set", host_end, "master", BRIDGE)
+        ip("link", "set", host_end, "up")
+        p = self.holder.pid
+        ip("link", "set", "lo", "up", ns_pid=p)
+        ip("addr", "add", "%s/24" % self.ip, "brd", "%s.255" % SUBNET, "dev", "wlan0", ns_pid=p)
+        ip("link", "set", "wlan0", "up", ns_pid=p)
+        ip("route", "add", "default", "dev", "wlan0", ns_pid=p)
+
+    def link(self, up):
+        """the panel's 'radio': down, it loses its access point (beacon timeout)"""
+        ip("link", "set", "vfh%d" % self.i, "up" if up else "down")
+
+    # -- the USB console --------------------------------------------------
+    def plug(self):
+        self.master, self.slave = pty.openpty()
+        tty.setraw(self.slave)
+        attrs = termios.tcgetattr(self.slave)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(self.slave, termios.TCSANOW, attrs)
+        os.set_blocking(self.master, False)
+        name = os.ttyname(self.slave)
+        os.makedirs(os.path.dirname(self.tty_link), exist_ok=True)
+        tmp = self.tty_link + ".new"
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        os.symlink(name, tmp)
+        os.replace(tmp, self.tty_link)
+
+    def unplug(self):
+        try:
+            os.unlink(self.tty_link)
+        except OSError:
+            pass
+        for fd in (self.master, self.slave):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.master = self.slave = None
+
+    # -- the process ------------------------------------------------------
+    def start(self, reset="POWERON"):
+        self.boots += 1
+        with open(os.path.join(self.dir, "boots"), "w") as f:
+            f.write("%d\n" % self.boots)
+        gcov = os.path.join(STATE, "gcov", self.name)
+        os.makedirs(gcov, exist_ok=True)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TZ": "UTC0", "GCOV_PREFIX": gcov,
+               "GCOV_PREFIX_STRIP": "0", "LANG": "C"}
+        cmd = ["nsenter", "--net=/proc/%d/ns/net" % self.holder.pid, "--", self.fleet.vpanel,
+               "--dir", self.dir, "--name", self.name, "--index", str(self.i), "--mac", self.mac,
+               "--tsf-epoch-ns", str(self.fleet.tsf_epoch), "--reset", reset, "--ppm", str(self.ppm),
+               "--boots", str(self.boots), "--fw-image", FW_IMAGE, "--partitions", PARTITIONS]
+        err = open(self.errlog_path, "ab")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                     env=env, preexec_fn=pdeathsig, bufsize=0)
+        err.close()
+        self.note("===== boot %d (reset %s)" % (self.boots, reset))
+        threading.Thread(target=self._out, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self._in, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self._watch, args=(self.proc,), daemon=True).start()
+
+    def note(self, s):
+        self.log.write("%s | %s\n" % (stamp(), s))
+
+    def _keep(self, raw):
+        txt = raw.decode("utf-8", "replace").replace("\r", "")
+        now = time.time()
+        with self.lk:
+            self.lines.append((now, txt))
+        self.log.write("%s | %s\n" % (stamp(now), txt))
+
+    def _out(self, proc):
+        """the panel's stdout: to its log, and to the USB port as the
+        device's driver sends it (LF -> CRLF); dropped when no one reads
+        and the port's buffer is full, as USB-Serial-JTAG drops"""
+        fd = proc.stdout.fileno()
+        while True:
+            try:
+                b = os.read(fd, 4096)
+            except OSError:
+                b = b""
+            if not b:
+                break
+            self.partial += b
+            while b"\n" in self.partial:
+                ln, self.partial = self.partial.split(b"\n", 1)
+                self._keep(ln)
+            m = self.master
+            if m is not None:
+                data = b.replace(b"\n", b"\r\n")
+                try:
+                    os.write(m, data)
+                except BlockingIOError:
+                    self.dropped += len(data)
+                except OSError:
+                    pass
+        if self.partial:
+            self._keep(self.partial)
+            self.partial = b""
+
+    def _in(self, proc):
+        """the USB port's bytes to the panel's stdin (CR -> LF: the device's
+        driver, ESP_LINE_ENDINGS_CR)"""
+        while proc.poll() is None:
+            m = self.master
+            if m is None:
+                time.sleep(0.05)
+                continue
+            try:
+                r, _, _ = select.select([m], [], [], 0.2)
+            except (OSError, ValueError):
+                time.sleep(0.05)
+                continue
+            if not r:
+                continue
+            try:
+                b = os.read(m, 4096)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                time.sleep(0.05)
+                continue
+            if not b:
+                continue
+            try:
+                proc.stdin.write(b.replace(b"\r", b"\n"))
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                break
+
+    def send(self, line):
+        """a line typed at the console by the runner itself"""
+        self.note(">>> " + line)
+        try:
+            self.proc.stdin.write(line.encode() + b"\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, AttributeError):
+            pass
+
+    def mark(self):
+        with self.lk:
+            return len(self.lines)
+
+    def since(self, m):
+        with self.lk:
+            return [t for _, t in self.lines[m:]]
+
+    def wait(self, rx, m, timeout):
+        rx = re.compile(rx)
+        end = time.time() + timeout
+        while time.time() < end:
+            for t in self.since(m):
+                h = rx.search(t)
+                if h:
+                    return h
+            time.sleep(0.05)
+        return None
+
+    def cmd(self, line, until, timeout=6.0):
+        m = self.mark()
+        self.send(line)
+        return self.wait(until, m, timeout)
+
+    def _watch(self, proc):
+        code = proc.wait()
+        if proc is not self.proc:
+            return
+        reason = RESET_OF_EXIT.get(code)
+        if self.stopping or self.fleet.stopping:
+            return
+        if code == EXIT_OFF:
+            self.note("===== powered off")
+            return
+        if code == EXIT_FATAL:
+            self.note("===== the RUNTIME failed (not the firmware) - see %s" % self.errlog_path)
+            say("%s: the virtual panel's runtime failed - %s" % (self.name, self.errlog_path))
+            return
+        if reason is None:
+            reason = "PANIC"
+            self.note("===== the process ended by %s - a crash the panic handler did not catch" %
+                      ("signal %d" % -code if code < 0 else "exit %d" % code))
+        self.resets.append((time.time(), reason))
+        self.note("===== reset: %s - USB unplugged, the panel restarts" % reason)
+        # the USB device goes away with the chip, and comes back as it boots
+        self.unplug()
+        time.sleep(0.4)
+        if self.stopping or self.fleet.stopping:
+            return
+        self.plug()
+        self.start(reason)
+
+    def stop(self):
+        self.stopping = True
+        p = self.proc
+        if p and p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+            try:
+                p.wait(8)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        self.unplug()
+        if self.holder and self.holder.poll() is None:
+            self.holder.kill()
+
+    def glass(self):
+        """(flips, uptime_us, tsf_us, rgb): what the panel shows now"""
+        path = os.path.join(self.dir, "glass.bin")
+        for _ in range(20):
+            try:
+                with open(path, "rb") as f:
+                    b = f.read()
+            except OSError:
+                return None
+            if len(b) < 64 or b[:8] != b"VFGLASS1":
+                return None
+            seq, w, h, flips = struct.unpack_from("<IIII", b, 8)
+            up, tsf = struct.unpack_from("<QQ", b, 24)
+            if seq % 2 == 0:
+                seq2 = struct.unpack_from("<I", b, 8)[0]
+                if seq2 == seq:
+                    return flips, up, tsf, b[64:64 + w * h * 3]
+            time.sleep(0.002)
+        return None
+
+
+def stamp(t=None):
+    t = time.time() if t is None else t
+    return "%s.%03d" % (time.strftime("%H:%M:%S", time.localtime(t)), int(t * 1000) % 1000)
+
+
+# ---------------------------------------------------------------------------
+# the fleet
+# ---------------------------------------------------------------------------
+class Fleet:
+    def __init__(self, names, vpanel, run_dir):
+        self.names, self.vpanel, self.run_dir = names, vpanel, run_dir
+        os.makedirs(run_dir, exist_ok=True)
+        self.tsf_epoch = time.monotonic_ns() - 3_600_000_000_000   # the AP has been up an hour
+        self.stopping = False
+        self.panels = [Panel(self, i, n) for i, n in enumerate(names)]
+
+    def up(self):
+        lan_up(self.names, self.run_dir)
+        for p in self.panels:
+            p.netns()
+            p.plug()
+        for p in self.panels:
+            p.start("POWERON")
+            time.sleep(0.15)        # not all in the same instant (a real fleet never is)
+
+    def stop(self):
+        self.stopping = True
+        for p in self.panels:
+            p.stop()
+
+    def panel(self, name):
+        for p in self.panels:
+            if p.name.lower() == name.lower():
+                return p
+        return None
+
+    def wait_prompt(self, timeout=20):
+        """every panel has started its console (its first prompt)"""
+        end = time.time() + timeout
+        for p in self.panels:
+            if not p.wait(r"WHM console - up/down for history", 0, max(0.1, end - time.time())):
+                return p.name
+        return None
+
+
+# ---------------------------------------------------------------------------
+# provisioning: what a person does at each new panel's console
+# ---------------------------------------------------------------------------
+BRIEF = re.compile(r"brief: fw=(?P<fw>\S+) up=(?P<up>\d+) rst=(?P<rst>\S+) role=(?P<role>\S+) "
+                   r"anchor=(?P<anchor>\S+) key=(?P<key>\d) strict=(?P<strict>\d) "
+                   r"pins=(?P<pins>\d+)/(?P<pend>\d+)")
+
+
+def provisioned_path():
+    return os.path.join(STATE, "provisioned.json")
+
+
+def fleet_ready(fleet, timeout=60):
+    """One answers 'fleet status brief' for every panel: anchor One, keyed,
+    strict, every other panel approved"""
+    one = fleet.panels[0]
+    end = time.time() + timeout
+    last = {}
+    while time.time() < end:
+        m = one.mark()
+        one.send("fleet status brief")
+        time.sleep(2.5)
+        got = {}
+        for t in one.since(m):
+            r = re.search(r"\[(\w+)\] status brief -> (?:rc -?\d+: )?(.*)$", t)
+            if r:
+                b = BRIEF.search(r.group(2))
+                if b:
+                    got[r.group(1)] = b.groupdict()
+            b = BRIEF.search(t)
+            if b and t.startswith("brief:"):
+                got[one.name] = b.groupdict()
+        last = got
+        ok = all(n in got and got[n]["anchor"] == one.name and got[n]["key"] == "1" and
+                 got[n]["strict"] == "1" and int(got[n]["pins"]) == len(fleet.panels) - 1
+                 for n in fleet.names)
+        if ok:
+            return True, got
+        time.sleep(1.0)
+    return False, last
+
+
+def provision(fleet):
+    """name, Wi-Fi, zone, elections; then the keys: each member approves
+    the anchor, the anchor approves each member (docs/SECURITY.md)"""
+    names = fleet.names
+    say("provisioning a new fleet: %s" % ", ".join(names))
+    for i, p in enumerate(fleet.panels):
+        steps = [("name %s" % p.name, r"node name: %s" % p.name),
+                 ("tz %s" % TZ, r"^tz|timezone"),
+                 ("sync auto", r"sync|auto"),
+                 ("sync prio %d" % (ANCHOR_PRIO if i == 0 else 100), r"sync prio: \d+"),
+                 ("wifi join %s %s" % (WIFI_SSID, WIFI_PASS), r"joining")]
+        for line, rx in steps:
+            if not p.cmd(line, rx, 8):
+                die("%s: no answer to '%s'" % (p.name, line.split()[0]), 1)
+    # every panel on the LAN with its address
+    for p in fleet.panels:
+        if not p.wait(r"STA got IP: %s" % re.escape(p.ip), 0, 30):
+            die("%s did not get its address %s" % (p.name, p.ip), 1)
+    time.sleep(3.0)
+    fps = {}
+    for p in fleet.panels:
+        h = p.cmd("keys", r"^me: %s fp ([0-9a-f]{16})" % p.name, 8)
+        if not h:
+            die("%s: no fingerprint in 'keys'" % p.name, 1)
+        fps[p.name] = h.group(1)
+    say("fingerprints: %s" % fps)
+    one = fleet.panels[0]
+    # each panel must have heard the others' IDENT (every 15 s) to approve them
+    time.sleep(16.0)
+    for p in fleet.panels[1:]:
+        if not p.cmd("keys approve %s %s" % (one.name, fps[one.name]), r"keys: ", 8):
+            die("%s: 'keys approve %s' got no answer" % (p.name, one.name), 1)
+    for p in fleet.panels[1:]:
+        if not one.cmd("keys approve %s %s" % (p.name, fps[p.name]), r"keys: ", 8):
+            die("%s: 'keys approve %s' got no answer" % (one.name, p.name), 1)
+    ok, got = fleet_ready(fleet, 90)
+    if not ok:
+        die("the fleet did not come together: %s" % got, 1)
+    with open(provisioned_path(), "w") as f:
+        json.dump({"panels": names, "fingerprints": fps, "when": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=1)
+    say("provisioned: %s" % {n: "%s/%s pins %s" % (g["role"], g["anchor"], g["pins"]) for n, g in got.items()})
+
+
+# ---------------------------------------------------------------------------
+# what the panels show: a strip of their glasses as a PNG
+# ---------------------------------------------------------------------------
+def png(path, w, h, rgb, scale=4):
+    rows = []
+    for y in range(h):
+        line = bytearray(b"\x00")
+        row = rgb[y * w * 3:(y + 1) * w * 3]
+        for x in range(w):
+            line += row[x * 3:x * 3 + 3] * scale
+        rows.extend([bytes(line)] * scale)
+    W, H = w * scale, h * scale
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b""))
+
+
+def snapshot(fleet, path):
+    """every panel's glass, side by side (a 2-pixel bezel between)"""
+    gl = [p.glass() for p in fleet.panels]
+    if any(g is None for g in gl):
+        return False
+    w, h, gap = 64, 64, 2
+    W = w * len(gl) + gap * (len(gl) - 1)
+    out = bytearray()
+    for y in range(h):
+        for k, g in enumerate(gl):
+            if k:
+                out += bytes((40, 40, 46)) * gap
+            out += g[3][y * w * 3:(y + 1) * w * 3]
+    png(path, W, h, bytes(out))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# coverage
+# ---------------------------------------------------------------------------
+def coverage(report_dir=None, quiet=False):
+    """line and function coverage of the firmware's sources, every panel's
+    runs together (counters add across boots and panels)"""
+    gdir = os.path.join(STATE, "gcov")
+    obj_fw = os.path.join(STATE, "obj", "fw")
+    if not os.path.isdir(gdir):
+        say("no coverage yet (run 'bench' or 'up' first)")
+        return None
+    lines = {}       # file -> {line: count}
+    funcs = {}       # file -> {name: count}
+    for pname in sorted(os.listdir(gdir)):
+        d = os.path.join(gdir, pname) + obj_fw
+        if not os.path.isdir(d):
+            continue
+        for s in FW_SOURCES:
+            gcda = os.path.join(d, s + ".gcda")
+            gcno = os.path.join(obj_fw, s + ".gcno")
+            if not os.path.exists(gcda) or not os.path.exists(gcno):
+                continue
+            work = os.path.join(STATE, "cov-work", pname)
+            os.makedirs(work, exist_ok=True)
+            shutil.copy(gcno, os.path.join(work, s + ".gcno"))
+            shutil.copy(gcda, os.path.join(work, s + ".gcda"))
+            r = subprocess.run(["gcov", "--json-format", "--stdout", "-o", work,
+                                os.path.join(REPO, "main", s + ".c")], capture_output=True, text=True,
+                               cwd=work)
+            for doc in r.stdout.splitlines():
+                if not doc.strip().startswith("{"):
+                    continue
+                j = json.loads(doc)
+                for fobj in j.get("files", []):
+                    fn = os.path.relpath(fobj["file"], REPO) if os.path.isabs(fobj["file"]) else fobj["file"]
+                    if not fn.startswith("main/"):
+                        continue
+                    L = lines.setdefault(fn, {})
+                    for ln in fobj.get("lines", []):
+                        L[ln["line_number"]] = L.get(ln["line_number"], 0) + ln["count"]
+                    F = funcs.setdefault(fn, {})
+                    for fu in fobj.get("functions", []):
+                        F[fu["name"]] = F.get(fu["name"], 0) + fu["execution_count"]
+    if not lines:
+        say("no coverage data found")
+        return None
+    rows = []
+    tl = th = tf = tfh = 0
+    for fn in sorted(lines):
+        L, F = lines[fn], funcs.get(fn, {})
+        n, hit = len(L), sum(1 for c in L.values() if c > 0)
+        fn_n, fn_hit = len(F), sum(1 for c in F.values() if c > 0)
+        rows.append((fn, hit, n, fn_hit, fn_n))
+        tl, th, tf, tfh = tl + n, th + hit, tf + fn_n, tfh + fn_hit
+    out = ["coverage of the firmware (main/), every panel and boot of these runs together:",
+           "  %-24s %7s %7s %6s   %s" % ("file", "lines", "of", "%", "functions")]
+    for fn, hit, n, fh, fnn in rows:
+        out.append("  %-24s %7d %7d %5.1f%%   %d/%d" % (fn, hit, n, 100.0 * hit / max(n, 1), fh, fnn))
+    out.append("  %-24s %7d %7d %5.1f%%   %d/%d" % ("ALL", th, tl, 100.0 * th / max(tl, 1), tfh, tf))
+    text = "\n".join(out)
+    if not quiet:
+        print(text)
+    if report_dir:
+        os.makedirs(report_dir, exist_ok=True)
+        with open(os.path.join(report_dir, "coverage.txt"), "w") as f:
+            f.write(text + "\n")
+            f.write("\nfunctions never run:\n")
+            for fn in sorted(funcs):
+                for name, c in sorted(funcs[fn].items()):
+                    if c == 0:
+                        f.write("  %s: %s\n" % (fn, name))
+        with open(os.path.join(report_dir, "coverage.json"), "w") as f:
+            json.dump({"files": {fn: {"lines_hit": h, "lines": n, "functions_hit": fh, "functions": fnn}
+                                 for fn, h, n, fh, fnn in rows},
+                       "total": {"lines_hit": th, "lines": tl, "functions_hit": tfh, "functions": tf}},
+                      f, indent=1)
+    return th, tl
+
+
+# ---------------------------------------------------------------------------
+# the commands
+# ---------------------------------------------------------------------------
+def new_run_dir(tag):
+    d = os.path.join(STATE, "runs", time.strftime("%Y%m%d-%H%M%S") + "-" + tag)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def start_fleet(tag, provision_if_needed=True):
+    vp = build(quiet=True)
+    enter_lan()                  # (re-runs this command inside the namespaces)
+    run_dir = new_run_dir(tag)
+    fleet = Fleet(PANELS, vp, run_dir)
+
+    def on_term(sig, frame):
+        fleet.stop()
+        sys.exit(130)
+    signal.signal(signal.SIGTERM, on_term)
+    fleet.up()
+    late = fleet.wait_prompt(30)
+    if late:
+        fleet.stop()
+        die("%s did not start its console (see %s)" % (late, run_dir), 1)
+    if provision_if_needed and not os.path.exists(provisioned_path()):
+        provision(fleet)
+    return fleet
+
+
+def cmd_build(a):
+    build(a.jobs)
+
+
+def cmd_up(a):
+    fleet = start_fleet("up", provision_if_needed=not a.no_provision)
+    say("the fleet is up - %s" % ", ".join("%s %s (console %s)" % (p.name, p.ip, p.tty_link) for p in fleet.panels))
+    say("attach: python3 -m serial.tools.miniterm %s 115200 (from any shell); the LAN: "
+        "sudo nsenter --net=/proc/%d/ns/net --mount=/proc/%d/ns/mnt bash" %
+        (fleet.panels[0].tty_link, os.getpid(), os.getpid()))
+    say("Ctrl-C stops it")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    fleet.stop()
+
+
+def cmd_bench(a):
+    fleet = start_fleet("bench")
+    out = os.path.join(fleet.run_dir, "bench")
+    ok, got = fleet_ready(fleet, 120)
+    if not ok:
+        say("the fleet is not ready (%s) - running the bench anyway" % got)
+    ttys = [p.tty_link for p in fleet.panels]
+    cmd = [sys.executable, BENCH, "--port", ttys[0]]
+    for t in ttys[1:]:
+        cmd += ["--watch", t]
+    cmd += ["--out", out, "--known-hosts", os.path.join(fleet.run_dir, "known_hosts")]
+    if a.only:
+        cmd += ["--only", a.only]
+    if "--no-ssh" not in a.rest:
+        cmd += ["--no-ssh"]          # SSH: slice 3
+    if "--no-reboot" not in a.rest and "I" not in (a.only or ""):
+        pass
+    cmd += a.rest
+    say("the bench: %s" % " ".join(os.path.relpath(c, REPO) if c.startswith(REPO) else c for c in cmd))
+    looks = os.path.join(fleet.run_dir, "looks")
+    os.makedirs(looks, exist_ok=True)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in p.stdout:
+        sys.stdout.write(line)
+        m = re.match(r"^(LOOK|LISTEN)\s+(\S+)", line)
+        if m:
+            snapshot(fleet, os.path.join(looks, "%s-%s.png" % (m.group(2), time.strftime("%H%M%S"))))
+    rc = p.wait()
+    snapshot(fleet, os.path.join(fleet.run_dir, "end.png"))
+    fleet.stop()
+    for pn in fleet.panels:
+        if pn.resets:
+            say("%s reset during the run: %s" % (pn.name, ", ".join(r for _, r in pn.resets)))
+    coverage(fleet.run_dir)
+    say("the run: %s (bench exit %d)" % (fleet.run_dir, rc))
+    sys.exit(rc)
+
+
+def cmd_provision(a):
+    if os.path.exists(provisioned_path()):
+        say("already provisioned (%s) - 'reset' first for a new fleet" % provisioned_path())
+        return
+    fleet = start_fleet("provision")
+    fleet.stop()
+
+
+def cmd_cover(a):
+    coverage(os.path.join(STATE, "coverage"))
+
+
+def cmd_reset(a):
+    for d in ("panels", "gcov", "cov-work"):
+        shutil.rmtree(os.path.join(STATE, d), ignore_errors=True)
+    try:
+        os.unlink(provisioned_path())
+    except OSError:
+        pass
+    say("the panels are forgotten (NVS, SD cards, flash, clocks, coverage); runs/ kept")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="\n\n".join(__doc__.split("\n\n")[1:]))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build", help="compile the virtual panel")
+    b.add_argument("-j", "--jobs", type=int, default=None)
+    b.set_defaults(fn=cmd_build)
+    u = sub.add_parser("up", help="run the fleet until Ctrl-C")
+    u.add_argument("--no-provision", action="store_true", help="a new fleet stays as it boots (SoftAP, unnamed)")
+    u.set_defaults(fn=cmd_up)
+    be = sub.add_parser("bench", help="run tools/bench/whm_bench.py against the fleet")
+    be.add_argument("--only", default="A,B,C,D", help="the bench's sections (slice 1: A-D)")
+    be.add_argument("rest", nargs=argparse.REMAINDER, help="-- then the bench's own options")
+    be.set_defaults(fn=cmd_bench)
+    pr = sub.add_parser("provision", help="set up a new fleet (names, Wi-Fi, keys) and stop")
+    pr.set_defaults(fn=cmd_provision)
+    c = sub.add_parser("cover", help="coverage of the runs so far")
+    c.set_defaults(fn=cmd_cover)
+    r = sub.add_parser("reset", help="forget the panels")
+    r.set_defaults(fn=cmd_reset)
+    a = ap.parse_args()
+    if getattr(a, "rest", None) and a.rest[:1] == ["--"]:
+        a.rest = a.rest[1:]
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

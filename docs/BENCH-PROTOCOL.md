@@ -425,7 +425,8 @@ panels say and count. Sections (`--only` / `--skip` take the letters):
 - **G** sound: a tone on One, a tone and the chime on every panel at once,
   `audio`. LISTEN.
 - **H** `fleet ota @one.local` without force: One is the source, the
-  members are "already at" rc9 - the version check, no download.
+  members are "already at" the release they run - the version check, no
+  download.
 - **I** `fleet @Two reboot`: Two back within 150 s - `rst=sw`, its fleet
   key, strict and pins as before; One heard nothing wrong of it
   (`--no-reboot` skips).
@@ -443,7 +444,11 @@ hardware: `python3 tools/bench/test_bench.py` runs it against a model of
 the fleet and 12 planted faults (rc10: 15, and a `--music` run; a release
 gate). The screens themselves - what the music screen and the home row
 draw, pixel for pixel - are the screen simulator's (tools/screens, a
-release gate); the bench is where a camera sees them.
+release gate); the bench is where a camera sees them. (rc11) The whole
+firmware on a virtual panel - main/*.c as released, its console, screens
+and settings, no hardware - is tools/vfleet's smoke run (a release gate);
+this bench run against three virtual panels is written but not yet run
+end to end (tools/vfleet/README.md).
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

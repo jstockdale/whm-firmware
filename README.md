@@ -74,6 +74,9 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
 
 ## Console (the greatest hits)
 
+    help [verb]             # every verb and every word it takes (rc11: the
+                            # whole table - a release gate reads each
+                            # handler and fails on a word 'help' leaves out)
     status                  # sync, ident (fp/pins/seal), audio servo, heap;
                             # each peer's whole version (rc7: rc10 too)
     sync auto|anchor|prio   # elections; 'sync media <host>' replicates SD
@@ -280,7 +283,10 @@ grace window on one panel).
     tools/           whm_bridge.py, whm_viewer.html, whm_oracle_diff.py;
                      the harnesses (walker, video, screens - the home and
                      music screens drawn by the real ui.c, pixel for
-                     pixel - pinstore, ota, hub75) and the bench run
+                     pixel - pinstore, ota, hub75) and the bench run;
+                     vfleet (rc11) - the virtual fleet: the whole
+                     firmware, main/*.c as released, on virtual panels on
+                     this computer (tools/vfleet/README.md)
     dist-flash/      release-shaped flash set (flash.sh, FLASHING.md)
 
 ## Field record

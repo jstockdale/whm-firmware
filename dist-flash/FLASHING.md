@@ -37,6 +37,11 @@ From 0.74.2-rc9 (rc10): nothing to do. The music screen gains `mp3
 span on|off` and `mp3 layout wall` (new settings; a panel taken back
 to rc9 with the wall saved draws the full layout). See docs/MP3.md 9a.
 
+From 0.74.2-rc10 (rc11): nothing to do - no new setting, no new key.
+`help` now lists every word each verb takes (`help mp3` included);
+the info screens no longer read the NTP setting from NVS on every
+frame (they asked the settings broker 2 to 9 times a frame).
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity

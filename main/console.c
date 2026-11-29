@@ -2225,7 +2225,8 @@ static int cmd_text(int argc, char **argv)
             int v = atoi(argv[++fi]);
             if (v >= 5 && v <= 120) speed = (uint16_t)v;
         } else {
-            printf("usage: text [--span] [--size 1|2|auto] "
+            printf("usage: text [--over] [--band] [--pos top|mid|bottom] "
+                   "[--span] [--size 1|2|auto] "
                    "[--scroll auto|off|read|bounce|loop] [--speed n] "
                    "<msg>\n");
             printf("  local by default; 'fleet text ...' mirrors; "
@@ -2316,19 +2317,19 @@ static const cmd_ent_t k_cmds[] = {
     { "tsf",        "tsf",                            "TSF clock + drift ppm",         cmd_tsf },
     { "sensors",    "sensors",                        "IMU / temp+RH / RTC one-shot",  cmd_sensors },
     { "rtc",        "rtc [set Y-M-D H:M:S]",          "hardware clock (local time)",   cmd_rtc },
-    { "ntp",        "ntp [status|on|off|server <h>|interval <m>|sync]",
+    { "ntp",        "ntp [status|on|off|server <host|clear>|interval <min>|sync]",
                                                       "SNTP -> RTC discipline",        cmd_ntp },
-    { "tz",         "tz [posix-string|clear]",        "timezone for RTC/clock",        cmd_tz },
+    { "tz",         "tz [<city|region>|<posix>|list|clear]", "timezone for RTC/clock",  cmd_tz },
     { "sysinfo",    "sysinfo",                        "heap, uptime, versions",        cmd_sysinfo },
     { "sd",         "sd info|mount|unmount|bench|ls|format",
                                                       "card ops; format = full-card, confirmed", cmd_sd },
     { "audio",      "audio",                          "tone + mic RMS test",           cmd_audio },
     { "brightness", "brightness <0-255>",             "live + saved",                  cmd_brightness },
-    { "screen",     "screen <name>|next|back|auto|list|bootmode",
+    { "screen",     "screen <name>|next|back|auto|list|bootmode <home|auto>",
                                                       "info screens",                  cmd_screen },
     { "pattern",    "pattern <name|off> (walker, wander, ...)",             "validation patterns",           cmd_pattern },
     { "name",       "name [id|clear]",                "node identity (prompt, SSID)",  cmd_name },
-    { "ota",        "ota <host|url> | status",        "over-the-air update (staged)",  cmd_ota },
+    { "ota",        "ota <host|url> [force] | status", "over-the-air update (staged)", cmd_ota },
     { "factory",    "factory confirm",                "erase all settings + reboot",   cmd_factory },
     { "oracle",     "oracle",                         "consult the eight ball",        cmd_oracle },
     { "fleet",      "fleet [@node] <console line>",   "run a command fleet-wide or on one node",   cmd_fleet },
@@ -2337,27 +2338,27 @@ static const cmd_ent_t k_cmds[] = {
     { "secure",     "secure [strict on|off|auto] [rekey]", "state-plane seal status/enforce", cmd_secure },
     { "keys",       "keys [approve <name> [fp]] [forget <name>] [push [@name]]", "identity, approved pins, pending", cmd_keys },
     { "status",     "status [brief]",                 "fleet + software state (see sysinfo for hw); brief: one line", cmd_status },
-    { "clock",      "clock label <..> | 12|24",       "clock label / 12-24h display",    cmd_clock },
+    { "clock",      "clock 12|24 | clock label <text>|tz|off", "12-24h display / the label above the face", cmd_clock },
     { "vol",        "vol [1-100]",                    "beep/chime/tone volume",        cmd_vol },
                 { "hud",        "hud [on|off]", "strip corner tags 1/2 2/2", cmd_hud },
-{ "walk",       "walk [l|r|stop|jump|to <x>|auto|speed|diag [off]|lat|stats]", "drive the walker (P1) / scroll", cmd_walk },
+{ "walk",       "walk [l|r|stop|jump|to <x>|auto|speed <x>|diag [on|off]|lat|stats|bench|pure on|off]", "drive the walker (P1) / scroll", cmd_walk },
 { "fw",         "",                               "",                                  cmd_fw },  /* hidden */
     { "chime",      "chime",                          "play the boot chime",           cmd_chime },
     { "tone",       "tone <hz> [ms]",                 "play one note",                 cmd_tone },
     { "wander",     "wander <idx> <n> [spd] | go",    "cross-panel sprite (P2b)",      cmd_wander },
-    { "sync",       "sync [auto|anchor|follow|prio|lead|media|conduct|join|off]", "fleet link (WHM-LINK.md)",      cmd_sync },
+    { "sync",       "sync [status|auto|anchor|follow [name]|prio <n>|lead <ms>|lead adapt on|off|media <host>|conduct|join <n>|discover|off]", "fleet link (WHM-LINK.md)", cmd_sync },
     { "mem",        "mem [tasks]",                    "heap audit (+per-task stack high-water)", cmd_mem },
     { "pad",        "pad [pair [secs]|forget]",       "BLE gamepad -> walker (Xbox/8BitDo/HOGP)", cmd_pad },
     { "ssh",        "ssh [keys|addkey [sd] <t> <b64>|rmkey <n>|newkey]",
                                                       "SSH server (pubkey-only, :22) status + keys", cmd_ssh_row },
-    { "ble",        "ble [pair [secs]|off]",          "wh-link BLE (pair window/status)", cmd_ble },
+    { "ble",        "ble [status|pair [secs]|off|forget|feed on|off|enable|disable]", "wh-link BLE (pair window/status)", cmd_ble },
     { "life",       "life [pal|next|reset]",          "game-of-life colors",           cmd_life },
-    { "mp3",        "mp3 [list|play n|next|prev|pause|stop|vol n|fleet play n|fleet next|fleet stop|fleet vol n|help]",
-                                                      "music; 'mp3 help': solo vs fleet show", cmd_mp3 },
-    { "timer",      "timer [start|stop|pause|reset|set|default]",
+    { "mp3",        "mp3 [status|list|scan|play [n]|next|prev|pause|stop|vol <n>|layout full|art|info|wall|span on|off|overlay on|off|dj [n|stop]|diag on|off|fleet play [n]|next|prev|pause|resume|stop|vol <n>|status|help]",
+                                                      "music; 'mp3 help': solo vs fleet show, the screen", cmd_mp3 },
+    { "timer",      "timer [start|stop|pause|reset|set <mm:ss>|default <mm:ss>]",
                                                       "countdown; beeps + grabs screen", cmd_timer },
-    { "stopwatch",  "stopwatch [start|stop|reset]",   "no-arg = status",               cmd_stopwatch },
-    { "text",       "text [--over --band --pos|--span|--size|--scroll] <msg>|clear",        "show a message on the panel",   cmd_text },
+    { "stopwatch",  "stopwatch [status|start|stop|reset]", "no-arg = status",          cmd_stopwatch },
+    { "text",       "text [--over|--band|--pos top|mid|bottom|--span|--size 1|2|auto|--scroll auto|off|read|bounce|loop|--speed <n>] <msg>|clear", "show a message on the panel", cmd_text },
     { "log",        "log error|warn|info|debug",      "background log level",          cmd_log },
     { "reboot",     "reboot",                         "restart the board",             cmd_reboot },
 };

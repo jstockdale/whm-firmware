@@ -24,13 +24,15 @@
  * making every consumer timezone-aware.
  *
  * NVS keys (namespace "whm"):
- *   ntp_en   u8   1 = enabled (default 1)
- *   ntp_srv  str  server hostname (default "pool.ntp.org")
- *   ntp_ivl  u16  sync interval in minutes (default 60, clamp 1..1440)
- *   tz       str  POSIX TZ (default "" -> UTC0)
+ *   ntp_en     u8   1 = enabled (default 1)
+ *   ntp_srv    str  server hostname (default "pool.ntp.org")
+ *   ntp_ivl_l  u8   sync interval in minutes, low byte  } default 60,
+ *   ntp_ivl_h  u8   sync interval in minutes, high byte } clamp 1..1440
+ *   tz         str  POSIX TZ (default "" -> UTC0)
  */
 #include "timesync.h"
 #include "settings.h"
+#include "nvs.h"                        /* ESP_ERR_NVS_NOT_FOUND */
 #include "sensors_test.h"
 
 #include <string.h>
@@ -58,24 +60,54 @@ static volatile int64_t s_last_sync_us = 0;
 
 /* ------------------------------------------------------------- internals */
 
+/* THE SETTINGS IN RAM (0.74.2-rc11). whm_timesync_state() runs on every
+   frame of every info screen (ui.c's status bar asks it twice, the home
+   screen once more) and asked NVS for ntp_en each time - and, once synced,
+   for the interval's two keys: until rc10 two to nine NVS broker round
+   trips a frame (a flash read and two task switches each; ~65 a second on
+   the home screen, measured on a virtual panel). They are read once and
+   kept; only this file writes them (whm_timesync_enable,
+   whm_timesync_set_interval - a fleet line or the console goes through
+   those), and a factory reset reboots. -1 / 0: not read yet. Kept only
+   when NVS answered - the value, or no such key (the default): a read
+   that failed otherwise (the broker's queue full for 2 s, a flash error)
+   gives the default this once, as every read did until rc10, and is
+   asked again next time - never kept until the next boot. A task that
+   reads one while another sets it sees the old value or the new one:
+   either is a value the setting had. */
+static volatile int8_t s_en_cache = -1;
+static volatile uint16_t s_ivl_cache = 0;
+
+static bool cfg_answered(esp_err_t e)
+{
+    return e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND;
+}
+
 static bool cfg_enabled(void)
 {
-    uint8_t en = 1;
-    whm_settings_get_u8("ntp_en", &en);
-    return en != 0;
+    int8_t c = s_en_cache;
+    if (c < 0) {
+        uint8_t en = 1;
+        esp_err_t e = whm_settings_get_u8("ntp_en", &en);
+        c = en != 0;
+        if (cfg_answered(e)) s_en_cache = c;
+    }
+    return c != 0;
 }
 
 static uint16_t cfg_interval_min(void)
 {
+    uint16_t c = s_ivl_cache;
+    if (c) return c;
     uint8_t lo = 0, hi = 0;
     uint16_t ivl = NTP_DEFAULT_IVL_MIN;
     /* stored as two u8s to keep the settings API minimal */
-    if (whm_settings_get_u8("ntp_ivl_l", &lo) == ESP_OK &&
-        whm_settings_get_u8("ntp_ivl_h", &hi) == ESP_OK) {
-        ivl = (uint16_t)((hi << 8) | lo);
-    }
+    esp_err_t e = whm_settings_get_u8("ntp_ivl_l", &lo);
+    if (e == ESP_OK) e = whm_settings_get_u8("ntp_ivl_h", &hi);
+    if (e == ESP_OK) ivl = (uint16_t)((hi << 8) | lo);
     if (ivl < 1) ivl = 1;
     if (ivl > 1440) ivl = 1440;
+    if (cfg_answered(e)) s_ivl_cache = ivl;
     return ivl;
 }
 
@@ -268,6 +300,7 @@ void whm_timesync_net_down(void)
 esp_err_t whm_timesync_enable(bool on)
 {
     ESP_RETURN_ON_ERROR(whm_settings_set_u8("ntp_en", on ? 1 : 0), TAG, "nvs");
+    s_en_cache = on ? 1 : 0;            /* (rc11) saved: the cache follows */
     if (on) {
         if (s_net_up) sntp_start_locked();
     } else {
@@ -304,6 +337,7 @@ esp_err_t whm_timesync_set_interval(uint16_t minutes)
     ESP_RETURN_ON_ERROR(whm_settings_set_u8("ntp_ivl_h",
                                             (uint8_t)(minutes >> 8)),
                         TAG, "nvs");
+    s_ivl_cache = minutes;              /* (rc11) both bytes saved */
     if (s_running) sntp_set_sync_interval((uint32_t)minutes * 60000U);
     return ESP_OK;
 }

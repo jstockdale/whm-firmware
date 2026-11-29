@@ -271,7 +271,10 @@ panel):
   title, the artist, the bar and the time across the strip.
 - `mp3 layout wall` – **one screen across the strip**: the art once, on
   the strip's first panel; the title, the artist, the bar and the time
-  across the others. Solo it is the full layout.
+  across the others. Solo it is the full layout. Back to each panel's
+  own picture: `mp3 layout full` (or `art`, `info`) – `fleet mp3 layout
+  full` for every panel; span keeps its own setting (`mp3 span off`).
+  `help mp3` lists every word (0.74.2-rc11).
 
 When: while the panel plays a fleet show (conducting or following) or
 holds its pause, on the fleet clock, in a strip of more than one panel
