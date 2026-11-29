@@ -254,6 +254,68 @@ engage. `mp3 dj stop` releases everyone.
 - `mp3 diag on|off` – 1 Hz `[A]` ledger (conductor phase; follower err,
   ppm, integrator, steps, beacon count/age).
 
+## 9a. The music screen across the strip (0.74.2-rc10)
+
+The owner: "we should allow the user to choose ... whether the music
+display text area is used as one big display or not", and a music mode
+"that uses the display as one big screen instead of many small ones".
+Two settings, each panel's own and saved (`fleet mp3 ...` sets every
+panel):
+
+- `mp3 span on|off` (default off) – the text of the full, art and info
+  layouts is **one display across the strip**. Full and art: under (or
+  over) each panel's art, one line – `title - artist` together, the
+  strip is wide enough – centred when it fits, else scrolling across all
+  the panels at the music screen's reading pace (1.2 s at the start, 45
+  ms a pixel, 1.2 s at the end, again); one progress bar. Info: the
+  title, the artist, the bar and the time across the strip.
+- `mp3 layout wall` – **one screen across the strip**: the art once, on
+  the strip's first panel; the title, the artist, the bar and the time
+  across the others. Solo it is the full layout.
+
+When: while the panel plays a fleet show (conducting or following) or
+holds its pause, on the fleet clock, in a strip of more than one panel
+(`wander <idx> <n>`, as the walker's). Solo – or a strip of 1, or no
+fleet clock – each panel is its own, exactly as with span off: the
+setting can stay on. `mp3 status` (and `mp3 layout` or `mp3 span` with no
+word) ends on a line saying the look and whether this panel draws the
+one display now, or why not. Only a panel showing the music screen
+draws it: `mp3 fleet play` switches the conductor to the music screen
+(as before), the followers stay on what they show – `fleet screen music`.
+
+How the panels agree without talking: every element is a pure function
+of the frame's line time on the fleet clock (TSF) and of the show – its
+downbeat and the track position at it, the same on every unit (rc10
+adds them to `whm_mp3_show_t`). The scroll's phase is the time since the
+downbeat; the bar and the time come from the show's clock, not the
+unit's own player (its byte count, its play state); each panel draws its
+own 64 px of the picture. A panel that joins late draws the slice it
+would have drawn anyway. Before the downbeat, and while a unit has not
+yet opened the show's track (a session is published before its track
+opens), the line and the bar are not drawn – one unit with the new
+title beside one still showing the last would be two titles in one
+line. The art and the sync line (`M conduct`, `S+0.3 +12p`) stay each
+panel's own.
+
+Residual: the duration is each unit's own estimate (the track's bytes
+over the mean bitrate of the frames it has decoded so far). On a CBR
+file every unit has the same; on a VBR file two units can differ by a
+second early in the track, until their means settle - and then the
+readout's total, where it straddles a seam, and the bar's end, where it
+crosses one, can differ between neighbours by a digit or a pixel.
+
+Tested by the screen simulator (`tools/screens`, a release gate): the
+real ui.c and gfx5x7.c on the host, one process per panel, against an
+oracle - the same code drawing the whole strip on one glass - at the
+lead-in, the downbeat, every phase of the scroll, the pause, past the
+end; strips of 2, 3 and 5; a late joiner; a unit whose own player lags
+the show; each panel its own when solo, in a strip of 1 and without the
+fleet clock; console.c's own `mp3` verb (extracted at build time). Every
+per-panel frame is the same as rc9's (9,504 cases). Found writing it,
+and fixed in gfx5x7.c: a scale-2 block straddling the left edge of the
+glass was dropped whole, so `text --span` (and the new one display)
+lost the column at x = 0 right of a seam.
+
 ## 10. Known limits (reviewed, not yet changed)
 
 From the 2026-11-27 adversarial review (docs/AUDIT-2026-11-27.md §C):

@@ -17,13 +17,16 @@ with every panel on 'fleet pattern walker'.
   python3 whm_bench.py --skip I --ask
 
 Sections: A One itself; B the fleet; C trust (the door); D display;
-E walker; F media and music (read-only unless --media / --music); G sound;
-H the OTA's skip path; I persistence (reboots REBOOT_PANEL); K restore
-(always runs, even after a failure or Ctrl-C).
+E walker; F media and music (the music screen's look - 'mp3 span', 'mp3
+layout wall' - set and put back; the rest read-only unless --media /
+--music, which also shows the one display across the strip in a show); G
+sound; H the OTA's skip path; I persistence (reboots REBOOT_PANEL); K
+restore (always runs, even after a failure or Ctrl-C).
 
 What it changes, and puts back: the patterns and screens (it ends on
 'pattern walker'), a text banner (cleared), the walker's inputs and speed
-(auto, at the speed it found), the life palette (the one it found). It
+(auto, at the speed it found), the life palette (the one it found), each
+panel's music layout and span setting (rc10: as it found them). It
 reboots one panel in I (--no-reboot skips it). It never touches Wi-Fi, a
 name, brightness, the clock, the SD card, the SSH keys or the fleet key; the
 one identity it plants - 'Bench', heard from this computer, pending - it
@@ -36,7 +39,7 @@ Everything goes to an output folder: the consoles' logs (One's and each
 Exit 0: no FAIL; 1: a FAIL; 2: a dependency, the port or the setup.
 """
 # ==================== EDIT IF NEEDED ====================
-VERSION = "0.74.2-rc9"            # what every panel should run
+VERSION = "0.74.2-rc10"           # what every panel should run
 PANELS = ["One", "Two", "Three"]  # the fleet; the FIRST is the anchor, on USB
 ONE_HOST = "one.local"            # the anchor's address (mDNS name or IP)
 ONE_MAC = "9C:CC:01:FB:84:B8"     # finds the anchor's USB port (/dev/serial/by-id)
@@ -1424,6 +1427,67 @@ class Bench:
                 self.one.run("mp3 fleet stop", settle=2.0)
         else:
             R.skip("F04", "mp3 fleet play: not without --music")
+        self.music_look()
+
+    # (rc10) the music screen's look on every panel - 'mp3 span', 'mp3 layout
+    # wall' - read, set, seen in a show (--music), and put back as found.
+    # A line's answer is its last line printed: 'mp3 layout' and 'mp3 span'
+    # end on the look line
+    LOOK = re.compile(r"music: layout (\w+), art overlay (on|off), span (on|off)")
+
+    def looks(self, line="mp3 layout"):
+        return self.query(line, r"^music: layout ")
+
+    def music_look(self):
+        R = self.rep
+        if not self.fleet_ok:
+            R.skip("F05", "the music screen's look: One is not the anchor")
+            return
+        found = {p: self.LOOK.search(v) for p, v in self.looks().items()}
+        ok = len(found) == len(PANELS) and all(found.values())
+        R.check(ok, "F05", "mp3 layout (layout, overlay, span): %s" % {
+            p: m.groups() if m else "?" for p, m in found.items()})
+        if not ok:
+            R.skip("F06", "the look not read from every panel - left as it is")
+            return
+        r = self.looks("mp3 span on")
+        R.check(len(r) == len(PANELS) and all(
+            (self.LOOK.search(v) or [0] * 4)[3] == "on" for v in r.values()),
+            "F06", "fleet mp3 span on: %s" % r)
+        r = self.looks("mp3 layout wall")
+        R.check(len(r) == len(PANELS) and all(
+            (self.LOOK.search(v) or [0] * 4)[1] == "wall" for v in r.values()),
+            "F07", "fleet mp3 layout wall: %s" % r)
+        if self.a.music:
+            self.one.run("mp3 fleet play 1", settle=4.0)
+            self.one.run("fleet screen music", settle=4.0)
+            r = self.looks()
+            m = {p: re.search(r"one display across (\d+) panels \(this is (\d+) of", v)
+                 for p, v in r.items()}
+            ok = (len(m) == len(PANELS) and all(m.values()) and
+                  len({x.group(1) for x in m.values()}) == 1 and
+                  len({x.group(2) for x in m.values()}) == len(PANELS))
+            R.check(ok, "F08", "in the show, every panel one display across the strip: %s" % r)
+            R.look("F08", "the wall: the art once, on the first panel; the title, the artist, "
+                   "the bar and the time across the others - one screen")
+            self.looks("mp3 layout full")
+            time.sleep(5.0)
+            R.look("F09", "span: each panel's art, and under it one line - 'title - artist' - "
+                   "across the whole strip (scrolling across it if it is long)")
+            self.one.run("mp3 fleet stop", settle=2.0)
+        else:
+            R.skip("F08", "the one display: not without --music (it needs a fleet show)")
+        for p, mm in found.items():
+            lay, span = mm.group(1), mm.group(3)
+            for line in ("mp3 layout %s" % lay, "mp3 span %s" % span):
+                if p == self.me:
+                    self.one.run(line, until=r"^music: layout ", timeout=4)
+                else:
+                    self.query("@%s %s" % (p, line), want=[p])
+        back = {p: self.LOOK.search(v) for p, v in self.looks().items()}
+        R.check(all(back.get(p) and back[p].groups() == mm.groups() for p, mm in found.items()),
+                "F10", "each panel's look as found: %s" % {
+                    p: m.groups() if m else "?" for p, m in back.items()})
 
     # -- G: sound ------------------------------------------------------------------------
     def sec_G(self):

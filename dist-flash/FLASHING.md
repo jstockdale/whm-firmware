@@ -33,6 +33,10 @@ one you do not know. A pin of the panel's own key (rc8 pinned its
 own IDENT) is not kept. Until a member runs rc9 it keeps trusting
 by TOFU; flash the anchor first, then `fleet ota`.
 
+From 0.74.2-rc9 (rc10): nothing to do. The music screen gains `mp3
+span on|off` and `mp3 layout wall` (new settings; a panel taken back
+to rc9 with the wall saved draws the full layout). See docs/MP3.md 9a.
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity
@@ -69,6 +73,9 @@ and unsealed packets sent from your computer, the HTTP token, SSH,
 the patterns and screens, the walker, the sounds, the OTA's skip
 path and one panel's reboot - and ends with `fleet pattern walker`.
 What only you can judge it prints as LOOK / LISTEN (`--ask` asks).
-Its logs and report go to a folder it names.
+Its logs and report go to a folder it names. rc10: it also sets each
+panel's music look (`mp3 span`, `mp3 layout wall`) and puts it back as
+found; with `--music`, in a show, every panel must say it draws the one
+display across the strip.
 
 Panel power from its own 5V supply, never the logic board's USB.

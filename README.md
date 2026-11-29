@@ -89,6 +89,13 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
     mp3 fleet play <n>      # EVERY unit, sample-synced; this unit conducts
     mp3 fleet next|prev|pause|resume|stop   # the whole show
     mp3 fleet vol <0-100>   # every unit's volume, one deadline (saved)
+    mp3 layout full|art|info|wall  # the music screen (saved); wall
+                            # (rc10): in a show, one screen across the
+                            # strip - the art on its first panel
+    mp3 span on|off         # (rc10) in a show, the music text is one
+                            # display across the strip ('wander' sets
+                            # it); solo, each panel its own. Every panel
+                            # of the strip on it: 'fleet screen music'
     mp3 diag off            # silence the 1Hz [A] ledger
     keys                    # this panel's fp + key; approved; pending
     keys approve <name> [fp]  # trust a panel (anchor: the fleet too)
@@ -270,7 +277,10 @@ grace window on one panel).
     components/whlink/                  BLE side-channel (verify.sh gate)
     docs/            SECURITY.md, rsk-architecture.md (library plan),
                      audits, watch-agent letters
-    tools/           whm_bridge.py, whm_viewer.html, whm_oracle_diff.py
+    tools/           whm_bridge.py, whm_viewer.html, whm_oracle_diff.py;
+                     the harnesses (walker, video, screens - the home and
+                     music screens drawn by the real ui.c, pixel for
+                     pixel - pinstore, ota, hub75) and the bench run
     dist-flash/      release-shaped flash set (flash.sh, FLASHING.md)
 
 ## Field record

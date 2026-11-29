@@ -169,10 +169,18 @@ uint16_t gfx_char(int16_t x, uint16_t y, char c, uint8_t scale,
         for (int col = m.l; col < m.l + m.w; col++) {
             if (bits & (0x80 >> col)) {
                 int px = x + (col - m.l) * scale;
-                if (px < 0 || px + (int)scale <= (int)s_clip_x0 ||
+                if (px + (int)scale <= (int)s_clip_x0 ||
                     px >= (int)s_clip_x1) continue;
+                /* (rc10) a block that starts left of the glass draws its
+                   part on it. Until rc10 it was dropped whole: at scale 2
+                   the column at x = 0 of the panel right of a seam went
+                   dark whenever a block straddled the seam ('text --span',
+                   and the music screen's one display across the strip) */
+                int pw = scale;
+                if (px < 0) { pw += px; px = 0; }
+                if (pw <= 0) continue;
                 whm_display_fill_rect((uint16_t)px, y + row * scale,
-                                      scale, scale, r, g, b);
+                                      (uint16_t)pw, scale, r, g, b);
             }
         }
     }

@@ -79,6 +79,10 @@ class Panel:
         self.trust = dict(unsigned=0, unapproved=0, badsig=0, replay=0, unchecked=0)
         self.ring, self.maxn = {}, {}
         self.speed, self.life = 1.0, "classic"
+        # (rc10) the music screen's look; Two's is not the factory one, so
+        # putting each panel's back is checked panel by panel
+        self.mlay, self.movl, self.mspan = ("info" if name == wb.PANELS[1] else
+                                            "full"), "on", "off"
         self.down_until = 0.0
         self.said = {}
 
@@ -118,6 +122,7 @@ class Fleet:
                 if a is not b:
                     a.pins[b.name] = [b.pk, b.xpk, True]
         self.one = self.p[wb.PANELS[0]]
+        self.show_on = False                       # a fleet music show plays
         self.one.role = "member" if "not-anchor" in self.f else "anchor"
         if "not-anchor" in self.f:
             self.one.anchor = wb.PANELS[1]
@@ -221,7 +226,8 @@ class Fleet:
                     "whlink: idle",
                     "ident:  fp %s | pins %d approved, %d pending | seal keyed STRICT" %
                     (wb.fp16(q.pk), len(q.pins), len(q.pend)),
-                    "audio:  - | idle",
+                    "audio:  %s" % ("mp3 CONDUCTING 'one.mp3' - beaconing phase at 2 Hz"
+                                     if self.show_on and q is self.one else "- | idle"),
                     "mem:    int 120K free (min 98K, largest 60K)",
                     "net:    %s | rssi -55 | tsf locked" % q.ip]
         if v == "sync" and args[:1] == ["status"]:
@@ -241,6 +247,8 @@ class Fleet:
             return ["sync: claiming the anchor"]
         if v == "keys":
             return self.keys(q, args, fleet, org)
+        if v == "mp3" and args[:1] in (["layout"], ["span"], ["fleet"]):
+            return self.mp3(q, args)
         if v == "secure":
             return ["secure: fleet key PRESENT | strict auto - on (keyed)",
                     "        fleet lines: signed by an approved panel, or refused ('keys')"]
@@ -373,6 +381,43 @@ class Fleet:
         if v in simple:
             return list(simple[v])
         return ["unknown command '%s'" % v]
+
+    def look(self, q):
+        """(rc10) the look line 'mp3 layout' and 'mp3 span' end on"""
+        b = "music: layout %s, art overlay %s, span %s" % (q.mlay, q.movl, q.mspan)
+        if q.mspan == "off" and q.mlay != "wall":
+            return b
+        wall = q.mlay == "wall"
+        if not self.show_on or "not-one-display" in self.f:
+            return b + " - not now: no fleet show here - each panel its own%s" % (
+                " (the full layout meanwhile)" if wall else "")
+        n = len(wb.PANELS)
+        return b + " - one display across %d panels (this is %d of %d)%s" % (
+            n, wb.PANELS.index(q.name) + 1, n, ", the art on the first" if wall else "")
+
+    def mp3(self, q, args):
+        if args[0] == "fleet":
+            if args[1:2] == ["play"]:
+                self.show_on = True
+                return ["fleet: [1] 'one.mp3' on every unit, downbeat in 750ms - this unit "
+                        "conducts"]
+            if args[1:2] == ["stop"]:
+                self.show_on = False
+                return ["fleet: stopped on every unit"]
+            return ["mp3 fleet: unknown '%s'" % " ".join(args[1:]), "#rc 1"]
+        if len(args) == 1:
+            return [self.look(q)]
+        if args[0] == "layout":
+            if args[1] not in ("full", "art", "info", "wall"):
+                return ["mp3 layout <full|art|info|wall>", "#rc 1"]
+            if not ("layout-sticks" in self.f and q.mlay == "wall"):
+                q.mlay = args[1]
+            return ["music layout: %s (saved)" % args[1], self.look(q)]
+        if args[1] not in ("on", "off"):
+            return ["mp3 span <on|off>", "#rc 1"]
+        if "span-ignored" not in self.f:
+            q.mspan = args[1]
+        return ["music span: %s (saved)" % args[1], self.look(q)]
 
     def keys(self, q, args, fleet, org):
         if args[:1] == ["forget"] and len(args) >= 2:
@@ -620,11 +665,17 @@ CASES = {
     "unsealed-taken": {"C20", "C21", "C22"},
     "fw-open": {"C32"},
     "reboot-loses-pins": {"I02", "K01"},     # its anchor's lines run no more
+    # (rc10) the music screen's look
+    "span-ignored": {"F06"},                # 'mp3 span on' answers, sets nothing
+    "layout-sticks": {"F10"},               # the wall stays: the look not put back
+    "music": set(),                         # --music: a show, the one display
+    "not-one-display": {"F08"},             # --music: in the show, each its own
 }
+MUSIC_CASES = {"music", "not-one-display"}
 
 
 def one_case(name):
-    fl = Fleet({name} - {"clean"})
+    fl = Fleet({name} - {"clean", "music"})
     out = tempfile.mkdtemp(prefix="whm-bench-test-")
     wb.Console = lambda port, label, logpath, rep: FakeConsole(fl, label, logpath, rep)
     wb.Udp = lambda logpath, me_ip: FakeUdp(fl, logpath, me_ip)
@@ -634,7 +685,8 @@ def one_case(name):
         host.lower(), fl.one.ip if host == wb.ONE_HOST else None)
     wb.my_ip_towards = lambda ip: ME_IP
     args = wb.argparse.Namespace(port=None, watch=[], out=out, only=set(), skip=set(), ask=False,
-                                 media=False, music=False, no_reboot=False, no_udp=False,
+                                 media=False, music=name in MUSIC_CASES, no_reboot=False,
+                                 no_udp=False,
                                  no_ssh=True, known_hosts="kh")
     real_stdout = sys.stdout
     sys.stdout = open(os.path.join(out, "stdout.txt"), "w")

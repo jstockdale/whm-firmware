@@ -415,7 +415,13 @@ panels say and count. Sections (`--only` / `--skip` take the letters):
   middle (from the camera in `status`), auto; `fleet walk speed 1.5` and
   back; `walk lat` (<= 25 ms median), `walk bench` ([B]), the references.
 - **F** media and music: `media list`, `mp3 list`; `--media` plays the
-  first .whm on every panel, `--music` track 1 for 15 s.
+  first .whm on every panel, `--music` track 1 for 15 s. (rc10) The music
+  screen's look: every panel's read (`fleet mp3 layout` - each answers
+  with its look line), `fleet mp3 span on` and `fleet mp3 layout wall`
+  (each says so); with `--music`, in a show on the music screen, every
+  panel says it draws one display across the strip, each its own place in
+  it - LOOK at the wall (the art once, the rest one screen) and at span's
+  line under the art; then each panel's own look put back, and checked.
 - **G** sound: a tone on One, a tone and the chime on every panel at once,
   `audio`. LISTEN.
 - **H** `fleet ota @one.local` without force: One is the source, the
@@ -434,7 +440,10 @@ eyes. The folder holds one.log (and each watched console's), udp.log
 (what the laptop heard, by type and size) and report.txt; the write
 token is kept out of the logs. The bench's own checks are tested without
 hardware: `python3 tools/bench/test_bench.py` runs it against a model of
-the fleet and 12 planted faults (a release gate).
+the fleet and 12 planted faults (rc10: 15, and a `--music` run; a release
+gate). The screens themselves - what the music screen and the home row
+draw, pixel for pixel - are the screen simulator's (tools/screens, a
+release gate); the bench is where a camera sees them.
 
 Verdict sheet: T0..T6 PASS/FAIL + the three min-ever numbers +
 photos. FAILs route straight into the next working round.

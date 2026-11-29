@@ -29,6 +29,13 @@ typedef struct {
     float    ppm;                /* servo output */
     uint32_t steps, beacons;
     int32_t  beacon_age_ms;      /* -1: none yet */
+    /* (rc10) for the music screen's one display across the strip
+       ('mp3 span', 'mp3 layout wall'): the same on every unit of a show */
+    int64_t  epoch;              /* the show's downbeat (TSF); once paused,
+                                    the last show's */
+    int64_t  start_us;           /* the track position at that downbeat */
+    bool     here;               /* this unit has the show's track (or the
+                                    paused one) open as its current track */
 } whm_mp3_show_t;
 void      whm_mp3_show(whm_mp3_show_t *o);
 bool      whm_mp3_show_brief(bool *master, bool *awaiting, bool *locked,

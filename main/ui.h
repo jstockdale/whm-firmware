@@ -101,7 +101,15 @@ void        whm_ui_life_reseed(void);
 void        whm_ui_flash_ok(void);
 void        whm_ui_name_dirty(void);
 void        whm_ui_oracle_ask(void);
-void        whm_ui_music_layout(uint8_t lay, int8_t ovl);          /* re-read node name */            /* brief green success bar */
+/* the music screen's look, saved: lay 0 full, 1 art, 2 info, 3 wall
+   (0xFF: unchanged); ovl the art overlay strip, -1 unchanged */
+void        whm_ui_music_layout(uint8_t lay, int8_t ovl);
+/* (rc10) 'mp3 span': in a fleet show, the music text is one display
+   across the strip 'wander' sets (saved) */
+void        whm_ui_music_span(bool on);
+/* (rc10) one line for 'mp3 status': the layout, the overlay, span, and
+   whether this panel draws the strip's one display now (else why not) */
+void        whm_ui_music_look(char *out, size_t n);
 void        whm_ui_wander_get(uint8_t *idx, uint8_t *n, uint16_t *spd);
 esp_err_t   whm_ui_wander_set(uint8_t idx, uint8_t n, uint16_t spd);
 

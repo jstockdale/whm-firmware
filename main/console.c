@@ -675,9 +675,28 @@ static void mp3_usage(void)
 "    conductor it ends the show for everyone.\n"
 "    Followers that boot or join late hear the show (re-announced\n"
 "    every 5 s) and catch up on their own.\n"
+"  THE SCREEN (each unit's own, saved; 'fleet mp3 ...' sets every unit):\n"
+"    mp3 layout full|art|info|wall   the music screen's layout; wall: in\n"
+"                            a show, one screen across the strip - the\n"
+"                            art on its first panel, the info across the\n"
+"                            rest (solo: full)\n"
+"    mp3 span on|off         in a show, the music text is one display\n"
+"                            across the strip ('wander' sets it); solo,\n"
+"                            each panel its own. Every panel of the strip\n"
+"                            shows it on the music screen:\n"
+"                            'fleet screen music'\n"
+"    mp3 overlay on|off      the art layout's text strip\n"
 "  ALSO: mp3 dj [n|stop] (Mode B stream; idle units tune in)\n"
-"        mp3 diag on|off (1 Hz [A]) | mp3 layout full|art|info\n"
-"        mp3 overlay on|off\n");
+"        mp3 diag on|off (1 Hz [A])\n");
+}
+
+/* (rc10) the music screen's look and whether this unit draws the strip's
+   one display now - its own frame: the line's buffer stays off cmd_mp3's */
+static __attribute__((noinline)) void mp3_look(void)
+{
+    char b[176];
+    whm_ui_music_look(b, sizeof(b));
+    printf("%s\n", b);
 }
 
 static bool mp3_track_arg(const char *s, int *out)
@@ -911,7 +930,11 @@ static int cmd_mp3(int argc, char **argv)
             return mp3_fleet_verb(fv, n);
         }
     }
-    if (!strcmp(v, "status")) { mp3_status(); return 0; }
+    if (!strcmp(v, "status")) {
+        mp3_status();
+        mp3_look();                       /* after: one frame at a time */
+        return 0;
+    }
     if (!strcmp(v, "help") || !strcmp(v, "?")) { mp3_usage(); return 0; }
     if (!strcmp(v, "scan") || !strcmp(v, "list")) {
         mp3_list(!strcmp(v, "scan"));
@@ -944,16 +967,31 @@ static int cmd_mp3(int argc, char **argv)
         mp3_usage();
         return 1;
     }
-    if (!strcmp(v, "layout") && argc >= 3) {
+    if (!strcmp(v, "layout") && argc < 3) { mp3_look(); return 0; }
+    if (!strcmp(v, "layout")) {
         uint8_t lay = strcmp(argv[2], "full") == 0 ? 0
                     : strcmp(argv[2], "art") == 0 ? 1
-                    : strcmp(argv[2], "info") == 0 ? 2 : 0xFF;
+                    : strcmp(argv[2], "info") == 0 ? 2
+                    : strcmp(argv[2], "wall") == 0 ? 3 : 0xFF;
         if (lay == 0xFF) {
-            printf("mp3 layout <full|art|info>\n");
+            printf("mp3 layout <full|art|info|wall>\n");
             return 1;
         }
         whm_ui_music_layout(lay, -1);
         printf("music layout: %s (saved)\n", argv[2]);
+        mp3_look();
+        return 0;
+    }
+    if (!strcmp(v, "span")) {             /* (rc10) */
+        int8_t on = argc < 3 ? -1
+                  : strcmp(argv[2], "on") == 0 ? 1
+                  : strcmp(argv[2], "off") == 0 ? 0 : -2;
+        if (on == -2) { printf("mp3 span <on|off>\n"); return 1; }
+        if (on >= 0) {
+            whm_ui_music_span(on == 1);
+            printf("music span: %s (saved)\n", on ? "on" : "off");
+        }
+        mp3_look();
         return 0;
     }
     if (!strcmp(v, "overlay") && argc >= 3) {

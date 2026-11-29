@@ -7548,12 +7548,17 @@ static void scr_home(bool entering)
         marquee_m(2, MQ_BOUNCE, 0, 34, W, buf, 1, 200, 160, 60);
     }
 
+    /* the status row (rc10, the owner: "balanced"): 3 px of glass either
+       side, and between the labels 4, 3 and 3 px - even to the eye: C's
+       open side and T's centred stem show it about a pixel and a half
+       more than the straight strokes of D and R do. rc9's x (3, 22, 43,
+       60) left 8, 4 and 2 px, and ran T's crossbar off the glass. */
     bool imu, env, rtc;
     whm_sensors_status(&imu, &env, &rtc);
     health_dot(3, "SD", whm_storage_mounted());
-    health_dot(22, "RTC", rtc);
-    health_dot(43, "IMU", imu);
-    health_dot(60, "T", env);
+    health_dot(18, "RTC", rtc);
+    health_dot(38, "IMU", imu);
+    health_dot(56, "T", env);
 }
 
 /* Colon blink phase from the DISCIPLINED system clock (SNTP now, the TSF
@@ -7782,22 +7787,32 @@ static const char *music_meta_pick(const char *t, const char *a,
     return cur;
 }
 
-static uint8_t s_mus_lay = 0xFF, s_mus_ovl = 0xFF;
+/* the music screen's look, saved: s_mus_lay 0 full (the art, the strip
+   under it), 1 art (the whole glass; the strip over it if s_mus_ovl), 2
+   info (no art), 3 wall (rc10: one screen across the strip in a fleet
+   show - the art on its first panel, the info across the rest; the full
+   layout otherwise); s_mus_span (rc10): in a fleet show, the text of
+   layouts 0-2 is one display across the strip */
+static uint8_t s_mus_lay = 0xFF, s_mus_ovl = 0xFF, s_mus_span = 0xFF;
 static void mus_cfg_load(void)
 {
     if (s_mus_lay == 0xFF) {
         uint8_t v = 0;
-        s_mus_lay = whm_settings_get_u8("mus_lay", &v) == ESP_OK ? v : 0;
+        s_mus_lay = whm_settings_get_u8("mus_lay", &v) == ESP_OK && v <= 3
+                    ? v : 0;
         v = 1;
         whm_settings_get_u8("mus_ovl", &v);
         s_mus_ovl = v ? 1 : 0;
+        v = 0;
+        whm_settings_get_u8("mus_span", &v);
+        s_mus_span = v ? 1 : 0;
     }
 }
 
 void whm_ui_music_layout(uint8_t lay, int8_t ovl)
 {
     mus_cfg_load();
-    if (lay <= 2) {
+    if (lay <= 3) {
         s_mus_lay = lay;
         whm_settings_set_u8("mus_lay", lay);
     }
@@ -7805,6 +7820,159 @@ void whm_ui_music_layout(uint8_t lay, int8_t ovl)
         s_mus_ovl = ovl ? 1 : 0;
         whm_settings_set_u8("mus_ovl", (uint8_t)(ovl ? 1 : 0));
     }
+}
+
+void whm_ui_music_span(bool on)
+{
+    mus_cfg_load();
+    s_mus_span = on ? 1 : 0;
+    whm_settings_set_u8("mus_span", on ? 1 : 0);
+}
+
+/* (rc10) THE STRIP AS ONE DISPLAY. With 'mp3 span on' (or the wall
+   layout), while this panel plays a fleet show - or holds its pause - and
+   'wander' puts it in a strip of n > 1 panels, the music text is drawn on
+   the strip (n*64 px wide), each panel its own 64 px of it. Every element
+   is a pure function of the frame's line time on the fleet clock and of
+   the show - its downbeat and the track position at it, the same on every
+   unit: panels drawing the same line draw adjacent slices of one picture,
+   and a panel that joins late draws the slice it would have drawn anyway.
+   Solo, each panel is its own (the setting can stay on). The art and the
+   sync line stay each panel's own. */
+typedef struct {
+    int     ox, vw;        /* this glass's left edge in the strip; width */
+    int64_t t, epoch;      /* the frame's line time; the show's downbeat */
+    int64_t pos_ms;        /* the track position at t, from the show */
+    bool    run;           /* a running show, past its downbeat */
+    bool    draw;          /* the track's elements are drawn: this unit has
+                              the show's track open, past the downbeat or
+                              paused (in the lead-in one unit has opened the
+                              new track and the next one not yet: the line
+                              would be two titles) */
+} mus_span_t;
+
+/* why this panel does not draw the strip's one display (NULL: it does);
+   fleet_clock: the clock its lines are on is the fleet's */
+static const char *mus_span_why(const whm_mp3_show_t *sh, uint8_t n,
+                                bool fleet_clock)
+{
+    if (!s_mus_span && s_mus_lay != 3) return "off";
+    if (n < 2) return "'wander' makes this a strip of 1 panel";
+    if (!fleet_clock) return "no fleet clock (TSF)";
+    if (!sh->active && !sh->paused)
+        return "no fleet show here - each panel its own";
+    return NULL;
+}
+
+static __attribute__((noinline)) bool mus_span_get(mus_span_t *sp)
+{
+    if (!s_mus_span && s_mus_lay != 3) return false;
+    uint8_t idx, n;
+    uint16_t spd;
+    whm_ui_wander_get(&idx, &n, &spd);
+    whm_mp3_show_t sh;
+    whm_mp3_show(&sh);
+    if (mus_span_why(&sh, n, s_fw_tsf && s_frame_t > 0)) return false;
+    sp->ox = (int)idx * 64;
+    sp->vw = (int)n * 64;
+    sp->t = s_frame_t;
+    sp->epoch = sh.epoch;
+    sp->run = sh.active && s_frame_t >= sh.epoch;
+    int64_t pos_us = sh.active
+        ? sh.start_us + (sp->run ? s_frame_t - sh.epoch : 0)
+        : sh.paused_pos_us;
+    sp->pos_ms = pos_us > 0 ? pos_us / 1000 : 0;
+    sp->draw = sh.here && (sp->run || !sh.active);
+    return true;
+}
+
+void whm_ui_music_look(char *out, size_t n)
+{
+    static const char *const k_lay[4] = { "full", "art", "info", "wall" };
+    mus_cfg_load();
+    uint8_t idx, wn;
+    uint16_t spd;
+    whm_ui_wander_get(&idx, &wn, &spd);
+    whm_mp3_show_t sh;
+    whm_mp3_show(&sh);
+    const char *why = mus_span_why(&sh, wn, whm_wifi_tsf_now() > 0);
+    int k = snprintf(out, n, "music: layout %s, art overlay %s, span %s",
+                     k_lay[s_mus_lay <= 3 ? s_mus_lay : 0],
+                     s_mus_ovl ? "on" : "off", s_mus_span ? "on" : "off");
+    if (k < 0 || (size_t)k >= n) return;
+    if (!why)
+        snprintf(out + k, n - (size_t)k, " - one display across %u panels "
+                 "(this is %u of %u)%s", (unsigned)wn, (unsigned)idx + 1,
+                 (unsigned)wn, s_mus_lay == 3 ? ", the art on the first" : "");
+    else if (strcmp(why, "off"))
+        snprintf(out + k, n - (size_t)k, " - not now: %s%s", why,
+                 s_mus_lay == 3 ? " (the full layout meanwhile)" : "");
+}
+
+/* a rect of the strip, cut to this glass */
+static void span_rect(const mus_span_t *sp, int x, int y, int w, int h,
+                      uint8_t r, uint8_t g, uint8_t b)
+{
+    int x0 = x - sp->ox, x1 = x + w - sp->ox;
+    if (x0 < 0) x0 = 0;
+    if (x1 > (int)W) x1 = (int)W;
+    if (x0 >= x1 || h <= 0) return;
+    whm_display_fill_rect((uint16_t)x0, (uint16_t)y, (uint16_t)(x1 - x0),
+                          (uint16_t)h, r, g, b);
+}
+
+/* bar() on the strip: the track over [x, x+w), the fill num/den of it */
+static void span_bar(const mus_span_t *sp, int x, int y, int w, int h,
+                     uint64_t num, uint64_t den,
+                     uint8_t r, uint8_t g, uint8_t b)
+{
+    span_rect(sp, x, y, w, h, BAR_TRACK);
+    if (!den) return;
+    uint64_t fw = (uint64_t)w * num / den;
+    if (fw > (uint64_t)w) fw = (uint64_t)w;
+    if (fw) span_rect(sp, x, y, (int)fw, h, r, g, b);
+}
+
+/* one line in [x, x+w) of the strip: centred when it fits (marquee()'s
+   rule), else marquee()'s reading pace - 1.2 s at the start, 45 ms a
+   pixel, 1.2 s at the end, again - its phase the time since the show's
+   downbeat (marquee()'s phase is when this panel first drew the string:
+   a different moment on every panel) */
+static void span_line(const mus_span_t *sp, int x, int y, int w,
+                      const char *s, uint8_t sc,
+                      uint8_t r, uint8_t g, uint8_t b)
+{
+    int tw = (int)gfx_text_width(s, sc);
+    int vx = x + (w - tw) / 2;
+    if (tw > w) {
+        const int64_t hold = 1200, per_px = 45;
+        int64_t over = tw - w, run = over * per_px;
+        int64_t ms = (sp->t - sp->epoch) / 1000;
+        if (ms < 0) ms = 0;
+        int64_t q = ms % (hold + run + hold);
+        int64_t off = q < hold ? 0 : q < hold + run ? (q - hold) / per_px
+                                                     : over;
+        vx = x - (int)off;
+    }
+    int c0 = x - sp->ox, c1 = x + w - sp->ox;
+    if (c0 < 0) c0 = 0;
+    if (c1 > (int)W) c1 = (int)W;
+    if (c0 >= c1) return;
+    gfx_set_clip((uint16_t)c0, (uint16_t)c1);
+    gfx_text((int16_t)(vx - sp->ox), (uint16_t)y, s, sc, r, g, b);
+    gfx_clear_clip();
+}
+
+/* gfx_text_center() on the strip: centred on cx, never left of xa */
+static void span_center(const mus_span_t *sp, int cx, int xa, int y,
+                        const char *s, uint8_t r, uint8_t g, uint8_t b)
+{
+    int tw = (int)gfx_text_width(s, 1);
+    int vx = cx - tw / 2;
+    if (vx < xa) vx = xa;
+    gfx_set_clip(0, W);
+    gfx_text((int16_t)(vx - sp->ox), (uint16_t)y, s, 1, r, g, b);
+    gfx_clear_clip();
 }
 
 static void music_sync_line(void)
@@ -7838,6 +8006,81 @@ static void music_sync_line(void)
              tight ? 100 : 60);
 }
 
+/* the track's art over the top art_h rows (dimmed by a checker while
+   paused), or the no-art card */
+static void mus_art(const uint8_t *art, whm_mp3_state_t st, uint16_t art_h)
+{
+    if (art) {
+        whm_display_blit_rgb888(0, 0, W, art_h > W ? W : art_h,
+                                (const uint8_t *)art);
+        if (st == WHM_MP3_PAUSED) {
+            for (uint16_t y = 0; y < art_h; y++) {
+                for (uint16_t x = (uint16_t)(y & 1); x < W; x += 2) {
+                    whm_display_set_pixel(x, y, 0, 0, 0);
+                }
+            }
+        }
+    } else {
+        whm_display_fill(6, 6, 12);
+        gfx_text_center(W / 2, 14, "MUSIC", 2, 200, 200, 220);
+        gfx_text_center(W / 2, 34, "put .mp3 in", 1, C_DIM);
+        gfx_text_center(W / 2, 43, "/sdcard/media", 1, C_DIM);
+    }
+}
+
+/* (rc10) the music screen as the strip's one display (mus_span_t). The
+   info layout's lines across the whole strip; the wall: the art on the
+   first panel, the info layout's lines across the rest; full and art:
+   each panel's art, and under it (or over it) the strip line - the title
+   and the artist together, the strip is wide enough - and one bar. The
+   position and the bar's colour come from the show, not this unit's
+   player: every panel the same at the same line. */
+static __attribute__((noinline)) void scr_music_span(const mus_span_t *sp,
+        const uint8_t *art, whm_mp3_state_t st, const char *title,
+        const char *artist, uint32_t dur)
+{
+    uint64_t den = (uint64_t)dur * 1000u;
+    uint64_t num = (uint64_t)sp->pos_ms;
+    if (num > den) num = den;
+    uint8_t br = sp->run ? 70 : 255, bgc = sp->run ? 255 : 190,
+            bb = sp->run ? 110 : 40;
+    if (s_mus_lay == 2 || s_mus_lay == 3) {          /* info, wall */
+        int x0 = 0;                                  /* the lines' area */
+        if (s_mus_lay == 3) {
+            if (sp->ox == 0) {                       /* the wall's art */
+                mus_art(art, st, H);
+                return;
+            }
+            x0 = 64;
+        }
+        whm_display_fill(6, 6, 12);
+        if (!sp->draw) return;
+        int w = sp->vw - x0;
+        span_line(sp, x0 + 1, 6, w - 2, title, 2, 235, 235, 245);
+        if (artist[0])
+            span_line(sp, x0 + 1, 26, w - 2, artist, 1, 160, 165, 200);
+        span_bar(sp, x0 + 2, 40, w - 4, 4, num, den, br, bgc, bb);
+        char tb[36];
+        unsigned long ps = (unsigned long)(num / 1000u);
+        snprintf(tb, sizeof(tb), "%lu:%02lu / %lu:%02lu", ps / 60, ps % 60,
+                 (unsigned long)(dur / 60), (unsigned long)(dur % 60));
+        span_center(sp, x0 + w / 2, x0, 48, tb, 150, 155, 180);
+        return;
+    }
+    bool artlay = (s_mus_lay == 1);
+    mus_art(art, st, artlay ? H : 49);
+    if (artlay && !s_mus_ovl) return;
+    whm_display_fill_rect(0, 49, W, 15, 6, 6, 12);
+    if (!sp->draw) return;
+    char line[100];
+    if (artist[0])
+        snprintf(line, sizeof(line), "%s - %s", title, artist);
+    else
+        strlcpy(line, title, sizeof(line));
+    span_line(sp, 1, 50, sp->vw - 2, line, 1, 230, 230, 240);
+    span_bar(sp, 2, 60, sp->vw - 4, 2, num, den, br, bgc, bb);
+}
+
 static void scr_music(void)
 {
     mus_cfg_load();
@@ -7845,16 +8088,23 @@ static void scr_music(void)
     int idx;
     whm_mp3_state_t st = whm_mp3_state(&idx);
     char title[48], artist[48];
+    title[0] = artist[0] = 0;
     if (idx >= 0) {
         whm_mp3_track_info(idx, title, sizeof(title), artist,
                            sizeof(artist));
-    } else {
-        title[0] = artist[0] = 0;
     }
     uint32_t pos, dur;
     whm_mp3_progress(&pos, &dur);
 
-    if (s_mus_lay == 2) {                    /* INFO layout: no art */
+    mus_span_t sp;
+    if (mus_span_get(&sp)) {                 /* (rc10) the strip's one display */
+        scr_music_span(&sp, art, st, title, artist, dur);
+        music_sync_line();
+        return;
+    }
+    /* each panel its own: the wall, alone, is the full layout */
+    uint8_t lay = s_mus_lay == 3 ? 0 : s_mus_lay;
+    if (lay == 2) {                          /* INFO layout: no art */
         whm_display_fill(6, 6, 12);
         if (idx >= 0) {
             marquee(3, 1, 6, W - 2, title, 2, 235, 235, 245);
@@ -7877,24 +8127,8 @@ static void scr_music(void)
         return;
     }
 
-    bool artlay = (s_mus_lay == 1);
-    uint16_t art_h = artlay ? H : 49;
-    if (art) {
-        whm_display_blit_rgb888(0, 0, W, art_h > W ? W : art_h,
-                                (const uint8_t *)art);
-        if (st == WHM_MP3_PAUSED) {
-            for (uint16_t y = 0; y < art_h; y++) {
-                for (uint16_t x = (uint16_t)(y & 1); x < W; x += 2) {
-                    whm_display_set_pixel(x, y, 0, 0, 0);
-                }
-            }
-        }
-    } else {
-        whm_display_fill(6, 6, 12);
-        gfx_text_center(W / 2, 14, "MUSIC", 2, 200, 200, 220);
-        gfx_text_center(W / 2, 34, "put .mp3 in", 1, C_DIM);
-        gfx_text_center(W / 2, 43, "/sdcard/media", 1, C_DIM);
-    }
+    bool artlay = (lay == 1);
+    mus_art(art, st, artlay ? H : 49);
 
     bool strip = !artlay || s_mus_ovl;
     if (strip) {

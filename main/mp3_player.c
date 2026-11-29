@@ -2147,7 +2147,17 @@ void whm_mp3_show(whm_mp3_show_t *o)
     o->paused_pos_us = s_ma_paused.pos_us;
     o->beacons = s_bcn.n;
     rx = s_bcn.rx_us;
+    o->epoch = s_ma_pub.epoch;
+    o->start_us = s_ma_pub.start_us;
     portEXIT_CRITICAL(&s_ma_mux);
+    /* (rc10) the show's track is the one this unit has open: a session
+       is published before its track opens (sess_begin), and a unit that
+       has not opened it yet would put the last track's title in the
+       strip's one display. The index list is read as whm_mp3_track_info
+       reads it (the UI task's own way in). */
+    int cur = s_cur;
+    o->here = cur >= 0 && cur < s_count && o->track[0] &&
+              strcasecmp(s_tracks[cur].fname, o->track) == 0;
     o->awaiting = s_awaiting;
     o->locked = s_locked;
     o->err_us = s_err_us;
