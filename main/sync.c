@@ -310,28 +310,34 @@ typedef struct __attribute__((packed)) {
 } whm_kwrap_t;                            /* type-14 KEYWRAP */
 _Static_assert(sizeof(whm_kwrap_t) == 112, "kwrap wire");
 
-/* type-15 LIVE fragment, LAYOUT 3 (0.74.1; docs/MEDIA.md). The family
-   version byte stays 2 (the door admits 1..2 - THE DOOR SCAR); the layout
-   is told by 'lver', where 0.74.0's 24 B header had a zero. Every
-   fragment of a frame carries the same due TSF: the ingest panel's
-   arrival + WHM_LIVE_DUE_MS, the instant EVERY panel shows that frame.
-   Then plen payload bytes at offset frag_i * WHM_LIVE_FRAG_PAY, then the
-   16 B seal over header + payload. */
+/* type-15 LIVE fragment, LAYOUT 4 (0.76.0-rc3; layout 3 was 0.74.1's;
+   docs/MEDIA.md). The family version byte stays 2 (the door admits 1..2 -
+   THE DOOR SCAR); the layout is told by 'lver', where 0.74.0's 24 B
+   header had a zero. Layout 4 is layout 3 with 'flags' bit 0 the frame's
+   coding (WHM_LIVE_ENC_*: 0 RLE, 1 JPEG) and every other bit 0: a frame
+   the same size on the wire as layout 3's, but a layout-3 panel cannot
+   tell a JPEG from an RLE, so the layouts do not mix (each door refuses
+   the other's and says 'mixed firmware'). Every fragment of a frame
+   carries the same due TSF: the ingest panel's arrival + WHM_LIVE_DUE_MS,
+   the instant EVERY panel shows that frame. Then plen payload bytes at
+   offset frag_i * WHM_LIVE_FRAG_PAY, then the 16 B seal over header +
+   payload. */
 typedef struct __attribute__((packed)) {
     uint8_t  magic[4], ver, type;          /* "WHML", 2, 15 */
     uint8_t  lver;                         /* T15_LVER */
-    uint8_t  flags;                        /* 0 */
+    uint8_t  flags;                        /* bit 0: the coding; rest 0 */
     char     from[16];                     /* the ingest panel's name */
     uint32_t seq;                          /* frame number, per sender */
     uint8_t  frag_i, frag_n;               /* frag_i < frag_n */
     uint16_t plen;                         /* payload bytes here */
     uint16_t w, h;                         /* the frame: <= 512 x 64 */
-    uint32_t total;                        /* the frame's RLE bytes */
+    uint32_t total;                        /* the frame's coded bytes */
     int64_t  due;                          /* TSF: shown then, everywhere */
     uint32_t pts;                          /* sender's clock, ms (info) */
 } whm_frame_t;
-_Static_assert(sizeof(whm_frame_t) == 52, "frame wire layout 3");
-#define T15_LVER 3
+_Static_assert(sizeof(whm_frame_t) == 52, "frame wire layout 4");
+#define T15_LVER 4
+#define T15_F_ENC 0x01                     /* flags: the coding's bit */
 static uint32_t s_t15_rx, s_t15_door, s_t15_tx, s_t15_txfail;
 static void upeer_note(const char *name, uint32_t ip, bool ver,
                        uint16_t owd_q);
@@ -1456,14 +1462,35 @@ int whm_sync_sendto_peers(const void *buf, int len)
 #define LIVE_TX_BURST  6
 #define LIVE_TX_GAP_US 600
 
-int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
-                        int64_t due, const uint8_t *rle, uint32_t len)
+/* one datagram of a frame, counting the waits for a Wi-Fi buffer (as
+   tx_dgram, which does not count them) */
+static bool tx_frag(const void *b, int n, uint32_t ip, uint32_t *waits)
 {
-    if (s_sock < 0 || !rle || !len || len > WHM_MEDIA_FRAME_MAX) return -1;
+    struct sockaddr_in d = { .sin_family = AF_INET,
+        .sin_port = htons(WHM_SYNC_PORT), .sin_addr.s_addr = ip };
+    for (int a = 0; a < LIVE_TX_TRIES; a++) {
+        int r = sendto(s_sock, b, n, 0, (struct sockaddr *)&d, sizeof(d));
+        if (r == n) return true;
+        if (errno != ENOMEM) return false;
+        (*waits)++;
+        whm_nap_us(LIVE_TX_BACKOFF_US);     /* blocks, never spins (#9) */
+    }
+    return false;
+}
+
+/* the fan-out itself: one task at a time (the live sender, or - with no
+   sender task - the httpd task), so its datagram buffer is static */
+static int frame_fan(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
+                     uint32_t pts, int64_t due, const uint8_t *data,
+                     uint32_t len, uint32_t *frags, uint32_t *waits)
+{
+    *frags = 0;
+    if (s_sock < 0 || !data || !len || len > WHM_MEDIA_FRAME_MAX ||
+        (enc & ~T15_F_ENC))
+        return -1;
     uint32_t ip[PEER_MAX];
     int np = upeer_ips(ip, PEER_MAX), nd = np;
     if (!nd) { ip[0] = htonl(INADDR_BROADCAST); nd = 1; }
-    /* the httpd task is the only sender: static keeps 1.5 KB off its stack */
     EXT_RAM_BSS_ATTR static uint8_t ob[sizeof(whm_frame_t) +
                                        WHM_LIVE_FRAG_PAY + 16];   /* PSRAM */
     whm_frame_t *f = (whm_frame_t *)ob;
@@ -1472,6 +1499,7 @@ int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
     f->ver = 2;
     f->type = 15;
     f->lver = T15_LVER;
+    f->flags = enc;
     my_name(f->from, sizeof(f->from));
     f->seq = seq;
     f->w = w;
@@ -1488,10 +1516,10 @@ int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
                                  ? WHM_LIVE_FRAG_PAY : len - off);
         f->frag_i = (uint8_t)i;
         f->plen = pl;
-        memcpy(ob + sizeof(*f), rle + off, pl);
+        memcpy(ob + sizeof(*f), data + off, pl);
         int n = seal_tx(ob, (int)sizeof(*f) + pl);
         for (int d = 0; d < nd; d++) {
-            if (tx_dgram(ob, n, ip[d])) ok++;
+            if (tx_frag(ob, n, ip[d], waits)) ok++;
             else bad++;
             if (++burst >= LIVE_TX_BURST) {
                 burst = 0;
@@ -1499,9 +1527,185 @@ int whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h, uint32_t pts,
             }
         }
     }
+    *frags = nfr;
     s_t15_tx += (uint32_t)ok;
     s_t15_txfail += (uint32_t)bad;
     return ok ? np : -1;
+}
+
+/* ---- (0.76.0-rc3) THE LIVE SENDER. Until rc3 the httpd task fanned each
+   frame out before it replied, and the page and whmcast wait for the reply
+   before the next frame: at 48 KB an RLE frame took ~410 ms to reach two
+   peers, and that was the frame rate (2 fps; the owner's 21:59 screenshot)
+   - and, the due being arrival + 400 ms, many frames reached the peers
+   late and were dropped there (the peers 'lose the feed'). Now:
+     - httpd takes a free buffer (whm_sync_live_take) - there are two, and
+       at most one is going out - and receives the next frame into it while
+       this task fans the one before out;
+     - then it waits until that fan-out is done (whm_sync_live_idle, up to
+       1 s) and only then stamps the frame's due, queues this panel's own
+       copy and gives the buffer here (whm_sync_live_give), and replies.
+   So a frame's due budget (400 ms) is spent on its own fan-out alone, never
+   on waiting behind another (a frame queued behind a 410 ms fan-out would
+   be late everywhere but here); the sender's pace is the fan-out's; and
+   every frame this panel shows went to the fleet. A JPEG frame (3-10 KB) is
+   out in a few ms - its datagrams sit in the Wi-Fi buffers - and the
+   upload of the next overlaps the air. */
+typedef struct {
+    uint8_t *b;                    /* WHM_MEDIA_FRAME_MAX, PSRAM, kept */
+    uint32_t seq, pts, len;
+    uint16_t w, h;
+    uint8_t enc;
+    bool tsf_ok;                   /* httpd had a TSF when it gave it */
+    int64_t due;
+    int64_t tsf_off;               /* then: TSF - esp_timer */
+} lvq_t;
+static lvq_t s_lvq[2];
+static uint8_t s_lvq_t, s_lvq_n;           /* given: the oldest; how many */
+static uint8_t s_lvq_held;                 /* bit i: buffer i is httpd's */
+static portMUX_TYPE s_lvq_mux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_lvq_task, s_lvq_waiter;
+
+/* one given frame out (the sender task, or httpd with no sender task).
+   The TSF is read once, by httpd as it gives the frame (wifi_tsf.c's
+   esp_wifi call stays off this task's PSRAM stack and out of the Wi-Fi
+   API lock's way here); this task carries it on the uptime clock - the
+   two drift apart by ppm, microseconds over a frame. A frame whose due has
+   passed is not sent (the peers would drop it as late) - httpd waits for
+   the sender to be idle before it stamps, so that takes a stall of 400 ms
+   between give and here. */
+static void live_out(const lvq_t *q)
+{
+    int64_t t0 = esp_timer_get_time();
+    if (!q->tsf_ok || q->due <= t0 + q->tsf_off) {
+        whm_media_note_fanout(0, 0, -1, 0, q->tsf_ok
+                              ? (int32_t)((q->due - (t0 + q->tsf_off)) / 1000)
+                              : 0);
+        return;
+    }
+    uint32_t frags, waits = 0;
+    int np = frame_fan(q->seq, q->enc, q->w, q->h, q->pts, q->due, q->b,
+                       q->len, &frags, &waits);
+    int64_t t1 = esp_timer_get_time();
+    whm_media_note_fanout((uint32_t)(t1 - t0), frags, np, waits,
+                          (int32_t)((q->due - (t1 + q->tsf_off)) / 1000));
+}
+
+static void live_tx_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (;;) {
+            portENTER_CRITICAL(&s_lvq_mux);
+            int k = s_lvq_n ? s_lvq_t : -1;
+            portEXIT_CRITICAL(&s_lvq_mux);
+            if (k < 0) break;
+            live_out(&s_lvq[k]);           /* the buffer is this task's now */
+            portENTER_CRITICAL(&s_lvq_mux);
+            s_lvq_t = (uint8_t)((s_lvq_t + 1) % 2);
+            s_lvq_n--;
+            TaskHandle_t wk = s_lvq_waiter;
+            portEXIT_CRITICAL(&s_lvq_mux);
+            if (wk) xTaskNotifyGive(wk);   /* idle, or a buffer free */
+        }
+    }
+}
+
+/* under s_lvq_mux: a buffer neither given nor held, or -1 */
+static int lvq_free(void)
+{
+    for (int i = 0; i < 2; i++) {
+        bool given = s_lvq_n == 2 || (s_lvq_n == 1 && i == s_lvq_t);
+        if (!given && !(s_lvq_held & (1u << i))) return i;
+    }
+    return -1;
+}
+
+/* wait until the sender is idle (idle) or a buffer is free (!idle), or
+   wait_ms pass; the sender task wakes the waiter after each frame */
+static bool lvq_wait(bool idle, uint32_t wait_ms)
+{
+    int64_t until = esp_timer_get_time() + (int64_t)wait_ms * 1000;
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    for (;;) {
+        portENTER_CRITICAL(&s_lvq_mux);
+        bool ok = idle ? s_lvq_n == 0 : lvq_free() >= 0;
+        if (ok) {
+            if (s_lvq_waiter == me) s_lvq_waiter = NULL;
+        } else {
+            s_lvq_waiter = me;
+        }
+        portEXIT_CRITICAL(&s_lvq_mux);
+        if (ok) return true;
+        int64_t left = until - esp_timer_get_time();
+        if (left <= 0) break;
+        TickType_t t = pdMS_TO_TICKS((uint32_t)((left + 999) / 1000));
+        ulTaskNotifyTake(pdTRUE, t ? t : 1);   /* a stale wake: look again */
+    }
+    portENTER_CRITICAL(&s_lvq_mux);
+    if (s_lvq_waiter == me) s_lvq_waiter = NULL;
+    portEXIT_CRITICAL(&s_lvq_mux);
+    return false;
+}
+
+uint8_t *whm_sync_live_take(uint32_t wait_ms, int *slot)
+{
+    *slot = -1;
+    int k = -1;
+    while (k < 0) {
+        if (!lvq_wait(false, wait_ms)) return NULL;
+        portENTER_CRITICAL(&s_lvq_mux);
+        k = lvq_free();
+        if (k >= 0) s_lvq_held |= (uint8_t)(1u << k);
+        portEXIT_CRITICAL(&s_lvq_mux);
+    }
+    if (!s_lvq[k].b)                       /* once; kept (a cast's PSRAM) */
+        s_lvq[k].b = heap_caps_malloc(WHM_MEDIA_FRAME_MAX, MALLOC_CAP_SPIRAM);
+    if (!s_lvq[k].b) {
+        whm_sync_live_drop(k);
+        return NULL;
+    }
+    *slot = k;
+    return s_lvq[k].b;
+}
+
+bool whm_sync_live_idle(uint32_t wait_ms)
+{
+    return lvq_wait(true, wait_ms);
+}
+
+void whm_sync_live_drop(int slot)
+{
+    if (slot < 0 || slot > 1) return;
+    portENTER_CRITICAL(&s_lvq_mux);
+    s_lvq_held &= (uint8_t)~(1u << slot);
+    portEXIT_CRITICAL(&s_lvq_mux);
+}
+
+void whm_sync_live_give(int slot, uint32_t seq, uint8_t enc, uint16_t w,
+                        uint16_t h, uint32_t pts, int64_t due, uint32_t len)
+{
+    if (slot < 0 || slot > 1) return;
+    lvq_t *q = &s_lvq[slot];               /* held: nobody else's now */
+    q->seq = seq; q->enc = enc; q->w = w; q->h = h;
+    q->pts = pts; q->due = due; q->len = len;
+    int64_t e = esp_timer_get_time(), tsf = whm_wifi_tsf_now();
+    q->tsf_ok = tsf > 0;
+    q->tsf_off = tsf > 0 ? tsf - e : 0;
+    if (!s_lvq_task) {                     /* no sender task: send it here */
+        live_out(q);
+        whm_sync_live_drop(slot);
+        return;
+    }
+    portENTER_CRITICAL(&s_lvq_mux);
+    s_lvq_held &= (uint8_t)~(1u << slot);
+    if (s_lvq_n == 0) s_lvq_t = (uint8_t)slot;   /* the FIFO starts here */
+    s_lvq_n++;                             /* after idle() n was 0; were it 1,
+                                              the other buffer is going out
+                                              and this one is next */
+    portEXIT_CRITICAL(&s_lvq_mux);
+    xTaskNotifyGive(s_lvq_task);
 }
 
 void whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
@@ -2241,9 +2445,10 @@ static void recv_task(void *arg)
             continue;
         }
         if (rbuf[5] == 15) {
-            /* LIVE fragment, layout 3: the door is exact - header + plen,
+            /* LIVE fragment, layout 4: the door is exact - header + plen,
                or that + the 16 B seal - and so is every field after it
-               (whm_media_live_frag). A short read, a v2 header (lver 0)
+               (whm_media_live_frag). A short read, a v2 header (lver 0),
+               another layout (rc2's 3), a flag this firmware does not know
                or a plen that disagrees with the datagram never gets in. */
             whm_frame_t fr = { 0 };
             int base = -1;
@@ -2252,6 +2457,7 @@ static void recv_task(void *arg)
                 base = (int)sizeof(fr) + fr.plen;
             }
             if (base < 0 || fr.lver != T15_LVER ||
+                (fr.flags & ~T15_F_ENC) ||
                 fr.plen > WHM_LIVE_FRAG_PAY ||
                 (n != base && n != base + 16)) {
                 s_t15_door++;
@@ -2259,9 +2465,10 @@ static void recv_task(void *arg)
                 int64_t nw = esp_timer_get_time();
                 if (nw - warn15 > 10000000LL) {
                     warn15 = nw;
-                    whm_ltsf("fleet: DROP type-15 %dB, layout %u - "
-                           "mixed firmware? flash all units\n", n,
-                           n > 6 ? rbuf[6] : 0);
+                    whm_ltsf("fleet: DROP type-15 %dB, layout %u flags "
+                           "0x%02x (this firmware's: %u) - mixed firmware? "
+                           "flash all units\n", n, n > 6 ? rbuf[6] : 0,
+                           n > 7 ? rbuf[7] : 0, (unsigned)T15_LVER);
                 }
                 continue;
             }
@@ -2271,8 +2478,9 @@ static void recv_task(void *arg)
             my_name(me15, sizeof(me15));
             if (strncmp(fr.from, me15, 16) == 0) continue;   /* own echo */
             s_t15_rx++;
-            whm_media_live_frag(fr.from, fr.seq, fr.frag_i, fr.frag_n,
-                                fr.w, fr.h, fr.total, fr.due,
+            whm_media_live_frag(fr.from, fr.seq,
+                                (uint8_t)(fr.flags & T15_F_ENC), fr.frag_i,
+                                fr.frag_n, fr.w, fr.h, fr.total, fr.due,
                                 rbuf + sizeof(fr), fr.plen);
             continue;
         }
@@ -2926,6 +3134,17 @@ esp_err_t whm_sync_init(void)
         s_txq_task = NULL;
         printf("sync: sender task FAILED to start - the display task "
                "sends for itself\n");
+    }
+    /* (0.76.0-rc3) THE LIVE SENDER: a cast's fan-out, off httpd - core 0
+       beside Wi-Fi, below the sender (12), above the receiver (8) and
+       httpd (5). PSRAM stack: it seals and sends, no flash op, no Wi-Fi
+       API call (httpd reads the TSF for it) */
+    if (xTaskCreatePinnedToCoreWithCaps(live_tx_task, "whm_live_tx", 4096,
+                                        NULL, 10, &s_lvq_task, 0,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_lvq_task = NULL;
+        printf("sync: live sender task FAILED to start - httpd fans each "
+               "frame out before it replies\n");
     }
 
     if (s_smode == SM_SOFTAP && s_role == WHM_SYNC_CONDUCTOR) {

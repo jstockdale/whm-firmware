@@ -267,7 +267,7 @@ gave (or rc8 stored, for the panels a person kept at the upgrade).
 Type 15 (0.74.1, docs/MEDIA.md). Each fragment is sealed on its own:
 the tag covers the 52 B header and the payload that follows it, so the
 door's size rule is `52 + plen` (unsealed, grace) or `52 + plen + 16`.
-`whm_sync_frame_send` seals with `seal_tx`; the rx handler calls
+The live sender (`frame_fan`, 0.76.0-rc3) seals with `seal_tx`; the rx handler calls
 `seal_rx(rbuf, n, 52 + plen, "live")` exactly as the other sealed types
 do, then drops its own name (an AP echo) and hands the fragment to
 `whm_media_live_frag`, which enforces the frame law in the table above.

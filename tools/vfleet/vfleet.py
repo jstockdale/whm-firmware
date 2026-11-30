@@ -85,7 +85,8 @@ RESET_OF_EXIT = {EXIT_SW: "SW", EXIT_PANIC: "PANIC", EXIT_TASK_WDT: "TASK_WDT", 
 FW_SOURCES = ["bringup_main", "console", "sync", "http_svc", "ui", "whm_media", "ota", "storage_test",
               "sensors_test", "audio_test", "mp3_player", "monocypher", "gfx5x7", "tz_table", "whm_defer",
               "whm_nap", "settings", "crypto_id", "timesync", "wifi_tsf",
-              "fire_core", "fire"]                       # (0.76.0) the fire
+              "fire_core", "fire",                       # (0.76.0) the fire
+              "whm_jpeg", "whm_color"]                   # (0.76.0-rc3) video
 IDF_SOURCES = ["esp_http_server/src/httpd_main", "esp_http_server/src/httpd_parse",
                "esp_http_server/src/httpd_sess", "esp_http_server/src/httpd_txrx",
                "esp_http_server/src/httpd_uri", "esp_http_server/src/util/ctrl_sock",

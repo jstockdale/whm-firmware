@@ -29,6 +29,8 @@ PURE = {
     # this firmware's own, read: arithmetic and table walks only
     "st_drop", "pick_slot", "grid_ceil", "pin_find", "pend_find", "reg_build", "hexw",
     "nv_key", "crypto_blake2b", "crypto_wipe", "sky_round_s", "wks_dur",
+    # (0.76.0-rc3) sync.c's live sender: which of its two buffers is free
+    "lvq_free",
 }
 KEYWORDS = {"if", "for", "while", "switch", "return", "do", "else", "case"}
 

@@ -2,7 +2,9 @@
 """The host tools against a stand-in panel (tools/video/fake_panel.py):
 whmcast.py takes the write token (--token, $WHM_TOKEN, or `ssh <host> http
 token`), surfaces refusals with a message and a non-zero exit, survives a
-slow reply, clamps fps, asks before it uploads (a refusal costs no
+slow reply, clamps fps, (0.76.0-rc3) casts JPEG at quality 90 by default -
+4:4:4, the bytes libjpeg-turbo writes - or RLE with --codec rle, and says so
+when the panel's fan-out is late; asks before it uploads (a refusal costs no
 transfer), uploads names with spaces and refuses the ones a panel would;
 whmconv.py keeps GIF frame timing, writes files its --check (the
 firmware's rules) accepts, and leaves no traceback or .part behind.
@@ -98,8 +100,44 @@ try:
     PATH_SSH = {"PATH": bindir + os.pathsep + os.environ.get("PATH", "")}
     rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK)
     st = fp.stats()
-    check(rc == 0 and st["ok"] >= 25 and st["ok"] == st["frames"],
-          "whmcast --file --token: %d frames, all valid RLE at 128x64, exit %d" % (st["ok"], rc))
+    encs = set(f[4] for f in fp.frames)
+    check(rc == 0 and st["ok"] >= 25 and st["ok"] == st["frames"] and encs == {"jpeg"},
+          "whmcast --file --token: %d frames, all valid JPEG at 128x64, exit %d" % (st["ok"], rc))
+    # (rc3) the JPEG is quality 90, 4:4:4 - what Pillow writes for that frame
+    import io
+    enc_, body = fp.last_body or ("", b"")
+    jp = Image.open(io.BytesIO(body)) if body else None
+    q90 = [round(x) for x in jp.quantization[0][:4]] if jp else []
+    sub = jp.layer if jp else None
+    check(jp is not None and q90 == [3, 2, 2, 3] and all(s[1:3] == (1, 1) for s in sub),
+          "(rc3) the frames are JPEG quality 90 (luma table %s...) and 4:4:4 (sampling %s)" %
+          (q90, [s[1:3] for s in sub] if sub else None))
+    sizes90 = [f[5] for f in fp.frames]
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK,
+                  "--quality", "50")
+    sizes50 = [f[5] for f in fp.frames]
+    check(rc == 0 and sizes50 and sum(sizes50) / len(sizes50) < 0.7 * sum(sizes90) / len(sizes90),
+          "(rc3) --quality 50: smaller frames (%.0f B a frame, at 90 %.0f B)" % (
+              sum(sizes50) / max(1, len(sizes50)), sum(sizes90) / max(1, len(sizes90))))
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK,
+                  "--codec", "rle")
+    st = fp.stats()
+    check(rc == 0 and st["ok"] >= 25 and st["ok"] == st["frames"] and
+          set(f[4] for f in fp.frames) == {"rle"},
+          "(rc3) --codec rle: %d frames, all valid RLE (lossless), exit %d" % (st["ok"], rc))
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--token", TOK, "--quality", "0")
+    check(rc == 2 and "1..100" in out and not fp.frames, "(rc3) --quality 0 is refused before "
+          "anything is sent (exit %d)" % rc)
+    fp.late = True
+    rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK,
+                  "--codec", "rle")
+    fp.late = False
+    check(rc == 0 and "too late" in out and "use --codec jpeg" in out,
+          "(rc3) a panel whose fan-out is late: whmcast says the other panels drop those frames, "
+          "and what to do")
     fp.frames.clear()
     rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10",
                   env={"WHM_TOKEN": TOK})

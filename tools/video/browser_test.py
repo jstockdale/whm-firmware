@@ -11,7 +11,11 @@ reach the encoder and the frames the panel, through the forwarder.
 Refusals must show on the page. (0.76.0-rc2) A source is previewed
 until Start casting, and Stop and Start again work; the crop and zoom
 (Fill, Fit, a drag, the wheel, the slider, 1 and 3 panels) decide the
-frame the panel gets. The write token (0.74.2): without it the
+frame the panel gets. (0.76.0-rc3) The page's JPEG encoder writes the
+bytes libjpeg-turbo writes (Pillow, the same quality, 4:4:4) for any
+size, quality and content; frames go as JPEG at quality 90 by default,
+the slider sets the quality, 'lossless' sends RLE, the choice survives a
+reload, and a late fan-out is reported. The write token (0.74.2): without it the
 page shows the 401 and where to get one; '#t=<token>' in the URL fills the
 field, leaves the address bar and survives a reload (localStorage); the
 --serve forwarder adds its own.
@@ -38,6 +42,13 @@ for t in ("cc", "ffmpeg"):
     if not shutil.which(t):
         print("MISSING dependency: %s" % t)
         sys.exit(2)
+try:
+    from PIL import Image
+except ImportError:
+    print("MISSING dependency: Pillow (pip install pillow) - the JPEG frames' reference")
+    sys.exit(2)
+import io
+import random
 sys.path.insert(0, HERE)
 from fake_panel import FakePanel  # noqa: E402
 
@@ -145,6 +156,43 @@ try:
         pg.goto("http://one.local:%d/live" % fp.port)
         tv = pg.evaluate("document.getElementById('it').value")
         check(tv == fp.token, "the token survives a reload (localStorage)")
+        # ---- E (rc3): the page's JPEG encoder against libjpeg-turbo
+        same = tot = 0
+        diff = ""
+        rnd = random.Random(76)
+        for (w, h) in ((192, 64), (64, 64), (7, 9), (100, 37), (512, 64), (1, 1)):
+            for kind in ("scene", "noise", "sat"):
+                for q in (1, 50, 75, 90, 100):
+                    if kind != "scene" and q not in (1, 90, 100):
+                        continue
+                    im = Image.new("RGB", (w, h))
+                    pxs = im.load()
+                    a = [rnd.uniform(-2, 2) for _ in range(6)]
+                    for y in range(h):
+                        for x in range(w):
+                            if kind == "noise":
+                                pxs[x, y] = (rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+                            elif kind == "sat":
+                                pxs[x, y] = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255),
+                                             (0, 0, 0)][((x // 3) + (y // 2)) % 5]
+                            else:
+                                u, v = x / max(1, w - 1), y / max(1, h - 1)
+                                pxs[x, y] = tuple(max(0, min(255, int(128 + 110 * (a[2 * c] * u - a[2 * c + 1] * v)
+                                                                      + rnd.gauss(0, 6)))) for c in range(3))
+                    ref = io.BytesIO()
+                    im.save(ref, "JPEG", quality=q, subsampling=0)
+                    rgba = list(im.convert("RGBA").tobytes())
+                    got = bytes(pg.evaluate("([d,w,h,q])=>Array.from(jpegEnc(new Uint8ClampedArray(d),w,h,q,0))",
+                                            [rgba, w, h, q]))
+                    tot += 1
+                    if got == ref.getvalue():
+                        same += 1
+                    elif not diff:
+                        diff = " - first: %dx%d %s q%d, %d B vs %d B" % (w, h, kind, q, len(got),
+                                                                         len(ref.getvalue()))
+        check(same == tot, "(rc3) the page's JPEG encoder: %d of %d frames (sizes 1x1 to 512x64, "
+              "quality 1-100, scenes, noise, saturated) the same bytes as libjpeg-turbo%s" %
+              (same, tot, diff))
         n0 = fp.stats()["frames"]
         pg.set_input_files("#bf", clip)
         pg.wait_for_selector("#go:enabled", timeout=5000)
@@ -153,8 +201,13 @@ try:
         st = txt(pg, "#st")
         n1 = fp.stats()
         check(n1["frames"] - n0 >= 10 and n1["ok"] == n1["frames"] and st.startswith("casting:"),
-              "with the token the video-file path works there: %d frames, all valid RLE (%r)" %
+              "with the token the video-file path works there: %d frames, all valid (%r)" %
               (n1["frames"] - n0, st[:60]))
+        encs = set(f[4] for f in fp.frames[n0:])
+        jp = Image.open(io.BytesIO(fp.last_body[1])) if fp.last_body and fp.last_body[0] == "jpeg" else None
+        check(encs == {"jpeg"} and jp is not None and all(x[1:3] == (1, 1) for x in jp.layer) and
+              [round(v) for v in jp.quantization[0][:4]] == [3, 2, 2, 3] and "JPEG 90" in st,
+              "(rc3) by default the frames are JPEG, quality 90, 4:4:4 (%s; %r)" % (encs, st[:80]))
         check(fp.last and fp.last[:2] == (192, 64), "(rc2) the default frame is the strip of "
               "three: %s" % (fp.last[:2] if fp.last else None,))
         pg.click("#go")
@@ -174,6 +227,47 @@ try:
         time.sleep(0.3)
         fps = pg.evaluate("document.getElementById('ifps').value")
         check(fps == "30", "the fps box is clamped to 30 (typed 100, now %s)" % fps)
+        # (rc3) the picture: the quality, lossless, kept across a reload; a late fan-out
+
+        def setq(v):
+            pg.evaluate("(v=>{const q=document.getElementById('q');q.value=v;"
+                        "q.dispatchEvent(new Event('input'));q.dispatchEvent(new Event('change'))})(%d)" % v)
+
+        def mean_size(secs):
+            time.sleep(0.4)
+            k0 = len(fp.frames)
+            time.sleep(secs)
+            fs = fp.frames[k0:]
+            return (sum(f[5] for f in fs) / len(fs) if fs else 0), set(f[4] for f in fs)
+        setq(50)
+        s50, e50 = mean_size(1.0)
+        setq(100)
+        s100, e100 = mean_size(1.0)
+        check(e50 == e100 == {"jpeg"} and 0 < s50 < 0.7 * s100 and txt(pg, "#qv") == "100",
+              "(rc3) the quality slider: JPEG at 50 is %.0f B a frame, at 100 %.0f B" % (s50, s100))
+        pg.select_option("#enc", "rle")
+        sr, er_ = mean_size(1.0)
+        hid = pg.evaluate("document.getElementById('qr').classList.contains('hide')")
+        check(er_ == {"rle"} and hid and "lossless" in txt(pg, "#st") and "~2 fps" in txt(pg, "#en"),
+              "(rc3) 'lossless' sends RLE (%.0f B a frame), hides the quality and says what it costs"
+              % sr)
+        fp.late = True
+        time.sleep(0.8)
+        er = txt(pg, "#er")
+        fp.late = False
+        check("too late" in er and "use JPEG" in er, "(rc3) a late fan-out is reported on the page, "
+              "with what to do: %r" % er[:90])
+        time.sleep(0.5)
+        check(txt(pg, "#er") == "", "(rc3) and cleared when the fan-out is on time again")
+        pg.goto("http://one.local:%d/live" % fp.port)
+        kept = pg.evaluate("[document.getElementById('enc').value,document.getElementById('q').value]")
+        check(kept == ["rle", "100"], "(rc3) the picture survives a reload: %s" % kept)
+        pg.select_option("#enc", "jpeg")
+        setq(90)
+        pg.set_input_files("#bf", clip)
+        pg.wait_for_selector("#go:enabled", timeout=5000)
+        pg.click("#go")
+        time.sleep(1.0)
         k = len(fp.frames)
         fp.refuse = {k + 2: (413, "frame 99999 B > w*h*4 = 32768 B")}
         time.sleep(0.6)

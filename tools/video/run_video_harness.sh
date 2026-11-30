@@ -34,13 +34,15 @@ WKQ=0                   # 0.74.2: the walker's input queue (walker-in)
 grep -q "static uint8_t s_wkq_w, s_wkq_n;" "$SRC/ui.c" && WKQ=1
 DXA=0                   # 0.74.2-rc5: the walker's direct write
 grep -q "^bool     whm_display_direct(void);" "$SRC/display_hal.h" && DXA=1
+LVL=0                   # 0.76.0-rc3: JPEG frames, the dither, the levels
+grep -q "^bool     whm_display_levels(uint8_t out\[256\]);" "$SRC/display_hal.h" && LVL=1
 LIBC=$(cc -print-file-name=libc.so.6)
 LIBM=$(cc -print-file-name=libm.so.6)
 
 build() {   # $1 = suffix, $2 = extra compile+link flags
     S=$1
     CF="-std=gnu11 -O1 -g -w -fno-builtin -fno-stack-protector -fno-common \
-        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DHV_OLD=$OLD -DHV_WKQ=$WKQ -DHV_DXA=$DXA \
+        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DHV_OLD=$OLD -DHV_WKQ=$WKQ -DHV_DXA=$DXA -DHV_LVL=$LVL \
         -DWHM_VERSION_STR=\"host\" $2"
     INC="-I $H -I $H/stubinc -I $SRC"
     python3 -I $H/extract_cmd.py "$SRC/console.c" > "$OUT/gen_console.c" || return 2
@@ -113,9 +115,16 @@ PY
     cc $CF -Desp_console_split_argv=hv_split_argv -c "$SPLIT" -o "$OUT/split$S.o" &&
     cc $CF -I $H -I $H/stubinc -I $SRC -c $H/sim.c -o "$OUT/sim$S.o" &&
     cc $CF -I $H -I $H/stubinc -I $SRC -c $H/scen.c -o "$OUT/scen$S.o" &&
-    cc $CF -I $SRC -c "$SRC/monocypher.c" -o "$OUT/mono$S.o" &&
+    cc $CF -I $SRC -c "$SRC/monocypher.c" -o "$OUT/mono$S.o" || return 2
+    XO=""                    # (rc3) the harness's own decoder and dither, for
+    if [ "$LVL" = 1 ]; then  # the frames each panel should show, and the
+        cc $CF -I $SRC -c "$SRC/whm_jpeg.c" -o "$OUT/hjpeg$S.o" &&   # page's
+        cc $CF -I $SRC -c "$SRC/whm_color.c" -o "$OUT/hcolor$S.o" && # encoder
+        cc $CF -I $H -c $H/jpeg_enc.c -o "$OUT/henc$S.o" || return 2
+        XO="$OUT/hjpeg$S.o $OUT/hcolor$S.o $OUT/henc$S.o"
+    fi
     cc $2 -o "$OUT/vh$S" "$OUT/sim$S.o" "$OUT/scen$S.o" "$OUT/split$S.o" \
-        "$OUT/mono$S.o" $OBJS -lm ||
+        "$OUT/mono$S.o" $XO $OBJS -lm ||
         { echo "build: link failed"; return 2; }
 }
 

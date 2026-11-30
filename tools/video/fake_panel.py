@@ -3,11 +3,15 @@
 page tests (tools/video/tools_test.py, browser_test.py). It is NOT the
 firmware: the firmware's own handlers are exercised by the C harness. It
 serves a given /live page, decodes every POST /stream/frame with an
-independent decoder of the documented RLE (docs/MEDIA.md), answers the
-upload preflight (GET /upload) and stores PUT /media/<name> - all of it
-only with the write token (0.74.2), as a header or ?t=. Scripted refusals
-and stalls let the tests check that clients surface them."""
+independent decoder of the documented RLE (docs/MEDIA.md), or (0.76.0-rc3,
+?e=jpeg) with Pillow's libjpeg-turbo - a baseline 4:4:4 or other JPEG of
+exactly w x h, as the panels take - answers the upload preflight (GET
+/upload) and stores PUT /media/<name> - all of it only with the write token
+(0.74.2), as a header or ?t=. Scripted refusals and stalls let the tests
+check that clients surface them; 'late' answers as a panel whose fan-out
+went out after the frames' due."""
 import http.server
+import io
 import json
 import re
 import threading
@@ -33,13 +37,27 @@ def rle_decode(b, w, h):
     return bytes(out) if i == len(b) else None
 
 
+def jpeg_decode(b, w, h):
+    """A baseline JPEG of exactly w x h -> w*h*3 RGB bytes (Pillow), or None."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(b))
+        if im.format != "JPEG" or im.size != (w, h) or im.info.get("progressive"):
+            return None
+        return im.convert("RGB").tobytes()
+    except Exception:
+        return None
+
+
 class FakePanel:
     def __init__(self, page=b"", port=0, walk_page=b""):
         self.page = page
         self.walk_page = walk_page  # (rc7) the firmware's /walk page
         self.walks = []             # (rc7) (verb, token ok) per /walk/<verb>
-        self.frames = []            # (w, h, pts, ok)
+        self.frames = []            # (w, h, pts, ok, enc, bytes)
         self.last = None            # (rc2) the last good frame: (w, h, RGB bytes)
+        self.last_body = None       # (rc3) and as it came: (enc, bytes)
+        self.late = False           # (rc3) reply as a panel whose fan-out is late
         self.uploads = {}
         self.puts = 0               # PUT requests seen (bodies sent)
         self.preflights = 0
@@ -123,11 +141,14 @@ class FakePanel:
                 with fp.lock:
                     k = len(fp.frames)
                     w, h = int(q.get("w", 0)), int(q.get("h", 0))
-                    px = rle_decode(body, w, h) if 1 <= w <= 512 and 1 <= h <= 64 else None
+                    enc = q.get("e", "rle")
+                    dec = jpeg_decode if enc == "jpeg" else rle_decode if enc == "rle" else None
+                    px = dec(body, w, h) if dec and 1 <= w <= 512 and 1 <= h <= 64 else None
                     ok = px is not None
-                    fp.frames.append((w, h, int(q.get("pts", -1)), ok))
+                    fp.frames.append((w, h, int(q.get("pts", -1)), ok, enc, len(body)))
                     if ok:
                         fp.last = (w, h, px)
+                        fp.last_body = (enc, body)
                     code = fp.refuse.get(k)
                     stall = fp.stall.get(k, 0)
                 if stall:
@@ -136,8 +157,12 @@ class FakePanel:
                 if code:
                     return self.reply(code[0], code[1])
                 if not ok:
-                    return self.reply(400, "the body is not RLE of exactly w x h pixels")
-                self.reply(200, "ok seq %d, due +400 ms, unicast x1" % (k + 1))
+                    return self.reply(400, "the body is not %s of exactly w x h pixels" %
+                                      ("a baseline JPEG" if enc == "jpeg" else "RLE"))
+                self.reply(200, "ok seq %d, due +400 ms, %s %d B queued; last fan-out: unicast "
+                           "x1, %d ms, due %+d ms" % (k + 1, enc, len(body),
+                                                     420 if fp.late else 3,
+                                                     -20 if fp.late else 396))
 
             def do_PUT(self):
                 n = int(self.headers.get("Content-Length", "0"))
@@ -150,7 +175,14 @@ class FakePanel:
                 fp.uploads[name] = body
                 self.reply(201, "stored %s %d B" % (name, n))
 
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+        class S(http.server.ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                import sys
+                if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+                    return              # a page reloaded mid-request: not a fault
+                super().handle_error(request, client_address)
+
+        self.srv = S(("127.0.0.1", port), H)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 

@@ -16,7 +16,17 @@ enum {                               /* whm_lv_rc_t */
     HV_LV_E_AHEAD = -4, HV_LV_E_SENDER = -5, HV_LV_E_MUTED = -6,
     HV_LV_E_NORING = -7, HV_LV_E_FULL = -8, HV_LV_E_DUP = -9,
     HV_LV_E_MISMATCH = -10, HV_LV_E_OTHER = -11,
+    HV_LV_E_DECODE = -12,            /* 0.76.0-rc3 */
 };
+/* the type-15 layout a tree speaks: 4 from 0.76.0-rc3 (flags bit 0, the
+   frame's coding: 0 RLE, 1 JPEG), 3 from 0.74.1 */
+#if HV_LVL
+#define HV_T15_LVER        4
+#else
+#define HV_T15_LVER        3
+#endif
+#define HV_ENC_RLE         0         /* WHM_LIVE_ENC_RLE */
+#define HV_ENC_JPEG        1         /* WHM_LIVE_ENC_JPEG */
 typedef struct {                     /* whm_sync_upeer_t */
     char     name[16];
     uint32_t ip;

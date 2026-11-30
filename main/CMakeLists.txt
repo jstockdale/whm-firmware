@@ -22,6 +22,7 @@ idf_component_register(
         "whm_nap.c"
         "whm_defer.c"
         "fire_core.c" "fire.c"   # (0.76.0) Naomi Most's fireplace
+        "whm_jpeg.c" "whm_color.c"   # (0.76.0-rc3) video: JPEG frames, colour
     INCLUDE_DIRS "."    PRIV_REQUIRES
         bt whlink
         spi_flash esp_wifi esp_netif esp_event nvs_flash esp_timer

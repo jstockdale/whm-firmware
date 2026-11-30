@@ -31,6 +31,9 @@
  * buffers without copying - 0.74.0 flickered against the stale one).
  */
 #include "whm_media.h"
+#include "whm_jpeg.h"
+#include "whm_color.h"
+#include "settings.h"
 #include "display_hal.h"
 #include "wifi_tsf.h"
 #include "ui.h"
@@ -119,6 +122,7 @@ static struct { int state; char file[64]; uint32_t fi, nframes, nidx; } s_pub;
 enum { LS_FREE = 0, LS_FILL, LS_READY, LS_SHOW };
 typedef struct {
     uint8_t  st, writers;             /* writers: claimed, copying */
+    uint8_t  enc;                     /* WHM_LIVE_ENC_* (rc3) */
     uint16_t w, h;
     uint32_t seq, total, nfrag, ngot, gen;
     int64_t  due;
@@ -230,6 +234,68 @@ static void decode_crop(const uint8_t *p, uint32_t len, uint16_t w,
             x = x1;
         }
     }
+}
+
+/* (rc3) A FRAME ONTO THE GLASS: decoded into this panel's 64 columns,
+   then dithered below the driver's 7-bit step when 'media dither' is on
+   (whm_color.h), and timed for 'media status'. A frame that will not
+   decode leaves s_cache as it was - the last frame stays up. UI task. */
+EXT_RAM_BSS_ATTR static uint8_t s_dec[64 * 64 * 3];
+static bool s_dither = true;          /* 'media dither' (NVS m_dither) */
+/* under s_mux: a refusal or loss, counted by its whm_lv_rc_t */
+static void st_drop(int rc)
+{
+    if (rc < 0 && -rc < (int)(sizeof(s_st.drop) / sizeof(s_st.drop[0])))
+        s_st.drop[-rc]++;
+}
+
+static bool s_dither_loaded;
+static int8_t s_dither_ok = -1;       /* the driver's table is the one
+                                         whm_color assumes: -1 not asked */
+static bool dither_ok(void)
+{
+    if (s_dither_ok < 0) {
+        uint8_t lv[256];
+        if (!whm_display_levels(lv)) {
+            s_dither_ok = 1;              /* no driver to ask (a harness) */
+        } else {
+            s_dither_ok = memcmp(lv, whm_color_levels(), sizeof(lv)) == 0;
+            if (!s_dither_ok)
+                printf("media: the panel driver's colour table is not the "
+                       "one the dither assumes (its BCM timing moved it) - "
+                       "dither off\n");
+        }
+    }
+    return s_dither_ok == 1;
+}
+
+static bool show_frame(uint8_t enc, const uint8_t *p, uint32_t len,
+                       uint16_t w, uint16_t h)
+{
+    int64_t t0 = esp_timer_get_time();
+    int32_t xoff = (int32_t)whm_ui_strip_idx() * 64;
+    if (enc == WHM_LIVE_ENC_JPEG) {
+        if (whm_jpeg_crop(p, len, w, h, xoff, s_dec) != 0) {
+            LOCK();
+            st_drop(WHM_LV_E_DECODE);
+            UNLOCK();
+            return false;
+        }
+    } else {
+        decode_crop(p, len, w, h, s_dec);
+    }
+    if (s_dither && dither_ok()) whm_color_dither64(s_dec, xoff);
+    memcpy(s_cache, s_dec, sizeof(s_dec));
+    uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    LOCK();
+    s_st.dec_us = us;
+    if (us > s_st.dec_us_max) s_st.dec_us_max = us;
+    s_st.last_enc = enc;
+    s_st.last_bytes = len;
+    if (enc == WHM_LIVE_ENC_JPEG) s_st.jpeg_n++;
+    else s_st.rle_n++;
+    UNLOCK();
+    return true;
 }
 
 /* ------------------------------------------------------ the .whm file */
@@ -369,7 +435,7 @@ static void file_draw(int64_t tf)
         if (fi < 0 || (uint32_t)fi >= p->nidx) return;   /* hold: catching up */
     }
     if (p->buf_fi != (int32_t)fi && !fp_read(p, (uint32_t)fi)) return;
-    decode_crop(p->buf, p->buf_len, p->w, p->h, s_cache);
+    show_frame(WHM_LIVE_ENC_RLE, p->buf, p->buf_len, p->w, p->h);
     s_cache_ok = true;
     p->shown = (int32_t)fi;
 }
@@ -400,17 +466,27 @@ void whm_media_after_present(void)
 }
 
 /* ------------------------------------------------------------ LIVE ring */
-static void st_drop(int rc)
+uint32_t whm_media_frame_max(uint8_t enc, uint16_t w, uint16_t h)
 {
-    if (rc < 0 && -rc < (int)(sizeof(s_st.drop) / sizeof(s_st.drop[0])))
-        s_st.drop[-rc]++;
+    uint32_t n = (uint32_t)w * h * 4u;
+    if (enc == WHM_LIVE_ENC_JPEG) n += WHM_LIVE_JPEG_SLACK;
+    else if (enc != WHM_LIVE_ENC_RLE) return 0;
+    return n > WHM_MEDIA_FRAME_MAX ? WHM_MEDIA_FRAME_MAX : n;
 }
 
-static bool lv_shape(uint16_t w, uint16_t h, uint32_t total, uint32_t fn,
-                     uint32_t fi0, uint32_t nf, uint32_t dlen)
+bool whm_media_frame_check(uint8_t enc, const uint8_t *p, uint32_t len,
+                           uint16_t w, uint16_t h)
+{
+    if (!len || len > whm_media_frame_max(enc, w, h)) return false;
+    if (enc == WHM_LIVE_ENC_JPEG) return whm_jpeg_check(p, len, w, h);
+    return enc == WHM_LIVE_ENC_RLE && whm_media_rle_check(p, len, w, h);
+}
+
+static bool lv_shape(uint8_t enc, uint16_t w, uint16_t h, uint32_t total,
+                     uint32_t fn, uint32_t fi0, uint32_t nf, uint32_t dlen)
 {
     if (!w || w > WHM_MEDIA_MAX_W || !h || h > WHM_MEDIA_MAX_H) return false;
-    if (!total || total > (uint32_t)w * h * 4u) return false;
+    if (!total || total > whm_media_frame_max(enc, w, h)) return false;
     if (fn != (total + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY) return false;
     if (!nf || fi0 >= fn || nf > fn - fi0) return false;
     uint32_t end = fi0 + nf == fn ? total : (fi0 + nf) * WHM_LIVE_FRAG_PAY;
@@ -473,14 +549,15 @@ static bool ring_ensure(void)
 }
 
 /* fragments [fi0, fi0+nf) of frame (from, seq), contiguous in data */
-static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
-                  uint32_t fn, uint16_t w, uint16_t h, uint32_t total,
-                  int64_t due, const uint8_t *data, uint32_t dlen)
+static int lv_put(const char *from, uint32_t seq, uint8_t enc, uint32_t fi0,
+                  uint32_t nf, uint32_t fn, uint16_t w, uint16_t h,
+                  uint32_t total, int64_t due, const uint8_t *data,
+                  uint32_t dlen)
 {
     int64_t now = whm_wifi_tsf_now();
     int rc = WHM_LV_OK;
     if (now <= 0) rc = WHM_LV_E_CLOCK;
-    else if (!lv_shape(w, h, total, fn, fi0, nf, dlen)) rc = WHM_LV_E_SHAPE;
+    else if (!lv_shape(enc, w, h, total, fn, fi0, nf, dlen)) rc = WHM_LV_E_SHAPE;
     else if (grid_ceil(due) < now) rc = WHM_LV_E_LATE;
     else if (due > now + WHM_LIVE_AHEAD_MS * 1000LL) rc = WHM_LV_E_AHEAD;
     if (rc) { LOCK(); st_drop(rc); UNLOCK(); return rc; }
@@ -532,7 +609,7 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
             lv_slot_t *s = &s_sl[i];
             if (s->st == LS_FREE || s->gen != gen || s->seq != seq) continue;
             bool same = s->w == w && s->h == h && s->total == total &&
-                        s->due == due && s->nfrag == fn;
+                        s->due == due && s->nfrag == fn && s->enc == enc;
             if (!same && s->st == LS_FILL && !s->writers) {
                 s->st = LS_FREE;          /* a stale partial of an older */
                 break;                    /* frame that had this seq */
@@ -547,7 +624,7 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
             si = pick_slot(now);
             if (si < 0) { rc = WHM_LV_E_FULL; break; }
             lv_slot_t *s = &s_sl[si];
-            s->st = LS_FILL; s->w = w; s->h = h; s->seq = seq;
+            s->st = LS_FILL; s->w = w; s->h = h; s->seq = seq; s->enc = enc;
             s->total = total; s->nfrag = fn; s->ngot = 0; s->due = due;
             s->gen = gen;
             memset(s->mask, 0, sizeof(s->mask));
@@ -605,23 +682,60 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
     return rc;
 }
 
-int whm_media_live_frag(const char *from, uint32_t seq, uint8_t fi,
-                        uint8_t fn, uint16_t w, uint16_t h, uint32_t total,
-                        int64_t due, const uint8_t *pl, uint16_t plen)
+int whm_media_live_frag(const char *from, uint32_t seq, uint8_t enc,
+                        uint8_t fi, uint8_t fn, uint16_t w, uint16_t h,
+                        uint32_t total, int64_t due, const uint8_t *pl,
+                        uint16_t plen)
 {
     char f16[16];
     strlcpy(f16, from ? from : "", sizeof(f16));
     if (!f16[0] || !pl) return WHM_LV_E_SHAPE;
-    return lv_put(f16, seq, fi, 1, fn, w, h, total, due, pl, plen);
+    return lv_put(f16, seq, enc, fi, 1, fn, w, h, total, due, pl, plen);
 }
 
-int whm_media_live_local(uint32_t seq, uint16_t w, uint16_t h, int64_t due,
-                         const uint8_t *rle, uint32_t len)
+int whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
+                         int64_t due, const uint8_t *data, uint32_t len)
 {
-    if (!rle || !len || len > WHM_MEDIA_FRAME_MAX) return WHM_LV_E_SHAPE;
+    if (!data || !len || len > WHM_MEDIA_FRAME_MAX) return WHM_LV_E_SHAPE;
     uint32_t fn = (len + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY;
-    return lv_put(whm_sync_node_name(), seq, 0, fn, fn, w, h, len, due,
-                  rle, len);
+    return lv_put(whm_sync_node_name(), seq, enc, 0, fn, fn, w, h, len, due,
+                  data, len);
+}
+
+/* (rc3) the ingest's numbers, for 'media status' (assignments only) */
+void whm_media_note_upload(uint8_t enc, uint32_t bytes, uint32_t us,
+                           uint32_t wait_us)
+{
+    LOCK();
+    s_st.up_n++;
+    s_st.up_enc = enc;
+    s_st.up_bytes = bytes;
+    s_st.up_us = us;
+    if (us > s_st.up_us_max) s_st.up_us_max = us;
+    s_st.up_wait_us = wait_us;
+    if (wait_us > s_st.up_wait_us_max) s_st.up_wait_us_max = wait_us;
+    UNLOCK();
+}
+
+void whm_media_note_fanout(uint32_t us, uint32_t frags, int32_t peers,
+                           uint32_t nomem_waits, int32_t margin_ms)
+{
+    LOCK();
+    if (!frags) {                         /* its due passed in the queue */
+        s_st.fan_late++;
+        UNLOCK();
+        return;
+    }
+    if (!s_st.fan_n || margin_ms < s_st.fan_margin_min_ms)
+        s_st.fan_margin_min_ms = margin_ms;
+    s_st.fan_n++;
+    s_st.fan_us = us;
+    if (us > s_st.fan_us_max) s_st.fan_us_max = us;
+    s_st.fan_frags = frags;
+    s_st.fan_peers = peers;
+    s_st.fan_nomem += nomem_waits;
+    s_st.fan_margin_ms = margin_ms;
+    UNLOCK();
 }
 
 bool whm_media_live_ready(void) { return ring_ensure(); }
@@ -692,13 +806,14 @@ static void live_draw(int64_t tf)
     UNLOCK();
     if (best < 0) return;
     lv_slot_t *s = &s_sl[best];
-    decode_crop(s_arena + (size_t)best * WHM_MEDIA_FRAME_MAX, s->total, s->w,
-                s->h, s_cache);
-    s_cache_ok = true;
+    bool ok = show_frame(s->enc, s_arena + (size_t)best * WHM_MEDIA_FRAME_MAX,
+                         s->total, s->w, s->h);
+    if (ok) s_cache_ok = true;            /* a frame that would not decode:
+                                             the last one stays up */
     s_shown_due = bd;
     LOCK();
     s->st = LS_FREE;
-    s_st.frames_shown++;
+    if (ok) s_st.frames_shown++;
     UNLOCK();
 }
 
@@ -786,6 +901,11 @@ static void publish(void)
 void whm_media_poll(void)
 {
     int64_t up = esp_timer_get_time();
+    if (!s_dither_loaded) {               /* (rc3) 'media dither', saved */
+        uint8_t d;
+        if (whm_settings_get_u8("m_dither", &d) == ESP_OK) s_dither = d != 0;
+        s_dither_loaded = true;
+    }
     /* 1. a request, the latest one */
     uint8_t op = RQ_NONE;
     char name[64] = "";
@@ -968,6 +1088,7 @@ void whm_media_stats(whm_media_stats_t *o)
     for (int i = 0; i < WHM_LIVE_SLOTS; i++)
         o->ring_used += s_sl[i].st != LS_FREE;
     UNLOCK();
+    o->dither = s_dither && s_dither_ok != 0;
 }
 
 int whm_media_list(void)
@@ -1009,6 +1130,36 @@ static void status_print(void)
            (unsigned long)s.drop[7], (unsigned long)s.drop[8],
            (unsigned long)s.drop[9], (unsigned long)s.drop[10],
            (unsigned long)s.drop[11]);
+    /* (rc3) the codings, the decode, the colour */
+    printf("frames: %lu jpeg, %lu rle shown; the last %s, %lu B, decoded in "
+           "%.1f ms (worst %.1f); dither %s\n", (unsigned long)s.jpeg_n,
+           (unsigned long)s.rle_n, s.last_enc == WHM_LIVE_ENC_JPEG ? "jpeg" : "rle",
+           (unsigned long)s.last_bytes, s.dec_us / 1000.0, s.dec_us_max / 1000.0,
+           s_dither ? (s_dither_ok == 0 ? "on, but off: the driver's colour table "
+                       "is not the one it assumes" : "on") : "off");
+    printf("       drops: decode %lu\n", (unsigned long)s.drop[12]);
+    if (s.up_n) {                         /* the ingest panel's own */
+        char to[24];
+        if (s.fan_peers > 0)
+            snprintf(to, sizeof(to), "%ld peer%s", (long)s.fan_peers,
+                     s.fan_peers == 1 ? "" : "s");
+        else
+            snprintf(to, sizeof(to), "%s", s.fan_peers == 0 ? "broadcast"
+                     : "NOTHING SENT");
+        printf("ingest: %lu frames taken, the last %s %lu B, uploaded in %.1f ms "
+               "(worst %.1f), then %.1f ms waiting for the frame before to be out "
+               "(worst %.1f)\n",
+               (unsigned long)s.up_n, s.up_enc == WHM_LIVE_ENC_JPEG ? "jpeg" : "rle",
+               (unsigned long)s.up_bytes, s.up_us / 1000.0, s.up_us_max / 1000.0,
+               s.up_wait_us / 1000.0, s.up_wait_us_max / 1000.0);
+        printf("fan-out: %lu sent, the last in %.1f ms (worst %.1f) - %lu fragments "
+               "to %s, %lu waits for Wi-Fi buffers in all; due %+ld ms as the last "
+               "fragment went (worst %+ld); %lu not sent (due passed in the queue)\n",
+               (unsigned long)s.fan_n, s.fan_us / 1000.0, s.fan_us_max / 1000.0,
+               (unsigned long)s.fan_frags, to, (unsigned long)s.fan_nomem,
+               (long)s.fan_margin_ms, (long)s.fan_margin_min_ms,
+               (unsigned long)s.fan_late);
+    }
     printf("upload: PUT /media/<f> with the write token ('http token')\n");
 }
 
@@ -1021,6 +1172,21 @@ int whm_media_cmd(int argc, char **argv)
         return 0;
     }
     if (!strcmp(v, "status")) { status_print(); return 0; }
+    if (!strcmp(v, "dither")) {           /* (rc3) video's colour */
+        if (argc >= 3 && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
+            s_dither = !strcmp(argv[2], "on");
+            s_dither_loaded = true;
+            whm_settings_set_u8("m_dither", s_dither ? 1 : 0);
+        } else if (argc >= 3) {
+            printf("usage: media dither on|off\n");
+            return 1;
+        }
+        printf("media: dither %s - video's dark colours %s (saved)\n",
+               s_dither ? "on" : "off",
+               s_dither ? "dithered below the panel's 7-bit step" : "as the panel's "
+               "7-bit table shows them");
+        return 0;
+    }
     if (!strcmp(v, "stop")) {
         whm_media_stop();
         printf("media: stopping\n");
@@ -1059,6 +1225,7 @@ int whm_media_cmd(int argc, char **argv)
                "tools/whmcast.py --upload fetch it over ssh\n");
         return 0;
     }
-    printf("usage: media list|status|play <f.whm> [loop|once]|stop|live\n");
+    printf("usage: media list|status|play <f.whm> [loop|once]|stop|live|"
+           "dither [on|off]\n");
     return 1;
 }

@@ -28,7 +28,7 @@ live torrent, or one across the strip (docs/FIRE.md).
 | Oracle | Type-16 state-hash rungs every 32 steps: canonical-manifest FNV64 strict core + soft tag over seen/visits; divergences confess with step, both hashes and the full manifest |
 | Telemetry | 1Hz `[W]` ledger per unit; UTC-stamped SNAP tapes and ORACLE confessions; passive browser fleet viewer (tools/) - any number of silent observers ride the broadcast for free |
 | Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
-| Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser (`http://<panel>/live`: a source previewed, the crop and zoom chosen over it, then Start/Stop - 0.76.0-rc2) or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; one lane fleet-wide; writes (casts, uploads) need the fleet's write token (`http token`) - docs/MEDIA.md |
+| Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser (`http://<panel>/live`: a source previewed, the crop and zoom chosen over it, then Start/Stop - 0.76.0-rc2) or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; (0.76.0-rc3) the frames JPEG, quality 90, 4:4:4 (or lossless RLE), decoded on every panel, the fan-out on a task of its own; one lane fleet-wide; video dithered below the panels' 7-bit step (`media dither`); writes (casts, uploads) need the fleet's write token (`http token`) - docs/MEDIA.md |
 | Security | EdDSA identity (edwards25519 + BLAKE2b, Monocypher) + APPROVED pins (0.74.2-rc9: a person approves each panel, `keys approve`; a heard identity is pending until then); signed IDENTs; signed command envelope (284B, replay-windowed) - only an approved panel's runs, never an unsigned one; X25519 fleet keywrap (type-14) to approved panels only; keyed-BLAKE2b tags on the state plane (the Seal; strict once keyed; only the bare announce rides unsealed - docs/SEAL.md, docs/SECURITY.md); `secure strict`, `secure rekey` |
 | Fire | `pattern fire` (0.76.0): Naomi Most's fireplace, ported (MIT) - flame height the download speed, width the fastest yet, the coal bed the progress, the heat the peers feeding it, smoke the peers it feeds; a fire per live torrent, one across the strip, a rotation; fed by her server's `/api/torrents` through one panel and a sealed beacon (type 34) to the rest; every panel draws its slice of the same fire to the pixel; her demo scenarios with no server (docs/FIRE.md) |
 | Ops | OTA (self-judging; the source feeds three panels at once, a panel retries - 0.74.2-rc6), HTTP media replicate + sidecar hash cache (the source logs each file it sends), a fleet line's result line back on the console that sent it (rc6; 0.75.0: each sent twice, 30 ms apart, printed once), console over USB-JTAG, status/keys/secure/audio diagnostics |
@@ -178,6 +178,7 @@ three panels:
     screen next|auto        # music/oracle/home; oracle shake
     media play <f.whm>      # this panel; 'fleet media play <f>' = every panel
     media stop|status       # back to the screen; lane + file counters
+    media dither [on|off]   # (rc3) video's dark colours dithered (on) or as the 7-bit table shows them
     http token              # the write token for casts, uploads and (rc7)
                             # the walker's buttons at http://<panel>/walk
                             # (paste it there once, or open /walk#t=<token>;
@@ -334,7 +335,7 @@ golden-hash lock lands with RSK M2.
 | 11 | 36 / 44 v3, +16 sealed | walker input; v3 names its window (anchor) and step; unicast + one broadcast |
 | 13 | 152 signed (88: rc8) | IDENT (name + EdDSA + X25519 keys, signed by its key; pending until approved - rc9) |
 | 14 | 112 | KEYWRAP (fleet key, per-peer X25519 AEAD; to approved panels only) |
-| 15 | 52 + payload, +16 sealed | live video fragment, layout 3 (sender, frame seq, fragment i/n, w, h, total, due TSF, pts; <=1400 B payload); unicast to each peer, broadcast when none is known (0.74.1, docs/MEDIA.md) |
+| 15 | 52 + payload, +16 sealed | live video fragment, layout 4 (0.76.0-rc3: flags bit 0 the coding, JPEG or RLE; layout 3 refused) (sender, frame seq, fragment i/n, w, h, total, due TSF, pts; <=1400 B payload); unicast to each peer, broadcast when none is known (0.74.1, docs/MEDIA.md) |
 | 16 | 24 / 40 sealed | oracle rung (anchor byte, step, core h64, soft h16); rx gates obey sizeof - the only law |
 | 17 | 12 +16 sealed | dayclock: the anchor's daylight and minute of day (the fleet sky's zone) |
 | 18 | 20 + record, +16 sealed | WORLD: the owner's complete walker world at a step (anchor, owner strip, inputs held); unicast + one broadcast (0.74.2) |

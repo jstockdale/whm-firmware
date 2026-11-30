@@ -97,6 +97,17 @@ zoom over it, then Start and Stop casting. The fire draws the same pixels
 for less, 10 ms ahead of its line, and `fire time` says where each frame's
 time goes. No setting changes. Flash every panel before casting.
 
+From 0.76.0-rc2 (0.76.0-rc3): casts run at the frame rate asked, and the
+other panels keep the feed. The frames go as JPEG (quality 90, 4:4:4, a
+few KB each) instead of ~48 KB of RLE, the panels decode them, and the
+ingest panel fans them out on a task of its own while the next frame
+arrives. The /live page has a picture choice (JPEG with a quality slider,
+or lossless) and `whmcast.py` `--quality` and `--codec rle` (it needs
+Pillow for JPEG: `pip install pillow`). Video's dark colours are dithered
+below the panels' 7-bit step; `media dither off` turns that off (saved).
+The type-15 layout is new: rc2 and rc3 panels refuse each other's video
+frames, so flash every panel before casting. Nothing else changes.
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity

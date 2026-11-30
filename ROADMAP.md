@@ -1,10 +1,13 @@
 # WHM roadmap
 
-Status: 0.76.0-rc2 on the fire-0760 branch - 0.75.0-rc1 (on
+Status: 0.76.0-rc3 on the fire-0760 branch - 0.75.0-rc1 (on
 walker-0742-wip; main holds 0.74.1) and the fire. rc2: the fire drawn
 cheaper to the same pixels and 10 ms ahead, `fire time`; the live lane's
 panic on the first casts fixed (it is in 0.75.0-rc1 too, since 0.74.1);
-the /live page rebuilt - Start/Stop, the crop and zoom. 0.75.0 is 0.74.2's
+the /live page rebuilt - Start/Stop, the crop and zoom. rc3: the casts at
+their frame rate on every panel - JPEG frames (quality 90, 4:4:4) the
+panels decode, the fan-out on a task of its own; video dithered below the
+panels' 7-bit step; type-15 layout 4. 0.75.0 is 0.74.2's
 rc1-rc13 and the work after the rc13 bench (the owner, 2026-11-29: "Lets
 cut 0.75.0 on this next release cycle"); it is cut once 0.75.0-rc1
 benches clean. 0.76.0 is the fire (below); it waits on that bench too.
@@ -75,12 +78,23 @@ the walker; OTA, SSH, reboots).
   tools/video). Screen share and camera need `whmcast.py --serve`
   (a secure context); the panel's own page plays video files.
   0.74.2: casts need the fleet's write token (`http token`), and two
-  casters settle on one lane. Bench verdict pending: BENCH-PROTOCOL T15.
+  casters settle on one lane. 0.76.0-rc2: the first casts on the panels
+  (a panic, fixed); 2 fps, the other panels losing the feed. 0.76.0-rc3:
+  JPEG frames at quality 90 decoded on the panels, the fan-out on its own
+  task (the host model on the bench's air: 15 fps on three panels, every
+  frame), the dither. Bench verdict pending: BENCH-PROTOCOL T15 (step 11).
+- THE PANELS' COLOUR, further (proposed, not built): the driver at 8 bits
+  (`CONFIG_HUB75_BIT_DEPTH` 8: 256 steps instead of 128 - one more bit
+  plane, a lower refresh or a faster clock, to be measured on the bench);
+  a white balance (per-channel gains, where the panels' red, green and
+  blue are unequal at the same level - not yet measured: a white and a
+  grey filmed beside a reference); dithering over time as well as space (finer still, at the cost
+  of a shimmer on a camera).
 - RECORDED video (.whm on SD): plays fleet-wide from one start slot
   (0.74.1); files get there by `PUT /media` with the write token
   (0.74.2; names may have spaces) or by `sync media`. Bench verdict
-  pending (T15). Not built: GIF/PNG/JPEG on the panel, playlists, a
-  power governor.
+  pending (T15). Not built: GIF/PNG on the panel, JPEG in .whm files,
+  playlists, a power governor.
 - P3 DDP/ArtNet ingest: backlog - the standards route for
   computer-driven pixels at scale.
 

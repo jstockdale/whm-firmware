@@ -46,6 +46,14 @@ extern "C" {
 #define WHM_LIVE_FRAG_PAY   1400  /* payload bytes per type-15 datagram */
 #define WHM_LIVE_FRAG_MAX   ((WHM_MEDIA_FRAME_MAX + WHM_LIVE_FRAG_PAY - 1) / \
                              WHM_LIVE_FRAG_PAY)
+/* (0.76.0-rc3) a live frame's coding, on the wire (type-15 layout 4) and
+   in POST /stream/frame?e=: RLE is lossless and large (natural video is
+   4 B a pixel - a 192 x 64 frame 46 KB), JPEG ~20 x smaller */
+#define WHM_LIVE_ENC_RLE    0     /* row-bounded runs of RGB888 (.whm's) */
+#define WHM_LIVE_ENC_JPEG   1     /* baseline JPEG, whm_jpeg.h */
+/* the most bytes a frame of w x h may be: RLE w*h*4; a JPEG's tables
+   alone are ~600 B, so it may also have 2 KB more (and fit a slot) */
+#define WHM_LIVE_JPEG_SLACK 2048
 
 /* ---- requests (any task): validated, posted, applied by the UI task -- */
 esp_err_t whm_media_play(const char *name, int64_t start_tsf, int loop_ovr);
@@ -83,24 +91,42 @@ typedef enum {
     WHM_LV_E_MISMATCH = -10,    /* header disagrees with its frame's */
     WHM_LV_E_OTHER = -11,       /* (local ingest) another panel casts to
                                    the fleet - one lane, one sender */
+    WHM_LV_E_DECODE = -12,      /* (rc3) complete, but would not decode */
 } whm_lv_rc_t;
 /* rx task: one authenticated type-15 fragment (sync.c checked the door
    and the seal). Returns a whm_lv_rc_t. */
-int  whm_media_live_frag(const char *from, uint32_t seq, uint8_t frag_i,
-                         uint8_t frag_n, uint16_t w, uint16_t h,
-                         uint32_t total, int64_t due,
+int  whm_media_live_frag(const char *from, uint32_t seq, uint8_t enc,
+                         uint8_t frag_i, uint8_t frag_n, uint16_t w,
+                         uint16_t h, uint32_t total, int64_t due,
                          const uint8_t *payload, uint16_t plen);
 /* httpd: the ingest panel. stamp() maps the sender's pts to the due TSF
    (re-anchoring after idle or a pts discontinuity; 0 = no TSF); local()
    posts this panel's own copy. */
 int64_t whm_media_live_stamp(uint32_t pts_ms);
-int  whm_media_live_local(uint32_t seq, uint16_t w, uint16_t h, int64_t due,
-                          const uint8_t *rle, uint32_t len);
+int  whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
+                          int64_t due, const uint8_t *data, uint32_t len);
 bool whm_media_live_ready(void);           /* ring allocated (asks if not) */
 /* true iff rle encodes exactly w x h pixels in row-bounded runs of 1..255
    and nothing else (the encoders' format, docs/MEDIA.md) */
 bool whm_media_rle_check(const uint8_t *rle, uint32_t len, uint16_t w,
                          uint16_t h);
+/* (rc3) the ingest's door: a frame of this coding and size is whole and
+   well formed (RLE: whm_media_rle_check; JPEG: whm_jpeg_check), and its
+   byte bound (whm_media_frame_max) */
+bool     whm_media_frame_check(uint8_t enc, const uint8_t *p, uint32_t len,
+                               uint16_t w, uint16_t h);
+uint32_t whm_media_frame_max(uint8_t enc, uint16_t w, uint16_t h);
+/* (rc3) the ingest's numbers for 'media status'. The upload (httpd): its
+   coding and bytes, how long the body took to arrive, and how long httpd
+   then waited for the frame before it to be out (whm_sync_live_idle).
+   The fan-out (sync.c's live sender) of one frame: how long it took, its
+   fragments, peers (> 0 unicast, 0 broadcast, -1 nothing sent), the
+   waits for a Wi-Fi buffer, and the due's margin as the last went out;
+   frags 0: not sent - its due had passed while it waited (margin <= 0) */
+void whm_media_note_upload(uint8_t enc, uint32_t bytes, uint32_t us,
+                           uint32_t wait_us);
+void whm_media_note_fanout(uint32_t us, uint32_t frags, int32_t peers,
+                           uint32_t nomem_waits, int32_t margin_ms);
 
 /* ---- diagnostics ------------------------------------------------------ */
 typedef struct {
@@ -110,9 +136,23 @@ typedef struct {
     char     sender[16];
     char     other[16];             /* the ingest a local cast lost to */
     uint32_t frag_ok, frames_ready, frames_shown, frames_skipped;
-    uint32_t drop[12];              /* by -whm_lv_rc_t */
+    uint32_t drop[16];              /* by -whm_lv_rc_t */
     uint32_t reanchors, ring_used;
     int32_t  lead_ms;               /* last stamped/received due - now */
+    /* (rc3) */
+    uint8_t  last_enc;              /* the last frame shown: its coding */
+    uint32_t last_bytes;            /*   and size */
+    uint32_t dec_us, dec_us_max;    /* its decode (+ dither): last, worst */
+    uint32_t jpeg_n, rle_n;         /* frames shown, by coding */
+    bool     dither;                /* 'media dither' */
+    /* the ingest panel's own (zero elsewhere) */
+    uint32_t up_n, up_bytes, up_us, up_us_max;       /* the last upload */
+    uint32_t up_wait_us, up_wait_us_max;             /*   then its wait */
+    uint8_t  up_enc;
+    uint32_t fan_n, fan_us, fan_us_max, fan_frags, fan_nomem;
+    int32_t  fan_peers;                              /* as note_fanout */
+    int32_t  fan_margin_ms, fan_margin_min_ms;       /* due - now, sent */
+    uint32_t fan_late;                               /* not sent: late */
 } whm_media_stats_t;
 void whm_media_stats(whm_media_stats_t *o);
 

@@ -9,7 +9,7 @@
 SP=${SP:-$(mktemp -d)}            # scratch for harness output
 R=0
 need() { command -v "$1" > /dev/null 2>&1 || { echo "MISSING dependency: $1"; R=2; }; }
-for d in python3 strings sha256sum cc ld nm objcopy sh grep git ffmpeg node; do need "$d"; done
+for d in python3 strings sha256sum cc g++ ld nm objcopy sh grep git ffmpeg node; do need "$d"; done
 # the page and tool tests need Playwright + Pillow; inside an exported IDF
 # shell 'python3' is IDF's venv, so take the first interpreter that has them
 PYW=""
@@ -101,11 +101,11 @@ g "W11: the night ride and walk stats; the hidden asks reach the sim as inputs" 
 # behavioural - each run against 0.74.0 (d78c73d) and failed there:
 # rc4: walker-in, tsf-cmd and lead-loss (the 0.74.2 review's #5, #4, #8,
 # from its own harness) - each fails on rc2 (da54063), passes from rc3.
-g "VIDEO: real panels draw every live frame on its due grid line (2-3 panels, LAN/DTIM/loss), .whm, routing, upload, peers, hostile, races, ASan; walker inputs at the door, signed lines after a router reboot, a lost unicast copy at the adapted lead" \
+g "VIDEO: real panels draw every live frame on its due grid line (2-3 panels, LAN/DTIM/loss), .whm, routing, upload, peers, hostile, races, ASan; walker inputs at the door, signed lines after a router reboot, a lost unicast copy at the adapted lead; (rc3) JPEG frames at 30 fps, the bench's air at 15 fps, every frame drawn in its panel's colour mode" \
   'sh tools/video/run_video_harness.sh main > "$SP/video.txt" 2>&1'
-g "VIDEO PAGE: plain http says why and points at --serve; on localhost camera + screen reach the panel; (rc2) a source is previewed until Start, Stop and Start again work, a 401, 400 or 413 stops the cast; the crop and zoom decide the frame the panel gets (1 and 3 panels, Fill, Fit, a drag, the wheel, the slider)" \
+g "VIDEO PAGE: plain http says why and points at --serve; on localhost camera + screen reach the panel; (rc2) a source is previewed until Start, Stop and Start again work, a 401, 400 or 413 stops the cast; the crop and zoom decide the frame the panel gets (1 and 3 panels, Fill, Fit, a drag, the wheel, the slider); (rc3) the page's JPEG encoder writes libjpeg-turbo's bytes; JPEG 90 by default, the quality slider, lossless, kept across a reload; a late fan-out said" \
   '"$PYW" -I tools/video/browser_test.py > "$SP/page.txt" 2>&1'
-g "VIDEO TOOLS: whmcast stops on a refusal, paces, clamps, uploads; whmconv keeps GIF timing" \
+g "VIDEO TOOLS: whmcast stops on a refusal, paces, clamps, uploads; whmconv keeps GIF timing; (rc3) whmcast casts JPEG 90 4:4:4, --quality, --codec rle, says a late fan-out" \
   '"$PYW" -I tools/video/tools_test.py > "$SP/tools.txt" 2>&1'
 # structural - the cure is present where the behaviour lives, and the
 # harness's UI loop is held to ui.c's own media lines:
@@ -427,6 +427,33 @@ g "THE CLOCK OUTSIDE THE LOCK (0.76.0-rc2; One and Three panicked in the first c
 g "THE /live PAGE (0.76.0-rc2; the owner: a stop button and never a start button; choose the crop): k_live_page in http_svc.c is main/live_page.html, written by tools/video/live_page_gen.py - a source is previewed, then Start and Stop casting; the crop and zoom chosen over it (Fill, Fit, a drag, the wheel or a pinch, the slider), 1 to 4 panels or any W x H; the strip shown as it hangs; behaviour: VIDEO PAGE" \
   'python3 -I tools/video/live_page_gen.py --check > "$SP/livegen.txt" 2>&1'
 # ---- end 0.76.0-rc2 -------------------------------------------------------
+# ---- 0.76.0-rc3: the frame rate and the colour (the owner, 21:59: "we are
+# only getting 2fps why?", "the panels two and three sometimes lose our
+# display feed too"; 22:05: "the higher quality side of things (90)", "our
+# color fidelity on our panels is only ok"). rc2 sent RLE (~4 B a pixel of
+# video, 48 KB a frame for three panels) and fanned each frame out before
+# it replied: ~410 ms on the bench's air, the frame rate, and the 400 ms
+# due budget overrun - the other panels dropped frames late. rc3: JPEG
+# frames (quality 90, 4:4:4), decoded by the panels; the fan-out on a task
+# of its own; ordered dither below the panels' 7-bit step.
+# Proven on 0.76.0-rc2 (dd34a13): the video harness's bench-air fails there
+# (RLE, 2.4 fps taken, Two and Three 16% - the owner's numbers); the JPEG,
+# colour and PSRAM-stack gates have no rc2 code to run (no decoder, no
+# dither, no sender task) - the last is proven by --plant (one planted
+# direct NVS call: it fails, naming it).
+g "THE PANELS DECODE JPEG (0.76.0-rc3): main/whm_jpeg.c - baseline, 1 or 3 components, 4:4:4/4:2:2/4:2:0, restarts - decodes every window the panels crop the same bytes as libjpeg-turbo for 4:4:4 and greyscale (sizes 1x1 to 512x64, quality 10-100, restart intervals), bounded for subsampled chroma; refuses progressive and CMYK at the door; 300,000 mutated frames under ASan and UBSan; and the page's encoder (tools/video/jpeg_enc.c) writes libjpeg-turbo's bytes (quality 1-100, noise, saturated, flat); behaviour: tools/video/jpeg_test.py" \
+  '"$PYW" -I tools/video/jpeg_test.py > "$SP/jpeg.txt" 2>&1 && grep -q "^JPEG: ALL PASS" "$SP/jpeg.txt"'
+g "THE DARK END OF THE COLOUR (0.76.0-rc3): main/whm_color.c holds the panel driver's own CIE 1931 table at 7 bits (the build's), input for input; its 4 x 4 ordered dither shows only the two levels either side of the light asked for and averages it to 0.06 of a level (the plain table: 0.50), the same bytes every time, its phase the strip's; the panel checks the driver's live table before it dithers (BCM-adjusted: off, said); 'media dither on|off', kept in NVS; behaviour: tools/video/color_test.c, the harness's colour check (every frame of every scenario in the mode its panel is in)" \
+  'grep -q "^#define CONFIG_HUB75_BIT_DEPTH 7$" build/config/sdkconfig.h && grep -q "^#define CONFIG_HUB75_GAMMA_MODE 1$" build/config/sdkconfig.h && cc -std=gnu11 -O2 -Wall -Wextra -Werror -Imain -c main/whm_color.c -o "$SP/whm_color.o" && g++ -std=gnu++17 -O2 -Wall -Wextra -Werror -Icomponents/esp-hub75/src -Icomponents/esp-hub75/include -Itools/video/stubinc -Imain -x c++ tools/video/color_test.c -x none "$SP/whm_color.o" -o "$SP/color_test" && "$SP/color_test" > "$SP/color.txt" 2>&1 && grep -q "s_dither_ok = memcmp(lv, whm_color_levels(), sizeof(lv)) == 0;" main/whm_media.c && grep -q "if (s_dither && dither_ok()) whm_color_dither64(s_dec, xoff);" main/whm_media.c && grep -q "whm_settings_set_u8(\"m_dither\", s_dither ? 1 : 0);" main/whm_media.c && grep -q "|live|dither \[on|off\]\", \"P1: .whm player" main/console.c'
+g "THE WIRE, LAYOUT 4 (0.76.0-rc3): a type-15 fragment carries its frame's coding in flags bit 0, every other bit 0; the door takes layout 4 only (rc2's 3, an unknown flag: dropped and counted, 'mixed firmware' said); a frame that will not decode keeps the last one up and is counted; behaviour: VIDEO hostile (layout 3, flag 0x02, a JPEG-flagged frame that is no JPEG)" \
+  'grep -q "^#define T15_LVER 4$" main/sync.c && grep -q "(fr.flags & ~T15_F_ENC) ||" main/sync.c && grep -q "    f->flags = enc;" main/sync.c && grep -q "(uint8_t)(fr.flags & T15_F_ENC), fr.frag_i," main/sync.c && grep -q "st_drop(WHM_LV_E_DECODE);" main/whm_media.c'
+g "THE LIVE SENDER (0.76.0-rc3; the owner: 2 fps, the other panels losing the feed): a cast's fan-out runs on whm_live_tx (core 0, PSRAM stack, priority 10); httpd receives the next frame while it sends, stamps the due only once the frame before is out (its 400 ms its own fan-out's), replies to a JPEG frame at once and to an RLE frame after its fan-out (rc2's pace for the lossless frames, whose fan-out is their whole budget); 'media status' gives the upload, the wait and the fan-out; behaviour: VIDEO bench-air (the bench's measured air, 15 fps asked of three panels: JPEG q90 15 fps at 3.6 KB a frame, 14.8 at 7 KB - about the air's most - every frame taken on every panel; rc2: 2.4 fps, 16% on the others)" \
+  'grep -q "if (xTaskCreatePinnedToCoreWithCaps(live_tx_task, \"whm_live_tx\", 4096," main/sync.c && grep -q "uint8_t \*buf = whm_sync_live_take(1000, &slot);" main/http_svc.c && grep -q "bool idle = whm_sync_live_idle(1000);    /\* the frame before: out \*/" main/http_svc.c && grep -q "if (enc == WHM_LIVE_ENC_RLE) (void)whm_sync_live_idle(1000);" main/http_svc.c && grep -q "(\"live_tx_task\", " tools/gates/stackcheck.py && [ "$(grep -c "whm_sync_live_give(slot," main/http_svc.c)" = 1 ] && grep -q "fan-out: %lu sent, the last in" main/whm_media.c'
+g "A PSRAM STACK NEVER REACHES THE FLASH (0.76.0-rc3; the stack gate's deepest path for the new sender ran into NVS - the settings broker's, it proved): no task the firmware creates with a PSRAM stack reaches an NVS, partition, flash or OTA call in the compiled code but through the settings broker; and the walk finds one planted (--plant)" \
+  'python3 -I tools/gates/psram_stack_check.py > "$SP/psram.txt" 2>&1 && ! python3 -I tools/gates/psram_stack_check.py --plant > "$SP/psram_plant.txt" 2>&1 && grep -q "reaches nvs_get_str: live_tx_task > nvs_get_str" "$SP/psram_plant.txt"'
+g "JPEG AT THE INGEST (0.76.0-rc3): POST /stream/frame?e=jpeg|rle (rle without e, as before; anything else 400); a frame bound by its coding (JPEG w*h*4 + 2 KB, RLE w*h*4; 413 says so), checked whole before it is taken; the page and whmcast send JPEG at quality 90 by default (the page: a slider, 'lossless'; whmcast: --quality, --codec rle) and say when the panel reports its fan-out late; behaviour: VIDEO e2e-jpeg-3, VIDEO PAGE, VIDEO TOOLS" \
+  'grep -q "if (!strcmp(v, \"jpeg\")) enc = WHM_LIVE_ENC_JPEG;" main/http_svc.c && grep -q "uint32_t cap = whm_media_frame_max(enc, (uint16_t)w, (uint16_t)hh);" main/http_svc.c && grep -q "if (!whm_media_frame_check(enc, buf, (uint32_t)len, (uint16_t)w," main/http_svc.c && grep -q "&e=\${e}" main/live_page.html && grep -q "ap.add_argument(\"--codec\", choices=(\"jpeg\", \"rle\"), default=\"jpeg\"," tools/whmcast.py && python3 -I tools/video/live_page_gen.py --check > /dev/null'
+# ---- end 0.76.0-rc3 -------------------------------------------------------
 g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
   'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
 g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; frames and uploads need the write token (0.74.2: the window is gone)" \

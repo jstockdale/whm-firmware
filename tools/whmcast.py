@@ -2,7 +2,7 @@
 """whmcast.py - live video to the WHM fleet, the cast page on localhost,
 and .whm/.mp3 uploads (docs/MEDIA.md).
 
-  cast a file:     python3 tools/whmcast.py --host one.local --file clip.mp4
+  cast a file:     python3 tools/whmcast.py --host one.local --file clip.mp4 --size 192x64
   cast the screen: python3 tools/whmcast.py --host one.local         (needs mss, Pillow)
   browser cast:    python3 tools/whmcast.py --host one.local --serve 8090
                    then open http://localhost:8090/live - screen share and
@@ -17,12 +17,17 @@ shares one token; a panel without one has its own.
 
 Casting paces frames on the wall clock (late frames are skipped, so pts
 stays true), clamps --fps to 30 and the size to 512x64, and stops with a
-message on any refusal (HTTP 4xx). Uploads ask the panel first (GET
+message on any refusal (HTTP 4xx). (0.76.0-rc3) Frames go as JPEG, 4:4:4,
+--quality 90 by default (Pillow's libjpeg-turbo: the same bytes the /live
+page writes), a few KB each; --codec rle sends them lossless (~4 B a pixel
+of video - the fan-out to the other panels then takes ~10 x as long, and
+they may miss frames: whmcast says so when the panel reports it). Uploads ask the panel first (GET
 /upload), so a refusal never costs the transfer. Exit 0 ok, 1 the panel
 refused or the link failed, 2 bad arguments or a missing dependency.
 """
 import argparse
 import http.client
+import io
 import http.server
 import os
 import re
@@ -115,7 +120,27 @@ class Panel:
         return 0, "unreachable"
 
 
-def cast(host, frames, w, h, fps, tokens):
+JPEG_SLACK = 2048                 # whm_media.h WHM_LIVE_JPEG_SLACK
+LATE = re.compile(r"last fan-out: [^,]*, (\d+) ms, due ([+-]\d+) ms")
+
+
+def need_pillow(why):
+    try:
+        import PIL.Image  # noqa: F401
+    except ImportError:
+        print("whmcast: %s needs Pillow (pip install pillow)" % why)
+        sys.exit(2)
+
+
+def jpeg(raw, w, h, quality):
+    """one frame as the panels take it: baseline JPEG, 4:4:4"""
+    from PIL import Image
+    b = io.BytesIO()
+    Image.frombytes("RGB", (w, h), raw).save(b, "JPEG", quality=quality, subsampling=0)
+    return b.getvalue()
+
+
+def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90):
     tok = tokens.get(host)
     if not tok:
         return 1
@@ -123,6 +148,8 @@ def cast(host, frames, w, h, fps, tokens):
     t0 = time.monotonic()
     k = sent = ok = skipped = streak = 0
     last = ""
+    late_said = -1e9
+    nbytes = 0
     for raw in frames:
         due = t0 + k / fps
         now = time.monotonic()
@@ -132,16 +159,33 @@ def cast(host, frames, w, h, fps, tokens):
             continue
         if due > now:
             time.sleep(due - now)
-        st, txt = p.req("POST", "/stream/frame?w=%d&h=%d&pts=%d" % (w, h, int(k * 1000 / fps)),
-                        body=rle(raw, w, h), headers=auth(tok))
+        e, body = "rle", None
+        if codec == "jpeg":
+            body = jpeg(raw, w, h, quality)
+            if len(body) <= w * h * 4 + JPEG_SLACK:
+                e = "jpeg"
+            else:                             # over the panel's bound: lossless
+                body = None
+        if body is None:
+            body = rle(raw, w, h)
+        st, txt = p.req("POST", "/stream/frame?w=%d&h=%d&pts=%d&e=%s" % (w, h, int(k * 1000 / fps), e),
+                        body=body, headers=auth(tok))
         sent += 1
         k += 1
         if st == 200:
             ok += 1
             streak = 0
             last = txt
+            nbytes += len(body)
             if ok % max(1, int(fps * 5)) == 1:
-                print("whmcast: %d frames, %s" % (ok, txt))
+                print("whmcast: %d frames, %.1f KB a frame, %s" % (ok, nbytes / ok / 1024, txt))
+            m = LATE.search(txt)
+            if m and int(m.group(2)) < 0 and time.monotonic() - late_said > 5:
+                late_said = time.monotonic()
+                print("whmcast: the frames reach the other panels too late (the last went out "
+                      "%d ms after it was due): they drop them - %s" % (
+                          -int(m.group(2)), "use --codec jpeg" if e == "rle"
+                          else "lower --quality or --fps"))
             continue
         if 400 <= st < 500:
             print("whmcast: %s REFUSED frame %d: HTTP %d %s" % (host, k - 1, st, txt))
@@ -153,8 +197,9 @@ def cast(host, frames, w, h, fps, tokens):
         if streak >= 10:
             print("whmcast: giving up - 10 frames in a row failed")
             return 1
-    print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s" %
-          (sent, ok, skipped, "; last: " + last if last else ""))
+    print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s%s" %
+          (sent, ok, skipped, ", %.1f KB a frame" % (nbytes / ok / 1024) if ok else "",
+           "; last: " + last if last else ""))
     return 0 if ok else 1
 
 
@@ -168,8 +213,8 @@ def screen_frames(w, h):
         mon = s.monitors[1]
         while True:
             shot = s.grab(mon)
-            im = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX").resize((w, h))
-            yield im.tobytes()
+            im = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            yield im.resize((w, h), getattr(Image, "Resampling", Image).LANCZOS).tobytes()
 
 
 def serve(host, port, tokens):
@@ -290,7 +335,12 @@ def main():
     ap.add_argument("--token", help="the panel's write token ('http token'; default $WHM_TOKEN, "
                     "else asked over ssh)")
     ap.add_argument("--ssh", metavar="TARGET", help="ssh target for the token (default: the host)")
+    ap.add_argument("--codec", choices=("jpeg", "rle"), default="jpeg",
+                    help="live frames: jpeg (default; needs Pillow) or rle (lossless, ~10 x larger)")
+    ap.add_argument("--quality", type=int, default=90, help="JPEG quality 1..100 (default 90)")
     a = ap.parse_args()
+    if not 1 <= a.quality <= 100:
+        ap.error("--quality must be 1..100")
     tokens = Tokens(a.token, a.ssh)
     hosts = [h.strip() for h in a.host.split(",") if h.strip()]
     if not hosts:
@@ -311,13 +361,16 @@ def main():
     if fps > MAX_FPS:
         print("whmcast: --fps %g clamped to %d (the panels' ring is sized for it)" % (fps, MAX_FPS))
         fps = MAX_FPS
+    if a.codec == "jpeg":
+        need_pillow("--codec jpeg (the default; --codec rle does without)")
     if a.file:
         if not os.path.exists(a.file):
             ap.error("no such file: %s" % a.file)
         if not shutil.which("ffmpeg"):
             sys.exit("whmcast: --file needs ffmpeg on PATH (apt install ffmpeg / brew install ffmpeg)")
-        sys.exit(cast(hosts[0], frames_raw(a.file, w, h, fps), w, h, fps, tokens))
-    sys.exit(cast(hosts[0], screen_frames(w, h), w, h, fps, tokens))
+        sys.exit(cast(hosts[0], frames_raw(a.file, w, h, fps), w, h, fps, tokens, a.codec,
+                      a.quality))
+    sys.exit(cast(hosts[0], screen_frames(w, h), w, h, fps, tokens, a.codec, a.quality))
 
 
 if __name__ == "__main__":

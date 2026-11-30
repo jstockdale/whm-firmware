@@ -143,6 +143,21 @@ extern "C" bool whm_display_direct(void)
     return true;
 }
 
+/* (0.76.0-rc3) the levels, read back from the driver's spread table:
+   spread[v] holds bit k of v's level at bit 4k (WHM-PATCH.md) */
+extern "C" bool whm_display_levels(uint8_t out[256])
+{
+    Hub75Direct hd{};
+    if (!s_driver || !s_driver->direct(&hd) || !hd.spread) return false;
+    for (int v = 0; v < 256; v++) {
+        uint8_t l = 0;
+        for (int k = 0; k < 8; k++)
+            if (hd.spread[v] & (1u << (4 * k))) l |= (uint8_t)(1u << k);
+        out[v] = l;
+    }
+    return true;
+}
+
 extern "C" void whm_display_set_brightness(uint8_t b)
 {
     if (s_driver) s_driver->set_brightness(b);

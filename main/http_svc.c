@@ -372,6 +372,11 @@ static const char k_live_page[] =
 "<label>fps <input id=ifps type=number min=1 value=15></label>\n"
 "</div>\n"
 "<div class=dim>The fleet shows one frame across the strip: each panel its own 64 columns, left to right.</div>\n"
+"<div class=row><span class=dim>picture</span>\n"
+"<select id=enc><option value=jpeg selected>JPEG</option><option value=rle>lossless (RLE)</option></select>\n"
+"<span id=qr><span class=dim>quality</span> <input type=range id=q min=50 max=100 value=90 style=\"max-width:220px\"> <span id=qv>90</span></span>\n"
+"</div>\n"
+"<div class=dim id=en></div>\n"
 "</section>\n"
 "<section>\n"
 "<h2>3 &middot; Crop and zoom</h2>\n"
@@ -400,10 +405,11 @@ static const char k_live_page[] =
 "<canvas id=fc2 class=hide></canvas>\n"
 "<script>\n"
 "\"use strict\";\n"
-"const MAXW=" S(WHM_MEDIA_MAX_W) ",MAXH=" S(WHM_MEDIA_MAX_H) ",MAXFPS=" S(WHM_LIVE_MAX_FPS) ",PW=64;\n"
+"const MAXW=" S(WHM_MEDIA_MAX_W) ",MAXH=" S(WHM_MEDIA_MAX_H) ",MAXFPS=" S(WHM_LIVE_MAX_FPS) ",JSLACK=" S(WHM_LIVE_JPEG_SLACK) ",PW=64;\n"
 "const $=i=>document.getElementById(i);\n"
 "const V=$('v'),IM=$('im'),PV=$('pv'),OV=$('ov'),FC=$('fc2');\n"
 "const pvx=PV.getContext('2d'),ovx=OV.getContext('2d'),fcx=FC.getContext('2d',{willReadFrequently:true});\n"
+"fcx.imageSmoothingEnabled=true;fcx.imageSmoothingQuality='high';   // the source scaled down well\n"
 "$('host').textContent=location.host;\n"
 "$('iw').max=MAXW;$('ih').max=MAXH;$('ifps').max=MAXFPS;\n"
 "let tok='';\n"
@@ -456,6 +462,12 @@ static const char k_live_page[] =
 "$('pre').onchange=()=>{$('cust').classList.toggle('hide',+$('pre').value!==0);aspect();save()};\n"
 "$('iw').onchange=$('ih').onchange=()=>{const[w,h]=size();$('iw').value=w;$('ih').value=h;aspect();save()};\n"
 "$('ifps').onchange=()=>{$('ifps').value=cl($('ifps').value,1,MAXFPS,15);save()};\n"
+"function encUi(){const j=$('enc').value==='jpeg';$('qr').classList.toggle('hide',!j);$('qv').textContent=$('q').value;\n"
+"$('en').textContent=j?'JPEG, 4:4:4: a few KB a frame - it reaches all the panels in time at the full frame rate. '\n"
+"+'Lower the quality for less, raise it for finer detail.'\n"
+":'Lossless: every pixel exactly, ~4 bytes a pixel of video (3 panels: ~48 KB a frame) - the panel sends each '\n"
+"+'frame on to the others in ~0.4 s, so the frame rate drops to ~2 fps and the other panels may miss frames.'}\n"
+"$('enc').onchange=()=>{encUi();save()};$('q').oninput=encUi;$('q').onchange=save;\n"
 "let cx=0,cy=0,cw=0,zf=1,fitNew=true;   // zf: the box's width over the filling one\n"
 "function A(){const[w,h]=size();return w/h}\n"
 "function wFill(){const a=A(),W=sw(),H=sh();return W/H>a?H*a:W}\n"
@@ -518,6 +530,62 @@ static const char k_live_page[] =
 "const i=(y*w+x)*4,r=d[i],g=d[i+1],b=d[i+2];let n=1;\n"
 "while(x+n<w&&n<255){const j=i+n*4;if(d[j]!==r||d[j+1]!==g||d[j+2]!==b)break;n++}\n"
 "o.push(n,r,g,b);x+=n}}return new Uint8Array(o)}\n"
+"const ZZ=[0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,\n"
+"35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63];\n"
+"const QL=[16,11,10,16,24,40,51,61,12,12,14,19,26,58,60,55,14,13,16,24,40,57,69,56,14,17,22,29,51,87,80,62,\n"
+"18,22,37,56,68,109,103,77,24,35,55,64,81,104,113,92,49,64,78,87,103,121,120,101,72,92,95,98,112,100,103,99];\n"
+"const QC=[17,18,24,47,99,99,99,99,18,21,26,66,99,99,99,99,24,26,56,99,99,99,99,99,47,66,99,99,99,99,99,99].concat(Array(32).fill(99));\n"
+"const hx=s=>s.match(/../g).map(x=>parseInt(x,16)),V12=[0,1,2,3,4,5,6,7,8,9,10,11];\n"
+"const HT=[[[0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0],V12],\n"
+"[[0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,125],hx('01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa')],\n"
+"[[0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0],V12],\n"
+"[[0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,119],hx('000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa')]];\n"
+"const HC=HT.map(([b,v])=>{const c=new Uint16Array(256),l=new Uint8Array(256);let code=0,k=0;   // jpeg_make_c_derived_tbl\n"
+"for(let n=1;n<=16;n++){for(let i=0;i<b[n-1];i++,k++){c[v[k]]=code;l[v[k]]=n;code++}code<<=1}return[c,l]});\n"
+"function qtab(q,base){q=q<=0?1:q>100?100:q;const s=q<50?Math.floor(5000/q):200-q*2;   // jpeg_set_quality\n"
+"return base.map(b=>{const t=Math.floor((b*s+50)/100);return t<=0?1:t>255?255:t})}\n"
+"function recip(q){const R=[],C=[],S=[];for(let i=0;i<64;i++){const d=q[i]<<3;let r=16+31-Math.clz32(d);   // compute_reciprocal\n"
+"let fq=Math.floor(2**r/d),c=d>>>1;const fr=2**r%d;if(fr===0){fq>>>=1;r--}else if(fr<=d>>>1)c++;else fq++;\n"
+"R.push(fq);C.push(c);S.push(r)}return[R,C,S]}\n"
+"function fdct(d){for(let pass=0;pass<2;pass++)for(let c=0;c<8;c++){const o=pass?c:c*8,s=pass?8:1;   // jpeg_fdct_islow\n"
+"const t0=d[o]+d[o+7*s],t7=d[o]-d[o+7*s],t1=d[o+s]+d[o+6*s],t6=d[o+s]-d[o+6*s];\n"
+"const t2=d[o+2*s]+d[o+5*s],t5=d[o+2*s]-d[o+5*s],t3=d[o+3*s]+d[o+4*s],t4=d[o+3*s]-d[o+4*s];\n"
+"const t10=t0+t3,t13=t0-t3,t11=t1+t2,t12=t1-t2,z=(t12+t13)*4433;\n"
+"if(!pass){d[o]=(t10+t11)<<2;d[o+4*s]=(t10-t11)<<2;d[o+2*s]=(z+t13*6270+1024)>>11;d[o+6*s]=(z+t12*-15137+1024)>>11}\n"
+"else{d[o]=(t10+t11+2)>>2;d[o+4*s]=(t10-t11+2)>>2;d[o+2*s]=(z+t13*6270+16384)>>15;d[o+6*s]=(z+t12*-15137+16384)>>15}\n"
+"const z5=(t4+t6+t5+t7)*9633,z1=(t4+t7)*-7373,z2=(t5+t6)*-20995,z3=(t4+t6)*-16069+z5,z4=(t5+t7)*-3196+z5;\n"
+"const sh=pass?15:11,rd=1<<(sh-1);\n"
+"d[o+7*s]=(t4*2446+z1+z3+rd)>>sh;d[o+5*s]=(t5*16819+z2+z4+rd)>>sh;\n"
+"d[o+3*s]=(t6*25172+z2+z3+rd)>>sh;d[o+s]=(t7*12299+z1+z4+rd)>>sh}}\n"
+"function jpegEnc(d,w,h,q,cap){const ql=qtab(q,QL),qc=qtab(q,QC),D=[recip(ql),recip(qc)];\n"
+"let o=new Uint8Array(4096),n=0,acc=0,nb=0;\n"
+"const p8=v=>{if(n>=o.length){const x=new Uint8Array(o.length*2);x.set(o);o=x}o[n++]=v&255},p16=v=>{p8(v>>8);p8(v)};\n"
+"const bits=(code,size)=>{for(let i=size-1;i>=0;i--){acc=(acc<<1)|((code>>>i)&1);   // emit_bits, 0xFF stuffed\n"
+"if(++nb===8){p8(acc);if((acc&255)===255)p8(0);acc=0;nb=0}}};\n"
+"p16(0xFFD8);[0xFF,0xE0,0,16,74,70,73,70,0,1,1,0,0,1,0,1,0,0].forEach(p8);\n"
+"for(const[id,t]of[[0,ql],[1,qc]]){p16(0xFFDB);p16(67);p8(id);for(let i=0;i<64;i++)p8(t[ZZ[i]])}\n"
+"p16(0xFFC0);p16(17);p8(8);p16(h);p16(w);p8(3);for(let c=0;c<3;c++){p8(c+1);p8(0x11);p8(c?1:0)}\n"
+"[0x00,0x10,0x01,0x11].forEach((cid,k)=>{const[b,v]=HT[k];let m=0;for(const x of b)m+=x;\n"
+"p16(0xFFC4);p16(19+m);p8(cid);b.forEach(p8);for(let i=0;i<m;i++)p8(v[i])});\n"
+"p16(0xFFDA);p16(12);[3,1,0,2,0x11,3,0x11,0,63,0].forEach(p8);\n"
+"const last=[0,0,0],B=[new Int32Array(64),new Int32Array(64),new Int32Array(64)],Q=new Int32Array(64);\n"
+"const nbits=v=>{let k=0;while(v){k++;v>>=1}return k};\n"
+"for(let by=0;by<h;by+=8)for(let bx=0;bx<w;bx+=8){\n"
+"for(let y=0;y<8;y++){const sy=by+y<h?by+y:h-1;for(let x=0;x<8;x++){const sx=bx+x<w?bx+x:w-1,i=(sy*w+sx)*4;\n"
+"const r=d[i],g=d[i+1],b=d[i+2];   // rgb_ycc_convert, SCALEBITS 16\n"
+"B[0][y*8+x]=((19595*r+38470*g+7471*b+32768)>>16)-128;\n"
+"B[1][y*8+x]=((-11059*r-21709*g+32768*b+8421375)>>16)-128;\n"
+"B[2][y*8+x]=((32768*r-27439*g-5329*b+8421375)>>16)-128}}\n"
+"for(let c=0;c<3;c++){fdct(B[c]);const[R,C,S]=D[c?1:0];\n"
+"for(let i=0;i<64;i++){const v=B[c][i];Q[i]=v<0?-(((-v+C[i])*R[i])>>>S[i]):((v+C[i])*R[i])>>>S[i]}   // quantize\n"
+"const[dc,dl]=HC[c?2:0],[ac,al]=HC[c?3:1];   // encode_one_block\n"
+"let t=Q[0]-last[c],t2=t;last[c]=Q[0];if(t<0){t=-t;t2--}let k=nbits(t);bits(dc[k],dl[k]);if(k)bits(t2&((1<<k)-1),k);\n"
+"let r=0;for(let j=1;j<64;j++){t=Q[ZZ[j]];if(!t){r++;continue}while(r>15){bits(ac[0xF0],al[0xF0]);r-=16}\n"
+"t2=t;if(t<0){t=-t;t2--}k=nbits(t);const sy=(r<<4)+k;bits(ac[sy],al[sy]);bits(t2&((1<<k)-1),k);r=0}\n"
+"if(r>0)bits(ac[0],al[0])}\n"
+"if(cap&&n>cap)return null}\n"
+"if(nb)bits(0x7F,8-nb);p16(0xFFD9);\n"
+"return cap&&n>cap?null:o.slice(0,n)}\n"
 "function tick(){if(src&&sw()){if(fitNew){fitNew=false;load()}\n"
 "drawPv();if(!run){frame();drawOv()}\n"
 "if(kind==='file'&&V.duration){$('seek').value=Math.round(1000*V.currentTime/V.duration);$('tm').textContent=mmss(V.currentTime)+' / '+mmss(V.duration)}}\n"
@@ -526,13 +594,19 @@ static const char k_live_page[] =
 "let run=0,t0=0,k=0,nok=0,nbad=0,nsent=0,last='',hist=[];\n"
 "async function loop(){if(!run)return;\n"
 "const f=cl($('ifps').value,1,MAXFPS,15),[w,h]=size();\n"
-"const d=frame();drawOv();const body=rle(d,w,h);\n"
+"const d=frame();drawOv();\n"
+"let e=$('enc').value,body=e==='jpeg'?jpegEnc(d,w,h,cl($('q').value,1,100,90),w*h*4+JSLACK):null;\n"
+"if(!body){e='rle';body=rle(d,w,h)}\n"
 "const pts_=Math.round(performance.now()-t0);nsent++;\n"
-"try{const r=await fetch(`/stream/frame?w=${w}&h=${h}&pts=${pts_}`,{method:'POST',body,\n"
+"try{const r=await fetch(`/stream/frame?w=${w}&h=${h}&pts=${pts_}&e=${e}`,{method:'POST',body,\n"
 "headers:tok?{'Authorization':'Bearer '+tok}:{}});\n"
 "const t=(await r.text()).trim();\n"
 "if(r.ok){nok++;last=t;hist.push(performance.now());while(hist.length&&hist[0]<performance.now()-2000)hist.shift();\n"
-"pill('casting','#264');st('casting: '+nok+' frames, '+(hist.length/2).toFixed(1)+' fps, '+Math.round(body.length/1024*10)/10+' KB a frame - '+t,'var(--ok)')}\n"
+"pill('casting','#264');st('casting: '+nok+' frames, '+(hist.length/2).toFixed(1)+' fps, '+Math.round(body.length/1024*10)/10+' KB a frame ('\n"
+"+(e==='jpeg'?'JPEG '+$('q').value:'lossless')+') - '+t,'var(--ok)');\n"
+"const m=t.match(/last fan-out: [^,]*, (\\d+) ms, due ([+-]\\d+) ms/);\n"
+"$('er').textContent=m&&+m[2]<0?'the frames reach the other panels too late (the last went out '+(-m[2])\n"
+"+' ms after it was due): they drop them - '+(e==='rle'?'use JPEG':'lower the quality or the fps'):''}\n"
 "else{nbad++;const m='REFUSED HTTP '+r.status+': '+t;\n"
 "$('er').textContent=nbad+' refused; last: '+m+(r.status===401?' - paste the token below':'');\n"
 "if(r.status===401||r.status===400||r.status===413){stop(m);return}\n"
@@ -548,13 +622,15 @@ static const char k_live_page[] =
 "pill(src?'preview':'idle',why?'#622':'#246');st((why?'stopped - '+why:'stopped')+' (the panels go back to their screens in 3 s)',why?'var(--bad)':'')}\n"
 "$('go').onclick=()=>run?stop():start();\n"
 "function save(){try{localStorage.setItem('whm_live',JSON.stringify({pre:$('pre').value,w:$('iw').value,h:$('ih').value,\n"
-"fps:$('ifps').value,[kind]:src&&sw()?{x:cx/sw(),y:cy/sh(),z:cw/wFill()}:undefined,...keep()}))}catch(e){}}\n"
-"function keep(){try{const o=JSON.parse(localStorage.getItem('whm_live')||'{}');delete o.pre;delete o.w;delete o.h;delete o.fps;delete o[kind];return o}catch(e){return{}}}\n"
+"fps:$('ifps').value,enc:$('enc').value,q:$('q').value,[kind]:src&&sw()?{x:cx/sw(),y:cy/sh(),z:cw/wFill()}:undefined,...keep()}))}catch(e){}}\n"
+"function keep(){try{const o=JSON.parse(localStorage.getItem('whm_live')||'{}');delete o.pre;delete o.w;delete o.h;delete o.fps;\n"
+"delete o.enc;delete o.q;delete o[kind];return o}catch(e){return{}}}\n"
 "function load(){let o={};try{o=JSON.parse(localStorage.getItem('whm_live')||'{}')}catch(e){}\n"
 "const c=o[kind];if(c&&isFinite(c.x)&&isFinite(c.z)){cx=c.x*sw();cy=c.y*sh();cw=c.z*wFill();clamp()}else fill()}\n"
 "(()=>{let o={};try{o=JSON.parse(localStorage.getItem('whm_live')||'{}')}catch(e){}\n"
 "if(o.pre!==undefined)$('pre').value=o.pre;if(o.w)$('iw').value=o.w;if(o.h)$('ih').value=o.h;if(o.fps)$('ifps').value=o.fps;\n"
-"$('cust').classList.toggle('hide',+$('pre').value!==0);$('ifps').value=cl($('ifps').value,1,MAXFPS,15);size()})();\n"
+"if(o.enc==='rle'||o.enc==='jpeg')$('enc').value=o.enc;if(o.q)$('q').value=cl(o.q,50,100,90);\n"
+"$('cust').classList.toggle('hide',+$('pre').value!==0);$('ifps').value=cl($('ifps').value,1,MAXFPS,15);size();encUi()})();\n"
 "</script>\n";
 
 static esp_err_t h_live(httpd_req_t *req)
@@ -734,6 +810,14 @@ static bool tok_ok(httpd_req_t *r)
 #define TOK_REFUSAL "token required - run 'http token' on the panel (USB, " \
     "or: ssh <panel> http token) and send 'Authorization: Bearer <token>'"
 
+/* POST /stream/frame?w=&h=&pts=[&e=jpeg|rle] - one live frame (docs/
+   MEDIA.md). (0.76.0-rc3) e=jpeg: a baseline JPEG of exactly w x h
+   (whm_jpeg.h); e=rle, or no e: row-bounded RLE as before. The frame is
+   received into a buffer of the live sender (sync.c) while the frame before
+   goes out; once that is out (up to 1 s) its due is stamped, this panel's
+   own copy goes into its ring, the buffer to the sender, and the reply
+   back: the sender's pace is the fan-out's, and a frame's 400 ms are its
+   own fan-out's. */
 static esp_err_t h_frame(httpd_req_t *req)
 {
     if (!tok_ok(req))
@@ -741,6 +825,8 @@ static esp_err_t h_frame(httpd_req_t *req)
     char q[96], v[16];
     long w = 128, hh = 64;
     long long pts = -1;
+    uint8_t enc = WHM_LIVE_ENC_RLE;
+    bool enc_bad = false;
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         if (httpd_query_key_value(q, "w", v, sizeof(v)) == ESP_OK)
             w = strtol(v, NULL, 10);
@@ -748,19 +834,27 @@ static esp_err_t h_frame(httpd_req_t *req)
             hh = strtol(v, NULL, 10);
         if (httpd_query_key_value(q, "pts", v, sizeof(v)) == ESP_OK)
             pts = strtoll(v, NULL, 10);
+        if (httpd_query_key_value(q, "e", v, sizeof(v)) == ESP_OK) {
+            if (!strcmp(v, "jpeg")) enc = WHM_LIVE_ENC_JPEG;
+            else if (strcmp(v, "rle")) enc_bad = true;
+        }
     }
     size_t len = req->content_len;
-    char msg[112];
+    char msg[160];
     if (w < 1 || w > WHM_MEDIA_MAX_W || hh < 1 || hh > WHM_MEDIA_MAX_H)
         return refuse(req, "400 Bad Request", "w must be 1.."
                       S(WHM_MEDIA_MAX_W) " and h 1.." S(WHM_MEDIA_MAX_H));
     if (pts < 0 || pts > 0xFFFFFFFFLL)
         return refuse(req, "400 Bad Request",
                       "pts (ms) missing or out of range");
+    if (enc_bad)
+        return refuse(req, "400 Bad Request", "e must be jpeg or rle");
     if (!len) return refuse(req, "400 Bad Request", "empty body");
-    if (len > (size_t)w * (size_t)hh * 4u) {
-        snprintf(msg, sizeof(msg), "frame %u B > w*h*4 = %u B",
-                 (unsigned)len, (unsigned)(w * hh * 4));
+    uint32_t cap = whm_media_frame_max(enc, (uint16_t)w, (uint16_t)hh);
+    if (len > cap) {
+        snprintf(msg, sizeof(msg), "frame %u B > %u B, the most a %s frame "
+                 "of %ld x %ld may be", (unsigned)len, (unsigned)cap,
+                 enc == WHM_LIVE_ENC_JPEG ? "JPEG" : "RLE", w, hh);
         return refuse(req, "413 Payload Too Large", msg);
     }
     uint8_t key[16];
@@ -773,25 +867,49 @@ static esp_err_t h_frame(httpd_req_t *req)
     if (whm_wifi_tsf_now() <= 0)
         return refuse(req, "503 Service Unavailable",
                       "no show clock (TSF) on this panel - is it on Wi-Fi?");
-    static uint8_t *buf;
     static uint32_t seq;
-    if (!buf) buf = heap_caps_malloc(WHM_MEDIA_FRAME_MAX, MALLOC_CAP_SPIRAM);
     if (!seq) seq = esp_random() | 1;
-    if (!buf) return refuse(req, "503 Service Unavailable", "no PSRAM");
-    if (!recv_all(req, buf, len)) return ESP_FAIL;
-    if (!whm_media_rle_check(buf, (uint32_t)len, (uint16_t)w, (uint16_t)hh))
-        return send_code(req, "400 Bad Request", "the body is not RLE of "
-                         "exactly w x h pixels (docs/MEDIA.md)");
+    int slot;
+    uint8_t *buf = whm_sync_live_take(1000, &slot);
+    if (!buf)
+        return refuse(req, "503 Service Unavailable", "no buffer for the "
+                      "frame (PSRAM) - retry");
+    int64_t u0 = esp_timer_get_time();
+    if (!recv_all(req, buf, len)) {
+        whm_sync_live_drop(slot);
+        return ESP_FAIL;
+    }
+    int64_t u1 = esp_timer_get_time();
+    if (!whm_media_frame_check(enc, buf, (uint32_t)len, (uint16_t)w,
+                               (uint16_t)hh)) {
+        whm_sync_live_drop(slot);
+        return send_code(req, "400 Bad Request", enc == WHM_LIVE_ENC_JPEG
+                         ? "the body is not a baseline JPEG of exactly w x h "
+                           "(8-bit, 1 or 3 components, one scan; docs/MEDIA.md)"
+                         : "the body is not RLE of exactly w x h pixels "
+                           "(docs/MEDIA.md)");
+    }
     for (int k = 0; k < 50 && !whm_media_live_ready(); k++)
         vTaskDelay(pdMS_TO_TICKS(10));       /* the UI task allocates it */
-    if (!whm_media_live_ready())
+    if (!whm_media_live_ready()) {
+        whm_sync_live_drop(slot);
         return send_code(req, "503 Service Unavailable",
                          "live ring not ready (PSRAM) - retry");
+    }
+    int64_t w0 = esp_timer_get_time();
+    bool idle = whm_sync_live_idle(1000);    /* the frame before: out */
+    uint32_t wait_us = (uint32_t)(esp_timer_get_time() - w0);
+    if (!idle) {
+        whm_sync_live_drop(slot);
+        return send_code(req, "503 Service Unavailable", "the fan-out is "
+                         "still sending the frame before (1 s) - retry");
+    }
     int64_t due = whm_media_live_stamp((uint32_t)pts);
     uint32_t sq = ++seq;
-    int rc = whm_media_live_local(sq, (uint16_t)w, (uint16_t)hh, due, buf,
-                                  (uint32_t)len);
+    int rc = whm_media_live_local(sq, enc, (uint16_t)w, (uint16_t)hh, due,
+                                  buf, (uint32_t)len);
     if (rc < 0) {
+        whm_sync_live_drop(slot);
         if (rc == WHM_LV_E_MUTED)
             return send_code(req, "409 Conflict", "stopped on this panel "
                              "('media live' there, or pause 3 s)");
@@ -811,12 +929,34 @@ static esp_err_t h_frame(httpd_req_t *req)
     memcpy(s_cast.a, key, 16);
     s_cast.last_us = up;
     s_cast.have = true;
-    int np = whm_sync_frame_send(sq, (uint16_t)w, (uint16_t)hh,
-                                 (uint32_t)pts, due, buf, (uint32_t)len);
-    snprintf(msg, sizeof(msg), "ok seq %lu, due +%d ms, %s x%d\n",
-             (unsigned long)sq, (int)((due - whm_wifi_tsf_now()) / 1000),
-             np > 0 ? "unicast" : np == 0 ? "broadcast" : "FAN-OUT FAILED",
-             np > 0 ? np : 1);
+    whm_media_note_upload(enc, (uint32_t)len, (uint32_t)(u1 - u0), wait_us);
+    whm_sync_live_give(slot, sq, enc, (uint16_t)w, (uint16_t)hh,
+                       (uint32_t)pts, due, (uint32_t)len);
+    /* An RLE frame of video (~48 KB for three panels) takes ~0.4 s to go
+       out on the bench's air - its whole due budget. Its reply waits for
+       that, as every frame's did until rc3: the sender's next frame then
+       comes fresh, its pts now, with the whole budget. Replied at once, it
+       would wait here for that fan-out instead, its due stamped from a pts
+       0.4 s old - late everywhere but here (the video harness's bench-air:
+       rc2's way 16% of the frames on the other panels, this way none). A
+       JPEG frame is out in a few ms; it is replied at once, and the next
+       one's upload overlaps its air. */
+    if (enc == WHM_LIVE_ENC_RLE) (void)whm_sync_live_idle(1000);
+    /* the reply: this frame's queueing, and the last fan-out that finished
+       (an RLE frame's, or one with no sender task: this frame's own) */
+    whm_media_stats_t ms;
+    whm_media_stats(&ms);
+    char to[24];
+    if (!ms.fan_n) snprintf(to, sizeof(to), "none yet");
+    else if (ms.fan_peers > 0) snprintf(to, sizeof(to), "unicast x%ld",
+                                        (long)ms.fan_peers);
+    else snprintf(to, sizeof(to), "%s", ms.fan_peers == 0 ? "broadcast"
+                  : "FAN-OUT FAILED");
+    snprintf(msg, sizeof(msg), "ok seq %lu, due +%d ms, %s %lu B queued; "
+             "last fan-out: %s, %.0f ms, due %+ld ms\n", (unsigned long)sq,
+             (int)((due - whm_wifi_tsf_now()) / 1000),
+             enc == WHM_LIVE_ENC_JPEG ? "jpeg" : "rle", (unsigned long)len,
+             to, ms.fan_us / 1000.0, (long)ms.fan_margin_ms);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, msg);
 }

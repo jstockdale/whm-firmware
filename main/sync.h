@@ -75,14 +75,25 @@ const char *whm_sync_node_name(void);
 const char *whm_sync_peer_fw(const char *name);
 void whm_sync_status_brief(char *mode16, char *role16,
                            uint8_t *prio, char *anchor16);
-/* type-15 LIVE frame (layout 3, docs/MEDIA.md): one frame, cut into
-   sealed fragments that all carry the same absolute due TSF, fanned out
-   by unicast to every fresh peer (broadcast when none is known), with
-   ENOMEM retry and burst pacing. Returns the number of unicast peers it
-   went to (0 = broadcast), or -1 when nothing could be sent. */
-int       whm_sync_frame_send(uint32_t seq, uint16_t w, uint16_t h,
-                              uint32_t pts, int64_t due, const uint8_t *rle,
-                              uint32_t len);
+/* (0.76.0-rc3) type-15 LIVE frames (layout 4, docs/MEDIA.md), sent by
+   the live sender task (sync.c, THE LIVE SENDER): a frame of coding enc
+   (WHM_LIVE_ENC_*), cut into sealed fragments that all carry the same
+   absolute due TSF, by unicast to every fresh peer (broadcast when none is
+   known), with ENOMEM retry and burst pacing. One producer (httpd):
+     take()  a buffer to receive a frame into (WHM_MEDIA_FRAME_MAX bytes;
+             *slot set), waiting up to wait_ms for one; NULL: none free, or
+             no PSRAM;
+     idle()  then wait, up to wait_ms, until the frame before is out - true
+             when it is; only then stamp the frame's due;
+     give()  it to be sent (with no sender task, it is sent there and then),
+             or drop() it unsent.
+   Each fan-out is recorded in whm_media_note_fanout. */
+uint8_t  *whm_sync_live_take(uint32_t wait_ms, int *slot);
+bool      whm_sync_live_idle(uint32_t wait_ms);
+void      whm_sync_live_give(int slot, uint32_t seq, uint8_t enc, uint16_t w,
+                             uint16_t h, uint32_t pts, int64_t due,
+                             uint32_t len);
+void      whm_sync_live_drop(int slot);
 void      whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
                              uint32_t *txfail);
 

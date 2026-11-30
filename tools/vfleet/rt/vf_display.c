@@ -152,6 +152,13 @@ bool whm_display_direct(void)
     return false;
 }
 
+/* (0.76.0-rc3) no driver: the dither takes the table it assumes */
+bool whm_display_levels(uint8_t out[256])
+{
+    (void)out;
+    return false;
+}
+
 void vf_display_off(void)
 {
     if (s_glass) s_glass[41] = 0;

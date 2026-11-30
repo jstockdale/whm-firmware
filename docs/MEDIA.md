@@ -1,9 +1,9 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.74.2)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc3)
 
-What this document describes is what `main/whm_media.c`, the type-15
-code in `main/sync.c` and `main/http_svc.c` do in 0.74.2, and what the
-host harness (`tools/video/`) checks. Where something has only been
-checked on the host, it says so.
+What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
+`main/whm_color.c`, the type-15 code in `main/sync.c` and `main/http_svc.c`
+do in 0.76.0-rc3, and what the host harness (`tools/video/`) checks. Where
+something has only been checked on the host, it says so.
 
 **0.74.2 in one paragraph.** Writes need the panel's **write token**
 (below): a cast, an upload and the upload preflight are refused (401)
@@ -18,8 +18,8 @@ a verified announce.
 
 | Path | Status in 0.74.2 | Checked by |
 |---|---|---|
-| Browser → one panel's `/live` → type-15 → every panel | Works. Video file over plain http; screen share and camera through `whmcast.py --serve` (a secure context). Every panel shows each frame on the same 60 Hz grid line. | `tools/video` e2e scenarios; `browser_test.py` (headless Chromium) |
-| `tools/whmcast.py` → panels | Works (file or screen). Refusals stop it with the panel's reason and exit 1. | `tools_test.py`, e2e scenarios |
+| Browser → one panel's `/live` → type-15 → every panel | Works. Video file over plain http; screen share and camera through `whmcast.py --serve` (a secure context). Every panel shows each frame on the same 60 Hz grid line. (rc3) JPEG at quality 90 by default, or lossless. | `tools/video` e2e scenarios; `browser_test.py` (headless Chromium) |
+| `tools/whmcast.py` → panels | Works (file or screen). Refusals stop it with the panel's reason and exit 1. (rc3) JPEG at `--quality 90` by default, `--codec rle` for lossless. | `tools_test.py`, e2e scenarios |
 | `.whm` on the card → `media play` / `fleet media play` | Works. Every panel computes the same frame on the same grid line; the panel returns to its screen at the end. | `file`, `fleet-late`, `races`, `parser` scenarios |
 | Host → panel card | Works: `PUT /media/<name>` with the write token, or `sync media <host>` between panels. | `upload`, `sanitize` scenarios, `tools_test.py` |
 
@@ -39,6 +39,35 @@ inside a critical section, and `tools/gates/crit_check.py` reads every
 critical section in the firmware (docs/AUDIT-2026-11-27.md, 0.76.0-rc2).
 Every release from 0.74.1 to 0.76.0-rc1 has it (0.75.0-rc1 too); flash 0.76.0-rc2
 before casting.
+
+**0.76.0-rc3: the frame rate and the colour.** On rc2 the casts ran at
+about 2 fps, and Two and Three sometimes lost the feed (the owner, 21:59).
+A 192 × 64 frame of video is ~48 KB of RLE (4 bytes a pixel: runs are 1
+pixel long), 36 fragments to each of two peers; the ingest panel sent all
+72 before it replied, ~410 ms on the bench's air, and the sender waits for
+each reply – that was the frame rate. 410 ms is also more than the 400 ms
+every frame has from its arrival to its due: the last fragments reached
+the peers late, and they dropped the frame. rc3:
+- **JPEG frames** (`?e=jpeg`): baseline, 4:4:4, quality 90 by default in
+  the page and whmcast – 3–10 KB a frame, a few fragments – decoded by
+  every panel at show time (`main/whm_jpeg.c`). RLE stays as the
+  lossless choice. See "The frames".
+- **The live sender**: the fan-out runs on a task of its own while httpd
+  takes the next frame. See "Fan-out".
+- **The colour**: an ordered dither below the panels' 7-bit step (`media
+  dither on|off`). See "The colour".
+- **`media status`** gives the upload, the wait, the fan-out and the
+  decode times. See "media status".
+
+In the host model on the bench's measured air (`HV_BENCH_AIR_US`, 5.7 ms a
+datagram, from rc2's own numbers): RLE at 15 fps asked is taken at 2.4 fps
+and Two and Three draw 16% of the frames – the owner's numbers; JPEG q90
+of the harness's video-like scene (~3.6 KB a frame) keeps the 15 fps, and
+of a busier one (~7 KB, 12 datagrams to two peers: 68 ms of that air)
+14.8 fps, about the most that air carries – every frame taken on every
+panel on its line (the harness's `bench-air`). On the panels, unmeasured until the rc3 bench: the decode
+time (estimated 5–10 ms for a detailed 192 × 64 frame at quality 90, from
+this computer's time and the cores' speeds) and the air for JPEG.
 
 ## The `.whm` container
 
@@ -118,20 +147,21 @@ loaded it).
 
 ### Ingest
 
-Any encoder POSTs one RLE frame per request to one panel, the
-**ingest panel**:
+Any encoder POSTs one frame per request to one panel, the **ingest
+panel**:
 
-    POST http://<panel>/stream/frame?w=128&h=64&pts=<ms>    body = RLE
+    POST http://<panel>/stream/frame?w=192&h=64&pts=<ms>&e=jpeg   body = a JPEG
+    POST http://<panel>/stream/frame?w=192&h=64&pts=<ms>          body = RLE (or &e=rle)
     Authorization: Bearer <token>          (or ?t=<token> in the URL)
 
 | Reply | Meaning |
 |---|---|
-| 200 `ok seq N, due +400 ms, unicast x2` | queued here and sent to 2 peers (`broadcast x1` when none is known) |
+| 200 `ok seq N, due +400 ms, jpeg 5421 B queued; last fan-out: unicast x2, 1 ms, due +398 ms` | queued here and given to the sender; then the last fan-out that finished: to 2 peers (`broadcast` when none is known; `FAN-OUT FAILED` when nothing went), how long it took, and how much of its due was left when its last fragment went (negative: the peers drop it as late). For an RLE frame the reply waits for that frame's own fan-out (see "Fan-out"), so the last one is this one. |
 | 401 | no write token, or the wrong one (see "The write token") |
-| 400 | `w`/`h` outside 1..512 / 1..64, `pts` missing, or the body is not RLE of exactly w × h pixels |
-| 413 | body larger than w·h·4 |
+| 400 | `w`/`h` outside 1..512 / 1..64, `pts` missing, `e` neither `jpeg` nor `rle`, or the body is not a frame of exactly w × h pixels in that coding (JPEG: see "The frames") |
+| 413 | body larger than the coding allows: RLE w·h·4, JPEG w·h·4 + 2048 (the reply says the bound) |
 | 409 | another client is casting to this panel; another panel is casting to the fleet ("Two is casting to the fleet - cast there, or wait until it idles 3 s (one lane)"); or `media stop` muted it here – each until 3 s idle |
-| 503 | no TSF (not on Wi-Fi), no PSRAM for the ring, or the ring is full (fps too high) |
+| 503 | no TSF (not on Wi-Fi), no PSRAM for the ring or the sender's buffers, the ring is full (fps too high), or the frame before was still going out after 1 s |
 
 The ingest panel stamps each frame with an absolute **due TSF**: its
 arrival + `WHM_LIVE_DUE_MS` (400 ms, above the fleet lead of 333 ms
@@ -139,6 +169,32 @@ that covers a 307 ms DTIM). It re-anchors (due = arrival + 400 ms
 again) after 3 s idle, when `pts` goes backwards or jumps by more than
 1 s, and when the sender drifts more than 150 ms early or late. Its own
 copy goes through the same ring as everyone else's.
+
+### The frames
+
+- **JPEG** (`e=jpeg`): baseline (SOF0/SOF1), 8 bits, 1 or 3 components,
+  4:4:4, 4:2:2 or 4:2:0, one scan, Huffman, restart markers allowed; APPn
+  and COM segments skipped. Not taken: progressive, arithmetic, 12-bit,
+  CMYK, a size other than w × h. The ingest panel checks the headers of
+  the whole frame before it takes it (`whm_jpeg_check`); every panel
+  decodes it when it is due, only its own 64 columns (the whole stream is
+  read; only its blocks are transformed). The decoder (`main/whm_jpeg.c`)
+  is this tree's own, integers only, with libjpeg's accurate IDCT and
+  colour arithmetic: a 4:4:4 or greyscale frame decodes to the same bytes
+  as libjpeg-turbo on every panel and on a computer (subsampled chroma is
+  replicated, where libjpeg smooths it). A frame that will not decode
+  leaves the last one up and is counted (`drops: decode`).
+- **What the page and whmcast write**: 4:4:4 (each pixel its own colour –
+  the panels are 64 pixels tall, chroma at half resolution would show),
+  quality 90 by default, the standard Huffman tables. The page's encoder
+  (`jpegEnc` in `main/live_page.html`; `tools/video/jpeg_enc.c` is the
+  same in C) writes the same bytes libjpeg-turbo does (Pillow's
+  `save(quality=q, subsampling=0)`), which is what whmcast uses. A 192 ×
+  64 frame of video at quality 90: 3–10 KB (a busy test pattern 7 KB);
+  at 100 about 20 KB; at 50 about 3 KB. A frame larger than the bound
+  (quality 100 of noise) goes as RLE.
+- **RLE** (`e=rle`, or no `e`): row-bounded runs of RGB888, as in a .whm
+  file – lossless, ~4 B a pixel of video.
 
 ### Showing a frame
 
@@ -167,9 +223,61 @@ due is one number carried by every fragment, panels agree on the line.
   128 KiB (the worst-case RLE of a 512 × 64 frame): 2 MiB of PSRAM,
   allocated on the first frame, freed after 60 s without live video.
   Above 30 fps (`WHM_LIVE_MAX_FPS`) frames are refused or skipped; the
-  page and whmcast clamp to 30.
+  page and whmcast clamp to 30. Frames wait there coded; a JPEG frame is
+  decoded on the display task on its line, then drawn.
 
-### Type-15 on the wire (layout 3)
+### The colour
+
+The panels show 7 bits a channel through the driver's CIE 1931 curve
+(`CONFIG_HUB75_BIT_DEPTH` 7, `CONFIG_HUB75_GAMMA_MODE` 1): the 256 input
+values reach 123 light levels, and the dark end is coarse – inputs 0–9
+are off, 10–26 all level 1 (the light the curve asks for runs from 0.55
+to 1.46 levels across them). A dark scene loses its gradients, and its
+hues where the channels round apart: a dark blue-green (20, 30, 45) asks
+for (1.10, 1.74, 3.10) and shows (1, 2, 3).
+
+From rc3 each panel dithers a video frame before it draws it
+(`main/whm_color.c`): each pixel gets the input whose level, over a 4 × 4
+ordered (Bayer) pattern, averages the light the curve asks for – between
+the two levels either side of it, never another. The worst error over
+the 256 inputs goes from 0.50 levels to 0.06 (`tools/video/color_test.c`).
+It is spatial only: the same frame is the same pixels on every line and
+every panel (no flicker), and the pattern runs on across the strip (each
+panel's phase is its column). An input that is already at its level is
+left as it is. Files (.whm) and live frames both; the screens, patterns
+and the walker are untouched.
+
+    media dither            # says on or off
+    media dither off        # as the 7-bit table shows them (kept in NVS)
+    fleet media dither on   # every panel
+
+The dither assumes the driver's table; each panel compares the driver's
+live table with it before the first dithered frame, and if they differ
+(a BCM-adjusted table) says so once and does not dither (`media status`:
+"on, but off").
+
+### media status
+
+    media: live
+    live:  sender One, ring 2/16, lead 391 ms, re-anchors 1
+           frags 4211, frames ready 1499 shown 1499 skipped 0
+           drops: shape 0 clock 0 late 0 ahead 0 sender 0 muted 0 noring 0 full 0 dup 0 mismatch 0 other 0
+    frames: 1499 jpeg, 0 rle shown; the last jpeg, 5421 B, decoded in 6.1 ms (worst 7.9); dither on
+           drops: decode 0
+    ingest: 1499 frames taken, the last jpeg 5421 B, uploaded in 2.3 ms (worst 9.0), then 0.0 ms waiting for the frame before to be out (worst 0.4)
+    fan-out: 1499 sent, the last in 1.2 ms (worst 31.0) - 4 fragments to 2 peers, 12 waits for Wi-Fi buffers in all; due +396 ms as the last fragment went (worst +361); 0 not sent (due passed in the queue)
+
+(The numbers here are illustrative.) `frames:` is every panel's own: the
+frames it drew by coding, the last one's size, its decode and dither
+time (the display task, on its line) and the worst since boot. `ingest:`
+and `fan-out:` only on the ingest panel. The upload is the body's
+arrival; the wait is for the frame before to be out. The fan-out's time
+is until its last datagram is handed to the stack (the air takes longer
+when the Wi-Fi buffers are full: then it waits, and the waits are
+counted); its margin is the due left then – the peers drop a frame whose
+last fragment reaches them after it.
+
+### Type-15 on the wire (layout 4)
 
 UDP :7777, little-endian, packed. The family version byte stays 2 (the
 receive door admits 1..2); the layout is told by `lver`.
@@ -179,8 +287,8 @@ receive door admits 1..2); the layout is told by `lver`.
 | 0 | 4 | `"WHML"` |
 | 4 | 1 | ver = 2 |
 | 5 | 1 | type = 15 |
-| 6 | 1 | lver = 3 (0.74.0 sent 0 here and is refused) |
-| 7 | 1 | flags = 0 |
+| 6 | 1 | lver = 4 (0.76.0-rc3; rc2 and earlier sent 3, 0.74.0 sent 0: both refused) |
+| 7 | 1 | flags: bit 0 the frame's coding (0 RLE, 1 JPEG); every other bit 0 |
 | 8 | 16 | `from` – the ingest panel's node name |
 | 24 | 4 | `seq` – frame number, per sender |
 | 28 | 1 | `frag_i` |
@@ -188,14 +296,15 @@ receive door admits 1..2); the layout is told by `lver`.
 | 30 | 2 | `plen` – payload bytes in this datagram |
 | 32 | 2 | `w` (1..512) |
 | 34 | 2 | `h` (1..64) |
-| 36 | 4 | `total` – the frame's RLE bytes (1..w·h·4) |
+| 36 | 4 | `total` – the frame's coded bytes (RLE 1..w·h·4, JPEG 1..w·h·4 + 2048) |
 | 40 | 8 | `due` – TSF at which every panel shows this frame |
 | 48 | 4 | `pts` – the sender's clock, ms (diagnostic) |
 | 52 | plen | payload: bytes `frag_i × 1400 …` of the frame |
 | 52 + plen | 16 | the Seal (keyed BLAKE2b over bytes 0..52+plen) |
 
 The receive door is exact: the datagram is `52 + plen` or `52 + plen +
-16` bytes, `plen ≤ 1400`, `lver = 3`, the seal verifies (docs/SEAL.md),
+16` bytes, `plen ≤ 1400`, `lver = 4`, no flag but bit 0, the seal
+verifies (docs/SEAL.md),
 and then every fragment must state the frame's exact geometry: `frag_i
 < frag_n`, `plen` = 1400 for every fragment but the last, which carries
 the rest; the same `w`, `h`, `total`, `due` on every fragment; the due
@@ -214,6 +323,27 @@ Only when no peer is known does it broadcast – held by the AP until its
 DTIM beacon, sent at the basic rate without ACK or retry. `status`
 prints the table.
 
+**The live sender (rc3).** The fan-out runs on its own task,
+`whm_live_tx` (core 0 beside Wi-Fi, priority 10: below the display
+task's sender at 12, above the receiver at 8 and httpd at 5; a PSRAM
+stack – it seals and sends, no flash operation, no Wi-Fi API call). Two
+PSRAM buffers of 128 KiB, allocated on the first frame and kept. For
+each frame httpd: takes a free buffer and receives the frame into it –
+while the sender fans the one before out; checks it; waits until the
+frame before is out (up to 1 s, else 503); only then stamps its due,
+queues its own copy, gives the buffer to the sender; replies. So a
+frame's 400 ms are its own fan-out's, never spent waiting behind
+another's, every frame this panel shows goes to the fleet, and the
+sender's pace is the fan-out's. A JPEG frame's datagrams fit the Wi-Fi
+buffers: it is out in a millisecond or so, and the reply goes at once.
+An RLE frame of video takes ~0.4 s to go out – its whole budget – and
+its reply waits for it, as every frame's did up to rc2: the next frame
+then comes with a fresh pts and the whole budget (replied at once, it
+would wait at the panel for that fan-out and be stamped from a pts 0.4 s
+old: the harness's bench-air drew none of those on the peers, against
+rc2's 16%). The sender does not send a frame whose due has passed (it
+is counted: `not sent`).
+
 **The peer table** learns addresses from announces, same subnet only,
 one entry per address, expired after 20 s. Since 0.74.2 each keyed panel
 also sends a **verified copy** of its announce, sealed over the announce
@@ -226,13 +356,14 @@ address, and holds at most two addresses per name.
 
 ### Clients
 
-- **The panel's page**, `http://<panel>/live` (0.76.0-rc2), in four
-  steps:
+- **The panel's page**, `http://<panel>/live` (0.76.0-rc2; the picture
+  rc3), in four steps:
   1. **Source.** A video or image file, the screen, or a camera (a choice
      of camera once there are several). A file has play/pause, a seek
      bar and loop.
   2. **Panels.** 1 to 4 panels (64 × 64 to 256 × 64), or any W × H up to
-     512 × 64; fps up to 30.
+     512 × 64; fps up to 30. (rc3) **Picture**: JPEG with a quality slider
+     (50–100, 90 by default), or lossless (RLE; it says what that costs).
   3. **Crop and zoom.** The source is previewed with a box over it: the
      part the panels get. Drag the box to move it; drag its corner to
      size it; the wheel, a pinch or the slider zooms (from the whole
@@ -249,15 +380,17 @@ address, and holds at most two addresses per name.
   drops it from the address bar). Every refusal shows with its status and
   reason. A 401, 400 or 413 stops the cast and says why; a 401 also says
   where the token comes from. A 409 (another caster) or 503 (the panel not
-  ready) keeps trying and says so. The settings, and each kind of
-  source's crop, are kept in the browser.
+  ready) keeps trying and says so. (rc3) When the panel's reply says its
+  last fan-out went out after the frame's due, the page says the other
+  panels drop those frames, and what to change. The settings (the picture
+  too), and each kind of source's crop, are kept in the browser.
 
   Browsers expose screen share and camera only in a secure context
   (https, or http://localhost), which a panel's plain http page is not:
-  the page says so and disables those two buttons. The crop happens in
-  the browser, so the frames on the wire are as before. The page's
-  source is `main/live_page.html`; `tools/video/live_page_gen.py` writes
-  it into `http_svc.c`.
+  the page says so and disables those two buttons. The crop, the scaling
+  (the browser's high-quality smoothing) and the JPEG encoding happen in
+  the browser. The page's source is `main/live_page.html`;
+  `tools/video/live_page_gen.py` writes it into `http_svc.c`.
 - **`tools/whmcast.py --serve`** fetches that same page from the panel,
   serves it on `http://localhost:<port>/live` and forwards each frame to
   the panel:
@@ -271,9 +404,12 @@ address, and holds at most two addresses per name.
   (`--token`, `$WHM_TOKEN`, or one fetched over ssh as below).
 
 - **`tools/whmcast.py`** casts a file (`--file`, decoded by ffmpeg as it
-  plays) or the screen (needs `mss` and Pillow), paced on the wall
-  clock: a late frame is skipped so `pts` stays true. It stops on any
-  4xx with the panel's reason and exits 1; ten failed frames in a row
+  plays, scaled with lanczos) or the screen (needs `mss` and Pillow),
+  paced on the wall clock: a late frame is skipped so `pts` stays true.
+  (rc3) Frames go as JPEG, 4:4:4, `--quality 90` by default (Pillow,
+  which it then needs), or lossless with `--codec rle`; it prints the KB
+  a frame and says when the panel reports its fan-out late. It stops on
+  any 4xx with the panel's reason and exits 1; ten failed frames in a row
   also end it. The token: `--token`, else `$WHM_TOKEN`, else it runs
   `ssh -o BatchMode=yes <panel> http token` (`--ssh user@host` to name
   another target) – so a panel you can ssh into needs nothing else.
@@ -359,9 +495,22 @@ the mp3 list); past that it says how many were left out.
   hold, TX buffer exhaustion and the pacing constants, the UDP mailbox
   (6 deep) under real bursts, card read times, and PSRAM headroom for
   the 2 MiB ring.
-- **Airtime:** unicast sends one copy per follower. A 128 × 64 frame of
-  natural video is 10–30 KB (8–22 fragments). Broadcast fallback through
-  a DTIM AP carried 10 fps of ~5 KB frames in the host model.
+- **Airtime:** unicast sends one copy per follower. A 192 × 64 frame of
+  natural video is ~48 KB of RLE (36 fragments) or 3–10 KB of JPEG at
+  quality 90 (3–8 fragments). On the bench's measured air (5.7 ms a
+  datagram, measured under rc2's load) that is ~0.4 s a frame of RLE to
+  two peers, and ~35–90 ms of JPEG: about 11–29 fps of quality-90 frames
+  before the air is full (a 7 KB frame: ~17 fps), fewer with more panels;
+  past that the sender's pace slows the cast to what the air carries
+  (every frame still on every panel). Unmeasured for JPEG on the panels
+  until the rc3 bench; the cast test's 30 fps step shows it. Broadcast fallback through a DTIM AP
+  carried 10 fps of ~5 KB frames in the host model.
+- **The decode time** on the panels (rc3) is estimated, not measured: a
+  detailed 192 × 64 frame at quality 90 decodes in ~0.12–0.16 ms on the
+  computer the tests run on; the panel's core is some 40–60 times slower:
+  5–10 ms, on the display task, between the frame's line and its flip.
+  `media status` prints it. A frame spaced two or more lines from the
+  next (30 fps and less) has 33 ms.
 - **Trust:** writes over HTTP need the write token. The token travels in
   clear over plain http on the LAN (there is no TLS on the panels): a
   host that can sniff the LAN can learn it. Type-15 is sealed, but in
@@ -370,10 +519,13 @@ the mp3 list); past that it says how many were left out.
   add an address under a new name with a bare announce (audit B-4) –
   never move a verified panel's name, never a second copy to one
   address, never one off the subnet.
-- **Mixed firmware:** 0.74.0 panels parse layout 3 as their old layout and
-  may draw garbage; 0.74.1 panels take uploads without a token and
-  ignore verified announce copies; flash every panel.
+- **Mixed firmware:** 0.76.0-rc3 sends and takes type-15 layout 4 only;
+  rc2 and earlier (layout 3) and rc3 refuse each other's frames ("DROP
+  type-15 ... mixed firmware?" once in 10 s). 0.74.0 panels parse layout
+  3 as their old layout and may draw garbage; 0.74.1 panels take uploads
+  without a token and ignore verified announce copies; flash every panel.
 - **Late joiners:** a panel that reboots during a `.whm` does not rejoin
   it; nothing about a running file is on the wire.
-- **Not built:** GIF/PNG/JPEG playback on the panel, playlists, a power
-  governor (the original P1 plan). Convert with `whmconv.py`.
+- **Not built:** GIF/PNG playback on the panel, JPEG in .whm files (they
+  stay RLE; JPEG is the live lane's), playlists, a power governor (the
+  original P1 plan). Convert with `whmconv.py`.

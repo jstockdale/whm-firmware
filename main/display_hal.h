@@ -25,6 +25,9 @@ void     whm_display_set_brightness(uint8_t b);
 uint16_t whm_display_width(void);
 uint16_t whm_display_height(void);
 bool     whm_display_running(void);
+/* (0.76.0-rc3) the driver's light level (0-127 at 7 bits) for each input
+   value, from its own table; false when there is no driver to ask */
+bool     whm_display_levels(uint8_t out[256]);
 
 /* THE DIRECT WRITE (0.74.2-rc5): the driver's draw buffer, for a caller
    that sets many pixels a frame (the walker: ~2,000). Through the driver a

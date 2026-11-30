@@ -53,6 +53,8 @@ TASKS = [
     ("announce_task",   "main/sync.c",       r'xTaskCreateWithCaps\(announce_task,\s*"whm_sync_tx",\s*(\w+)'),
     # rc9: the anchor's signed 'keys' lines, from a task of their own
     ("keys_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(keys_tx_task,\s*"whm_keys_tx",\s*(\w+)'),
+    # 0.76.0-rc3: the live sender - a cast's fan-out, off httpd
+    ("live_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(live_tx_task,\s*"whm_live_tx",\s*(\w+)'),
     # rc12: the main task - IDF's main_task, which calls app_main; app_main
     # never returns (telemetry every 5 s). Its size is the build's own
     # config (ESP_TASK_MAIN_STACK). Until rc12 no gate measured it (the

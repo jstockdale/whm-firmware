@@ -335,8 +335,32 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
     repeat 2. PASS: as before - video goes unicast; fleet commands still
     land on their deadline.
 
+11. (0.76.0-rc3) JPEG, the frame rate, the colour. Three panels, all on
+    rc3 (rc2 and rc3 refuse each other's type-15: flash all three). The
+    script `whm_cast_test_rc3.sh` runs these with the clips it makes:
+    - A cast as in 2, `--size 192x64 --fps 15` (JPEG quality 90 by
+      default). PASS: whmcast's last line says ~15 fps of frames taken
+      (`accepted` near `sent`), a few KB a frame; on every panel `media
+      status`: `frames: N jpeg` with N near One's, `drops: late 0`,
+      `decode 0`; on One `fan-out: ... due +3xx ms` (positive: the frames
+      reach the peers in time). Record `decoded in X ms (worst Y)` on each
+      panel - the decode time on the panels was estimated, not measured
+      (5–10 ms).
+    - The same at `--fps 30`: whmcast's accepted count, and One's
+      fan-out waits, say how much of the air a quality-90 cast takes.
+    - `--codec rle` (lossless) at 15 fps: ~2 fps, and whmcast says the
+      frames reach the other panels too late - rc2's numbers, kept as
+      the lossless choice.
+    - The page (as in 4): the quality slider changes the KB a frame;
+      `lossless` says what it costs; the setting survives a reload.
+    - The colour: a dark gradient, dithered, then `fleet media dither
+      off`, then on. PASS (filmed, close): with the dither the dark
+      steps are gone and the colour holds; without it, bands. `media
+      dither` on each panel says which; it survives a reboot.
+
 Record: the whmcast exit codes, `media status` from both panels after
-2 and 8, and the camera clips.
+2 and 8, and the camera clips; (rc3) every panel's `media status` after
+11, and the clip of the gradient.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the

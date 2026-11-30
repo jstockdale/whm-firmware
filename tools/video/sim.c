@@ -20,6 +20,9 @@
 #include <arpa/inet.h>
 #include "sim.h"
 #include "monocypher.h"         /* (rc9) the seeded identities */
+#if HV_LVL
+#include "whm_color.h"          /* (rc3) the dither each panel applies */
+#endif
 
 /* ------------------------------------------------------- unit tables */
 #define HV_DECL(ret, name, args) \
@@ -281,7 +284,7 @@ static void tap19(int u, const uint8_t *b, size_t n)
 }
 static void tap15(const uint8_t *b, size_t n)
 {
-    if (n < 52 || b[5] != 15 || b[6] != 3) return;
+    if (n < 52 || b[5] != 15 || b[6] != HV_T15_LVER) return;
     uint32_t seq; int64_t due; uint16_t w, h; uint32_t tot;
     memcpy(&seq, b + 24, 4); memcpy(&w, b + 32, 2); memcpy(&h, b + 34, 2);
     memcpy(&tot, b + 36, 4); memcpy(&due, b + 40, 8);
@@ -300,7 +303,7 @@ int hv_sendto(int u, const void *b, size_t n, uint32_t ip, uint16_t port)
     for (int i = 0; i < 8; i++) if (g_txq[u][i] > g_now) q++;
     if (q >= 8) { g_ns.enomem++; errno = ENOMEM; return -1; }
     int64_t st = g_txfree[u] > g_now ? g_txfree[u] : g_now;
-    g_txfree[u] = st + air((int)n, 54, 100);
+    g_txfree[u] = st + (g_net.air_us ? g_net.air_us : air((int)n, 54, 100));
     for (int i = 0; i < 8; i++) if (g_txq[u][i] <= g_now) { g_txq[u][i] = g_txfree[u]; break; }
     int64_t done = g_txfree[u];
     if (p[5] == 15) { g_ns.t15++; tap15(p, n); }
@@ -430,17 +433,39 @@ uint64_t fnv64(const void *p, size_t n)
     return h;
 }
 #define CT_BITS 17
-static struct { uint64_t k; int id, strip; } g_ct[1 << CT_BITS];
+/* (rc3) each frame's crop is known twice: as it is (mode 0) and as the
+   panel dithers it (mode 1, whm_color_dither64 at the strip's column) - the
+   same bytes both ways: mode 2, either */
+static struct { uint64_t k; int id, strip, mode; } g_ct[1 << CT_BITS];
 void cls_reset(void) { memset(g_ct, 0, sizeof(g_ct)); }
+static void ct_put(uint64_t k, int id, int strip, int mode)
+{
+    for (uint32_t i = (uint32_t)k & ((1 << CT_BITS) - 1);; i = (i + 1) & ((1 << CT_BITS) - 1)) {
+        if (g_ct[i].k == k && g_ct[i].id == id && g_ct[i].strip == strip) {
+            if (g_ct[i].mode != mode) g_ct[i].mode = 2;
+            return;
+        }
+        if (!g_ct[i].k || g_ct[i].k == k) {
+            g_ct[i].k = k; g_ct[i].id = id; g_ct[i].strip = strip; g_ct[i].mode = mode;
+            return;
+        }
+    }
+}
 void cls_add(const uint8_t *crop, int id, int strip)
 {
-    uint64_t k = fnv64(crop, 12288) | 1;
-    for (uint32_t i = (uint32_t)k & ((1 << CT_BITS) - 1);; i = (i + 1) & ((1 << CT_BITS) - 1))
-        if (!g_ct[i].k || g_ct[i].k == k) { g_ct[i].k = k; g_ct[i].id = id; g_ct[i].strip = strip; return; }
+    ct_put(fnv64(crop, 12288) | 1, id, strip, 0);
+#if HV_LVL
+    static uint8_t d[12288];
+    memcpy(d, crop, sizeof(d));
+    whm_color_dither64(d, strip * 64);
+    ct_put(fnv64(d, 12288) | 1, id, strip, 1);
+#endif
 }
+static int g_cls_mode;                  /* the last cls_of match's mode */
 int cls_of(const uint8_t *fb, int *strip)
 {
     *strip = -1;
+    g_cls_mode = -1;
     bool uni = true;
     for (int i = 3; i < 12288 && uni; i += 3)
         uni = fb[i] == fb[0] && fb[i + 1] == fb[1] && fb[i + 2] == fb[2];
@@ -451,8 +476,20 @@ int cls_of(const uint8_t *fb, int *strip)
     }
     uint64_t k = fnv64(fb, 12288) | 1;
     for (uint32_t i = (uint32_t)k & ((1 << CT_BITS) - 1); g_ct[i].k; i = (i + 1) & ((1 << CT_BITS) - 1))
-        if (g_ct[i].k == k) { *strip = g_ct[i].strip; return g_ct[i].id; }
+        if (g_ct[i].k == k) { *strip = g_ct[i].strip; g_cls_mode = g_ct[i].mode; return g_ct[i].id; }
     return CL_GARBAGE;
+}
+/* (rc3) the colour each panel should draw its frames in: dithered (1, the
+   default from rc3) or as sent (0) - from 'at' on; until then either */
+int g_dith_want[HV_UNITS] = { HV_LVL, HV_LVL, HV_LVL };
+static int g_dith_was[HV_UNITS] = { HV_LVL, HV_LVL, HV_LVL };
+static int64_t g_dith_at[HV_UNITS];
+int g_dith_ok[HV_UNITS], g_dith_bad[HV_UNITS];
+void sim_expect_dither(int u, int on, int64_t settle_us)
+{
+    g_dith_was[u] = g_dith_want[u];
+    g_dith_want[u] = on;
+    g_dith_at[u] = g_now + settle_us;
 }
 uint8_t *hv_back(int u) { return g_fb[u][g_bk[u]]; }
 void hv_flip(int u)
@@ -462,7 +499,13 @@ void hv_flip(int u)
     if (L->n == L->cap) L->v = realloc(L->v, sizeof(*L->v) * (L->cap = L->cap ? L->cap * 2 : 4096));
     int strip;
     int c = cls_of(g_fb[u][g_bk[u] ^ 1], &strip);
-    L->v[L->n++] = (shown_t){ sim_tsf(u), c, strip };
+    L->v[L->n++] = (shown_t){ sim_tsf(u), c, strip, g_cls_mode };
+    if (c >= 0) {                       /* a frame: in the right colour? */
+        bool ok = g_cls_mode == 2 || g_cls_mode == g_dith_want[u] ||
+                  (g_now < g_dith_at[u] && g_cls_mode == g_dith_was[u]);
+        if (ok) g_dith_ok[u]++;
+        else g_dith_bad[u]++;
+    }
 }
 
 /* -------------------------------------------------------- logs, misc */

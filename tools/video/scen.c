@@ -16,6 +16,11 @@
 #include <arpa/inet.h>
 #include "sim.h"
 #include "monocypher.h"     /* (rc9) the harness signs and seals as a forger */
+#include <math.h>
+#if HV_LVL
+#include "jpeg_enc.h"        /* (rc3) the page's encoder, and the panels' */
+#include "whm_jpeg.h"        /* decoder: the JPEG movies and their crops */
+#endif
 #if !HV_OLD          /* a tree that has the contract: it must be OURS */
 #include "whm_media.h"
 #include "sync.h"
@@ -30,6 +35,10 @@ _Static_assert(HV_LV_E_SHAPE == WHM_LV_E_SHAPE && HV_LV_E_LATE == WHM_LV_E_LATE 
                HV_LV_E_DUP == WHM_LV_E_DUP && HV_LV_E_MISMATCH == WHM_LV_E_MISMATCH,
                "contract: drop codes");
 _Static_assert(sizeof(hv_upeer_t) == sizeof(whm_sync_upeer_t), "contract: peer type");
+#if HV_LVL
+_Static_assert(HV_LV_E_DECODE == WHM_LV_E_DECODE && HV_ENC_RLE == WHM_LIVE_ENC_RLE &&
+               HV_ENC_JPEG == WHM_LIVE_ENC_JPEG, "contract: rc3's codings");
+#endif
 #endif
 
 #define GRID 16667LL
@@ -44,8 +53,9 @@ static int g_fail;
 /* ------------------------------------------------------------ content */
 typedef struct {
     int W, n, id_base;
-    uint8_t **rle;
+    uint8_t **rle;                 /* each frame, coded: RLE, or (enc 1) JPEG */
     uint32_t *len;
+    int enc;                       /* (rc3) 0 RLE, 1 JPEG (?e=jpeg) */
 } movie_t;
 static uint32_t h32(uint32_t x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
 static uint32_t rle_enc(const uint8_t *rgb, int W, uint8_t *o)
@@ -66,7 +76,7 @@ static uint32_t rle_enc(const uint8_t *rgb, int W, uint8_t *o)
    unique. cx(f) = noise rows (0..64): sizes from ~1 KB to w*h*4. */
 static void movie_make(movie_t *m, int W, int n, int id_base, int (*cx)(int))
 {
-    m->W = W; m->n = n; m->id_base = id_base;
+    m->W = W; m->n = n; m->id_base = id_base; m->enc = 0;
     m->rle = calloc((size_t)n, sizeof(*m->rle));
     m->len = calloc((size_t)n, sizeof(*m->len));
     uint8_t *rgb = malloc((size_t)W * 64 * 3), *crop = malloc(12288);
@@ -93,6 +103,75 @@ static void movie_make(movie_t *m, int W, int n, int id_base, int (*cx)(int))
         }
     }
     free(rgb); free(crop); free(tmp);
+}
+/* (rc3) frame f of a scene like video: gradients that drift, soft discs
+   that move, a hard edge, film grain - every pixel depends on f. Coded as
+   the /live page codes it: enc 1 JPEG (jpeg_enc.c: libjpeg-turbo's bytes,
+   4:4:4, quality q), and the crop each panel must draw is the panels' own
+   decode of the frame at its strip's columns (whm_jpeg_crop - jpeg_test.py
+   holds it to libjpeg-turbo's); enc 0 RLE, the 'lossless' choice (natural
+   video: ~4 B a pixel). cls_add adds the dither */
+static void movie_make_scene_g(movie_t *m, int W, int n, int id_base, int enc, int q, int grain)
+{
+    m->W = W; m->n = n; m->id_base = id_base; m->enc = enc;
+    m->rle = calloc((size_t)n, sizeof(*m->rle));
+    m->len = calloc((size_t)n, sizeof(*m->len));
+    uint8_t *rgb = malloc((size_t)W * 64 * 3), *crop = malloc(12288);
+    const uint32_t cap = (uint32_t)W * 64 * 4 + 2048;      /* the panel's bound */
+    uint8_t *tmp = malloc(cap);
+    for (int f = 0; f < n; f++) {
+        const int g = f + id_base;
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < W; x++) {
+                double v[3];
+                for (int c = 0; c < 3; c++)
+                    v[c] = 128 + 90 * sin((x + 3.0 * g) / (23.0 + 7 * c) + c) * cos((y - g) / 17.0 + c);
+                for (int k = 0; k < 3; k++) {                  /* the discs */
+                    double cx = fmod(37.0 * k + g * (1.5 + k), W + 40) - 20, cy = 32 + 20 * sin(g / (9.0 + k));
+                    double d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                    double a = exp(-d2 / (60.0 + 40 * k));
+                    v[k] = v[k] * (1 - a) + (k == 1 ? 30 : 240) * a;
+                }
+                if ((x + g) % W > W - 6) v[0] = v[1] = v[2] = 250;   /* a hard edge */
+                uint32_t gr = h32((uint32_t)(x * 131 + y * 7919 + g * 104729));
+                uint8_t *p = rgb + ((size_t)y * W + x) * 3;
+                for (int c = 0; c < 3; c++) {
+                    int t = (int)lround(v[c]) + (int)((gr >> (8 * c)) % (2 * grain + 1)) - grain;
+                    p[c] = (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t);
+                }
+            }
+#if HV_LVL
+        m->len[f] = enc ? jpeg_enc(rgb, W, 64, q, tmp, cap) : rle_enc(rgb, W, tmp);
+#else
+        (void)q;                       /* a tree before rc3 takes RLE only */
+        m->len[f] = enc ? 0 : rle_enc(rgb, W, tmp);
+#endif
+        if (!m->len[f]) { printf("  test bug: frame %d does not fit %u B\n", f, cap); g_fail = 1; }
+        m->rle[f] = malloc(m->len[f] ? m->len[f] : 1);
+        memcpy(m->rle[f], tmp, m->len[f]);
+        for (int s = 0; s < 8 && s * 64 < W + 64; s++) {
+            memset(crop, 0, 12288);
+            if (!enc) {
+                for (int y = 0; y < 64; y++)
+                    for (int x = 0; x < 64; x++)
+                        if (s * 64 + x < W)
+                            memcpy(crop + (y * 64 + x) * 3, rgb + ((size_t)y * W + s * 64 + x) * 3, 3);
+            }
+#if HV_LVL
+            else if (whm_jpeg_crop(m->rle[f], m->len[f], (uint16_t)W, 64, s * 64, crop) != 0) {
+                printf("  test bug: frame %d strip %d does not decode\n", f, s);
+                g_fail = 1;
+            }
+#endif
+            cls_add(crop, id_base + f, s);
+        }
+    }
+    free(rgb); free(crop); free(tmp);
+}
+/* the scene with film grain of +-3 */
+static void movie_make_scene(movie_t *m, int W, int n, int id_base, int enc, int q)
+{
+    movie_make_scene_g(m, W, n, id_base, enc, q, 3);
 }
 static int cx_mixed(int f) { return f % 17 == 5 ? 64 : (f * 7) % 9 * 4; }
 static int cx_light(int f) { return (f * 5) % 7; }
@@ -184,7 +263,8 @@ static void cast_task(void *arg)
         char uri[128], resp[200];
         uint32_t pts = c->pts0 + (uint32_t)(k * 1000.0 / c->fps);
         if (c->pts_jump_ms && k >= c->pts_jump_at_frame) pts += (uint32_t)c->pts_jump_ms;
-        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u", m->W, pts);
+        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s", m->W, pts,
+                 m->enc ? "&e=jpeg" : "");
         c->post_t[k] = g_now;
         int st = sim_http(c->unit, METHOD_POST, uri, m->rle[f % m->n], m->len[f % m->n],
                           c->client_ip, resp, sizeof(resp));
@@ -342,20 +422,37 @@ static const char *cls_name(int c, char *b)
 }
 
 /* ===================================================== E2E: live video */
-static void e2e(int n, int dtim, double lb, double lu, double fps, double secs, int unicast,
-                int (*cx)(int))
+/* (rc3) the ingest's own numbers, from its 'media status' */
+static void ingest_print(void)
+{
+    sim_log_clear(0);
+    sim_console(0, "media status");
+    for (const char *k = sim_log(0); k && *k;) {
+        const char *e = strchr(k, '\n');
+        int len = e ? (int)(e - k) : (int)strlen(k);
+        if (!strncmp(k, "ingest:", 7) || !strncmp(k, "fan-out:", 8) || !strncmp(k, "frames:", 7))
+            printf("    %.*s\n", len, k);
+        k = e ? e + 1 : NULL;
+    }
+}
+typedef struct { int posted, ok; double taken_fps; double cov[HV_UNITS]; bool clean; } e2e_res_t;
+/* cast movie m from One at fps; judge: the verdicts (every frame accepted,
+   drawn on its due line everywhere, the coverage loss allows), else only
+   the numbers, in r */
+static void e2e_movie(int n, int dtim, double lb, double lu, double fps, int unicast, movie_t *m,
+                      bool judge, e2e_res_t *res)
 {
     g_net.dtim = dtim; g_net.loss_b = lb; g_net.loss_u = lu;
     hv_mask_host = !unicast;
     boot(n);
-    movie_t m;
-    movie_make(&m, 64 * n, (int)(fps * secs), 1000, cx);
     uint32_t big = 0, tot = 0;
-    for (int i = 0; i < m.n; i++) { tot += m.len[i]; if (m.len[i] > big) big = m.len[i]; }
-    printf("  %d frames %dx64 @ %.0f fps, RLE mean %u B, max %u B (%u fragments)\n", m.n,
-           m.W, fps, tot / (uint32_t)m.n, big, (big + HV_LIVE_FRAG_PAY - 1) / HV_LIVE_FRAG_PAY);
+    for (int i = 0; i < m->n; i++) { tot += m->len[i]; if (m->len[i] > big) big = m->len[i]; }
+    printf("  %d frames %dx64 @ %.0f fps, %s mean %u B, max %u B (%u fragments)%s\n", m->n,
+           m->W, fps, m->enc ? "JPEG" : "RLE", tot / (uint32_t)m->n, big,
+           (big + HV_LIVE_FRAG_PAY - 1) / HV_LIVE_FRAG_PAY,
+           g_net.air_us ? ", the bench's air" : "");
     int64_t t0 = g_now;
-    cast_t *c = cast_start(0, &m, fps, 0, m.n, 0);
+    cast_t *c = cast_start(0, m, fps, 0, m->n, 0);
     cast_wait(c);
     int64_t t_last = g_now;
     sim_run_for(HV_LIVE_DUE_MS * 1000LL + 500000);
@@ -367,7 +464,19 @@ static void e2e(int n, int dtim, double lb, double lu, double fps, double secs, 
            (unsigned long long)g_ns.t15, (unsigned long long)g_ns.t15_bcast,
            (unsigned long long)g_ns.enomem, (unsigned long long)g_ns.lost,
            (unsigned long long)g_ns.mbox_drop);
-    CHECK(c->ok == m.n, "ingest accepted every frame (%d of %d; last refusal: %s)", c->ok, m.n,
+#if HV_LVL
+    ingest_print();
+#endif
+    if (res) {
+        memset(res, 0, sizeof(*res));
+        res->posted = r.posted;
+        res->ok = c->ok;
+        res->taken_fps = c->t_end > t0 ? c->ok / ((c->t_end - t0) / 1e6) : 0;
+        for (int u = 0; u < n; u++) res->cov[u] = r.posted ? (double)r.shown[u] / r.posted : 0;
+        res->clean = live_clean(&r);
+    }
+    if (!judge) return;
+    CHECK(c->ok == m->n, "ingest accepted every frame (%d of %d; last refusal: %s)", c->ok, m->n,
           c->refused ? c->last : "-");
     CHECK(live_clean(&r), "every frame drawn appeared on its due grid line on every panel, in "
           "order, from the right strip, never garbage, never a stale buffer between frames");
@@ -375,7 +484,7 @@ static void e2e(int n, int dtim, double lb, double lu, double fps, double secs, 
         double cov = r.posted ? (double)r.shown[u] / r.posted : 0;
         /* a frame of k fragments survives loss p with (1-p)^k; allow half
            the expected misses again for chance */
-        double p = unicast ? lu : lb, fr = (double)tot / m.n / HV_LIVE_FRAG_PAY + 1;
+        double p = unicast ? lu : lb, fr = (double)tot / m->n / HV_LIVE_FRAG_PAY + 1;
         double expect = 1.0, mn = 1.0;
         for (int i = 0; i < (int)fr; i++) expect *= (1 - p);
         mn = u == 0 ? 1.0 : 1.0 - 1.5 * (1.0 - expect);
@@ -392,6 +501,14 @@ static void e2e(int n, int dtim, double lb, double lu, double fps, double secs, 
               "(shows %s)", k_names[u], cls_name(screen_now(u), b));
     }
 }
+static void e2e(int n, int dtim, double lb, double lu, double fps, double secs, int unicast,
+                int (*cx)(int))
+{
+    movie_t m;
+    memset(&m, 0, sizeof(m));
+    movie_make(&m, 64 * n, (int)(fps * secs), 1000, cx);
+    e2e_movie(n, dtim, lb, lu, fps, unicast, &m, true, NULL);
+}
 static void s_e2e_lan2(void) { e2e(2, 0, 0, 0, 10, 12, 1, cx_mixed); }
 static void s_e2e_lan3(void) { e2e(3, 0, 0, 0, 10, 12, 1, cx_mixed); }
 static void s_e2e_dtim2(void) { e2e(2, 1, 0, 0, 10, 12, 1, cx_mixed); }
@@ -399,6 +516,83 @@ static void s_e2e_dtim3_30(void) { e2e(3, 1, 0, 0, 30, 8, 1, cx_light); }
 static void s_e2e_bcast_dtim(void) { e2e(2, 1, 0, 0, 10, 12, 0, cx_light); }
 static void s_e2e_loss3(void) { e2e(3, 1, 0.05, 0.01, 10, 12, 1, cx_mixed); }
 static void s_e2e_heavy(void) { e2e(3, 0, 0, 0, 15, 6, 1, cx_heavy); }
+#if HV_LVL
+/* (rc3) JPEG frames, quality 90 (the page's and whmcast's default): three
+   panels, the AP's DTIM, 30 fps - every frame on every panel, on its line,
+   in the colour the panels dither it to */
+static void s_e2e_jpeg(void)
+{
+    movie_t m;
+    movie_make_scene(&m, 192, 240, 5000, 1, 90);
+    e2e_movie(3, 1, 0, 0, 30, 1, &m, true, NULL);
+}
+#endif
+/* (rc3) THE OWNER'S 2 FPS (21:59), on the bench's air (HV_BENCH_AIR_US):
+   the same natural video, 192 x 64, asked at 15 fps - as RLE (rc2's only
+   coding, ~4 B a pixel) and, from rc3, as JPEG q90. Each in its own child
+   (a fresh fleet). The verdict is on the tree's best coding: the 15 fps
+   kept on all three panels, every frame on its line - JPEG from rc3 (RLE
+   is the numbers only: it cannot); RLE on a tree before rc3, which fails
+   (rc2: ~2 fps, the other panels drop the frames late) */
+static void s_bench_air(void)
+{
+    /* the rows: RLE; JPEG q90 of the scene (grain +-3, ~3.6 KB a frame);
+       JPEG q90 of a busier one (grain +-12, ~7 KB - the page's test clip's
+       size: 12 datagrams to two peers, 68 ms of this air - 14.6 fps the
+       most it carries). Judged: every JPEG row from rc3 (the 15 fps, or
+       for the busier one the air's 14.6 less a frame's pacing; every frame
+       taken drawn on every panel on its line), the RLE row before it */
+    static const struct { int enc, grain; double fps_min; const char *what; } k_rows[3] = {
+        { 0, 3, 14.5, "RLE (lossless)" }, { 1, 3, 14.5, "JPEG q90" },
+        { 1, 12, 14.0, "JPEG q90, a busier picture" } };
+    const int nrow = HV_LVL ? 3 : 1;
+    e2e_res_t res[3];
+    double kb[3] = { 0, 0, 0 };
+    memset(res, 0, sizeof(res));
+    for (int k = 0; k < nrow; k++) {
+        int fd[2];
+        if (pipe(fd)) { g_fail = 1; return; }
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            close(fd[0]);
+            g_fail = 0;
+            g_net.air_us = HV_BENCH_AIR_US;
+            printf("  --- %s\n", k_rows[k].what);
+            movie_t m;
+            movie_make_scene_g(&m, 192, 150, 6000 + k * 1000, k_rows[k].enc, 90, k_rows[k].grain);
+            e2e_res_t r;
+            e2e_movie(3, 1, 0, 0, 15, 1, &m, false, &r);
+            double tot = 0;
+            for (int i = 0; i < m.n; i++) tot += m.len[i];
+            if (write(fd[1], &r, sizeof(r)) != (ssize_t)sizeof(r)) g_fail = 1;
+            double mk = tot / m.n / 1024;
+            if (write(fd[1], &mk, sizeof(mk)) != (ssize_t)sizeof(mk)) g_fail = 1;
+            fflush(stdout);
+            _exit(g_fail ? 1 : 0);
+        }
+        close(fd[1]);
+        if (read(fd[0], &res[k], sizeof(res[k])) != (ssize_t)sizeof(res[k]) ||
+            read(fd[0], &kb[k], sizeof(kb[k])) != (ssize_t)sizeof(kb[k])) g_fail = 1;
+        close(fd[0]);
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) g_fail = 1;
+    }
+    printf("  the bench's air, 15 fps asked:\n");
+    for (int k = 0; k < nrow; k++)
+        printf("    %-28s %5.1f KB a frame: taken at %4.1f fps, drawn One %3.0f%% Two %3.0f%% Three %3.0f%%\n",
+               k_rows[k].what, kb[k], res[k].taken_fps, 100 * res[k].cov[0], 100 * res[k].cov[1],
+               100 * res[k].cov[2]);
+    for (int k = nrow == 1 ? 0 : 1; k < nrow; k++) {
+        const e2e_res_t *b = &res[k];
+        CHECK(b->taken_fps >= k_rows[k].fps_min && b->cov[0] >= 1.0 && b->cov[1] >= 1.0 &&
+              b->cov[2] >= 1.0 && b->clean,
+              "%s: %.1f fps taken of the 15 asked (needs %.1f), every frame taken on every panel on "
+              "its line (Two %.0f%%, Three %.0f%%)", k_rows[k].what, b->taken_fps,
+              k_rows[k].fps_min, 100 * b->cov[1], 100 * b->cov[2]);
+    }
+}
 
 /* ================================================ fps sweep (the ring) */
 static void s_fps(void)
@@ -1064,11 +1258,11 @@ static void s_sanitize(void)
 }
 
 /* ======================================== hostile datagrams at the door */
-static int mk15(uint8_t *b, const char *from, uint32_t seq, int fi, int fn, int plen, int w, int h,
-                uint32_t total, int64_t due, const uint8_t *pl, int lver)
+static int mk15f(uint8_t *b, const char *from, uint32_t seq, int fi, int fn, int plen, int w, int h,
+                 uint32_t total, int64_t due, const uint8_t *pl, int lver, int flags)
 {
     memset(b, 0, 52);
-    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 15; b[6] = (uint8_t)lver;
+    memcpy(b, "WHML", 4); b[4] = 2; b[5] = 15; b[6] = (uint8_t)lver; b[7] = (uint8_t)flags;
     strncpy((char *)b + 8, from, 16);
     memcpy(b + 24, &seq, 4); b[28] = (uint8_t)fi; b[29] = (uint8_t)fn;
     uint16_t pl16 = (uint16_t)plen, w16 = (uint16_t)w, h16 = (uint16_t)h;
@@ -1076,6 +1270,12 @@ static int mk15(uint8_t *b, const char *from, uint32_t seq, int fi, int fn, int 
     memcpy(b + 36, &total, 4); memcpy(b + 40, &due, 8);
     if (pl && plen > 0) memcpy(b + 52, pl, (size_t)plen);
     return 52 + (plen > 0 ? plen : 0);
+}
+/* an RLE fragment (flags 0) in the given layout */
+static int mk15(uint8_t *b, const char *from, uint32_t seq, int fi, int fn, int plen, int w, int h,
+                uint32_t total, int64_t due, const uint8_t *pl, int lver)
+{
+    return mk15f(b, from, seq, fi, fn, plen, w, h, total, due, pl, lver, 0);
 }
 static int lit_frames(int u, int64_t from)
 {
@@ -1104,7 +1304,7 @@ static void s_hostile(void)
         sim_log_clear(1);
         int64_t t = g_now;
         int64_t due = sim_tsf(1) + 300000;
-        int n = mk15(b, "Mallory", 77 + k, 0, 1, (int)m.len[k], 128, 64, m.len[k], due, m.rle[k], 3);
+        int n = mk15(b, "Mallory", 77 + k, 0, 1, (int)m.len[k], 128, 64, m.len[k], due, m.rle[k], HV_T15_LVER);
         if (pol[k].seal == 2) { memset(b + n, 0xA5, 16); n += 16; }
         sim_inject(1, evil, b, n);
         sim_run_for(HV_LIVE_DUE_MS * 1000LL + 600000);
@@ -1116,17 +1316,25 @@ static void s_hostile(void)
     U[1].hv_sync_strict(-1);
     /* the door and the frame law, sealed with the fleet's own key (a keyed
        member can do this; the shape checks must hold anyway) */
-    struct { const char *what; int fi, fn, plen, w, h; int64_t dd; uint32_t tot; int lver; int cut; int rc; } c[] = {
-        { "H1b frag_n 0, plen 0",              0, 0, 0,    128, 64, 300000, 0,    3, 0, -1 },
-        { "H2 0.74.0 layout (lver 0)",         0, 1, 100,  128, 64, 300000, 100,  0, 0, 0 },
-        { "H3 due 24.8 days ahead",            0, 1, 256,  128, 64, 2147483647LL * 1000, 256, 3, 0, HV_LV_E_AHEAD },
-        { "frag_i >= frag_n",                  3, 2, 1400, 128, 64, 300000, 2000, 3, 0, HV_LV_E_SHAPE },
-        { "total > w*h*4",                     0, 30, 1400, 64, 64, 300000, 40000, 3, 0, HV_LV_E_SHAPE },
-        { "h = 65",                            0, 1, 256,  128, 65, 300000, 256, 3, 0, HV_LV_E_SHAPE },
-        { "plen != the frame's last share",    0, 1, 200,  128, 64, 300000, 256, 3, 0, HV_LV_E_SHAPE },
-        { "datagram 7 B short of its plen",    0, 1, 256,  128, 64, 300000, 256, 3, 7, 0 },
-        { "plen 1401 (> one fragment)",        0, 2, 1401, 128, 64, 300000, 2000, 3, 0, 0 },
-        { "due already past",                  0, 1, 256,  128, 64, -100000, 256, 3, 0, HV_LV_E_LATE },
+    struct { const char *what; int fi, fn, plen, w, h; int64_t dd; uint32_t tot; int lver, flags; int cut; int rc; } c[] = {
+        { "H1b frag_n 0, plen 0",                0, 0, 0,    128, 64, 300000, 0,    HV_T15_LVER, 0, 0, -1 },
+        { "H2 0.74.0 layout (lver 0)",           0, 1, 100,  128, 64, 300000, 100,  0, 0, 0, 0 },
+        { "H3 due 24.8 days ahead",              0, 1, 256,  128, 64, 2147483647LL * 1000, 256, HV_T15_LVER, 0, 0, HV_LV_E_AHEAD },
+        { "frag_i >= frag_n",                    3, 2, 1400, 128, 64, 300000, 2000, HV_T15_LVER, 0, 0, HV_LV_E_SHAPE },
+        { "total > w*h*4",                       0, 30, 1400, 64, 64, 300000, 40000, HV_T15_LVER, 0, 0, HV_LV_E_SHAPE },
+        { "h = 65",                              0, 1, 256,  128, 65, 300000, 256, HV_T15_LVER, 0, 0, HV_LV_E_SHAPE },
+        { "plen != the frame's last share",      0, 1, 200,  128, 64, 300000, 256, HV_T15_LVER, 0, 0, HV_LV_E_SHAPE },
+        { "datagram 7 B short of its plen",      0, 1, 256,  128, 64, 300000, 256, HV_T15_LVER, 0, 7, 0 },
+        { "plen 1401 (> one fragment)",          0, 2, 1401, 128, 64, 300000, 2000, HV_T15_LVER, 0, 0, 0 },
+        { "due already past",                    0, 1, 256,  128, 64, -100000, 256, HV_T15_LVER, 0, 0, HV_LV_E_LATE },
+#if HV_LVL
+        /* 0.76.0-rc3: layout 4 - rc2's layout and an unknown flag at the
+           door; a JPEG-flagged frame that is no JPEG past it (a member
+           checks a frame only whole, as it draws it) */
+        { "rc2's layout 3 (lver 3)",             0, 1, 256,  128, 64, 300000, 256, 3, 0, 0, 0 },
+        { "an unknown flag (0x02)",              0, 1, 256,  128, 64, 300000, 256, HV_T15_LVER, 2, 0, 0 },
+        { "JPEG flag on bytes that are no JPEG", 0, 1, 256,  128, 64, 300000, 256, HV_T15_LVER, 1, 0, HV_LV_E_DECODE },
+#endif
     };
     for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
         uint32_t rx0, door0, tx0, f0, rx1, door1;
@@ -1135,8 +1343,8 @@ static void s_hostile(void)
         int64_t t = g_now;
         uint8_t pay[1500];
         memset(pay, 1, sizeof(pay));
-        int n = mk15(b, "Two-ish", 500 + k, c[k].fi, c[k].fn, c[k].plen, c[k].w, c[k].h, c[k].tot,
-                     sim_tsf(1) + c[k].dd, pay, c[k].lver);
+        int n = mk15f(b, "Two-ish", 500 + k, c[k].fi, c[k].fn, c[k].plen, c[k].w, c[k].h, c[k].tot,
+                      sim_tsf(1) + c[k].dd, pay, c[k].lver, c[k].flags);
         n = U[0].hv_sync_seal(b, n);
         n -= c[k].cut;
         sim_inject(1, evil, b, n);
@@ -1146,7 +1354,8 @@ static void s_hostile(void)
         bool caught = c[k].rc > 0 ? true : c[k].rc ? d1 > d0 : door1 > door0;
         if (c[k].rc == -1) caught = door1 > door0 || U[1].hv_media_drop(HV_LV_E_SHAPE) > 0;
         CHECK(caught && lit_frames(1, t) == 0, "%-32s refused (%s)", c[k].what,
-              c[k].rc == 0 || c[k].rc == -1 ? "at the door" : "by the frame law");
+              c[k].rc == 0 || c[k].rc == -1 ? "at the door" :
+              c[k].rc == HV_LV_E_DECODE ? "by the decoder, as it was due" : "by the frame law");
         sim_run_for((HV_LIVE_IDLE_MS + 300) * 1000LL);
     }
     /* H4: 11-fragment frame, fragment 9 twice, fragment 10 never */
@@ -1160,7 +1369,7 @@ static void s_hostile(void)
     for (int i = 0; i < fn; i++) {
         if (i == fn - 1) continue;
         int pl = i < fn - 1 ? 1400 : (int)(tot - (uint32_t)(fn - 1) * 1400);
-        int n = mk15(b, "Two-ish", 900, i, fn, pl, 128, 64, tot, due, big.rle[0] + i * 1400, 3);
+        int n = mk15(b, "Two-ish", 900, i, fn, pl, 128, 64, tot, due, big.rle[0] + i * 1400, HV_T15_LVER);
         n = U[0].hv_sync_seal(b, n);
         sim_inject(1, evil, b, n);
         if (i == fn - 2) sim_inject(1, evil, b, n);           /* the duplicate */
@@ -1175,7 +1384,7 @@ static void s_hostile(void)
     t = g_now;
     for (int i = 0; i < fn; i++) {
         int pl = i < fn - 1 ? 1400 : (int)(tot - (uint32_t)(fn - 1) * 1400);
-        int n = mk15(b, "Two-ish", 901, i, fn, pl, 128, 64, tot, due, big.rle[0] + i * 1400, 3);
+        int n = mk15(b, "Two-ish", 901, i, fn, pl, 128, 64, tot, due, big.rle[0] + i * 1400, HV_T15_LVER);
         n = U[0].hv_sync_seal(b, n);
         sim_inject(1, evil, b, n);
         if (i == 3) sim_inject(1, evil, b, n);
@@ -1196,7 +1405,7 @@ static void s_hostile(void)
     cast_t *cs = cast_start(0, &m, 10, 0, 30, 0);
     sim_run_for(1000000);
     uint32_t s0 = U[1].hv_media_drop(HV_LV_E_SENDER);
-    int n = mk15(b, "Mallory", 4242, 0, 1, (int)m.len[3], 128, 64, m.len[3], sim_tsf(1) + 300000, m.rle[3], 3);
+    int n = mk15(b, "Mallory", 4242, 0, 1, (int)m.len[3], 128, 64, m.len[3], sim_tsf(1) + 300000, m.rle[3], HV_T15_LVER);
     n = U[0].hv_sync_seal(b, n);
     sim_inject(1, evil, b, n);
     sim_run_for(100000);
@@ -1208,7 +1417,7 @@ static void s_hostile(void)
     uint32_t rx0, d0, tx0, f0, rx1;
     U[1].hv_sync_t15(&rx0, &d0, &tx0, &f0);
     t = g_now;
-    n = mk15(b, "Two", 4243, 0, 1, (int)m.len[2], 128, 64, m.len[2], sim_tsf(1) + 300000, m.rle[2], 3);
+    n = mk15(b, "Two", 4243, 0, 1, (int)m.len[2], 128, 64, m.len[2], sim_tsf(1) + 300000, m.rle[2], HV_T15_LVER);
     n = U[0].hv_sync_seal(b, n);
     sim_inject(1, evil, b, n);
     sim_run_for(HV_LIVE_DUE_MS * 1000LL + 200000);
@@ -1401,7 +1610,11 @@ static void act_rx_and_requests(int u)
         memset(pl, 3, sizeof(pl));
         for (int y = 0; y < 64; y++) pl[y * 4] = 128;
         if (U[u].whm_media_live_frag)
+#if HV_LVL
+            U[u].whm_media_live_frag("Ghost", 1, 0, 0, 1, 128, 64, 256, sim_tsf(u) + 300000, pl, 256);
+#else
             U[u].whm_media_live_frag("Ghost", 1, 0, 1, 128, 64, 256, sim_tsf(u) + 300000, pl, 256);
+#endif
         else if (U[u].whm_media_live_rx)        /* a 0.74.0 tree: its rx entry */
             U[u].whm_media_live_rx(1, 0, 1, 128, 64, 0, pl, 256, sim_tsf(u));
         return;
@@ -3652,6 +3865,10 @@ static const scen_t k_scen[] = {
     { "e2e-bcast-dtim", "e2e", s_e2e_bcast_dtim, "no peer known: broadcast fallback through DTIM" },
     { "e2e-loss-3",  "e2e", s_e2e_loss3,  "three panels, DTIM, 5% broadcast / 1% unicast loss" },
     { "e2e-heavy-3", "e2e", s_e2e_heavy,  "three panels, worst-case RLE (up to w*h*4), 15 fps" },
+#if HV_LVL
+    { "e2e-jpeg-3",  "e2e", s_e2e_jpeg,   "(rc3) JPEG q90 frames, 3 panels, DTIM, 30 fps: every frame, every panel, on its line" },
+#endif
+    { "bench-air",   "e2e", s_bench_air,  "(rc3) the owner's 2 fps: RLE vs JPEG q90 at 15 fps on the bench's measured air" },
     { "fps-sweep",   "e2e", s_fps,        "5..60 fps through the ring (#7, #8)" },
     { "restart",     "e2e", s_restart,    "re-anchor: pts back, idle, +10 s jump, hostile pts (#6, H3)" },
     { "takeover",    "e2e", s_takeover,   "one sender per lane, one client per ingest (#10)" },
@@ -3730,6 +3947,10 @@ int scen_main(int argc, char **argv)
         if (!p) {
             g_fail = 0;
             k_scen[i].fn();
+            for (int u = 0; u < g_nunits; u++)    /* (rc3) the colour, every scenario */
+                if (g_dith_bad[u] || (g_dith_ok[u] && HV_LVL))
+                    CHECK(!g_dith_bad[u], "%s drew frames on %d grid lines, each in the colour it was set to (dither %s): %d not",
+                          k_names[u], g_dith_ok[u] + g_dith_bad[u], g_dith_want[u] ? "on" : "off", g_dith_bad[u]);
             if (sim_unexpected()) printf("  note  %llu calls to unstubbed functions\n",
                                          (unsigned long long)sim_unexpected());
             fflush(stdout);

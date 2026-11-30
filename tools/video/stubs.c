@@ -306,6 +306,12 @@ void F(whm_display_blit_rgb888)(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
         }
 }
 CHECK(whm_display_blit_rgb888);
+#if HV_LVL
+/* (rc3) no driver here: the dither takes the table it assumes (tools/video
+   color_test checks that table against the driver's own) */
+bool F(whm_display_levels)(uint8_t out[256]) { (void)out; return false; }
+CHECK(whm_display_levels);
+#endif
 #if HV_DXA
 /* the walker's direct write (0.74.2-rc5): not here - the walker draws
    through set_pixel in this harness (tools/walker covers the direct path) */

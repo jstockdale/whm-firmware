@@ -2342,7 +2342,7 @@ static const cmd_ent_t k_cmds[] = {
     { "factory",    "factory confirm",                "erase all settings + reboot",   cmd_factory },
     { "oracle",     "oracle",                         "consult the eight ball",        cmd_oracle },
     { "fleet",      "fleet [@node] <console line>",   "run a command fleet-wide or on one node",   cmd_fleet },
-    { "media",      "media list|status|play <f> [loop|once]|stop|live", "P1: .whm player, live lane", cmd_media },
+    { "media",      "media list|status|play <f> [loop|once]|stop|live|dither [on|off]", "P1: .whm player, live lane", cmd_media },
     { "http",       "http [token [new]]",             "HTTP: the write token (casts, uploads)", cmd_http },
     { "secure",     "secure [strict on|off|auto] [rekey]", "state-plane seal status/enforce", cmd_secure },
     { "keys",       "keys [approve <name> [fp]] [forget <name>] [push [@name]]", "identity, approved pins, pending", cmd_keys },

@@ -8,6 +8,13 @@
 
 /* ---- each panel's functions, by unit (weak: an older tree may lack
         some - scen.c reports a missing one as a failure) ------------- */
+#if HV_LVL   /* 0.76.0-rc3: a fragment carries its frame's coding */
+#define HV_FRAG_ARGS (const char *, uint32_t, uint8_t, uint8_t, uint8_t, \
+        uint16_t, uint16_t, uint32_t, int64_t, const uint8_t *, uint16_t)
+#else
+#define HV_FRAG_ARGS (const char *, uint32_t, uint8_t, uint8_t, \
+        uint16_t, uint16_t, uint32_t, int64_t, const uint8_t *, uint16_t)
+#endif
 #define UFNS(X) \
     X(void, whm_id_init, (void)) \
     X(bool, whm_ui_screen_set, (const char *)) \
@@ -15,8 +22,7 @@
     X(void, whm_ui_show_text, (const char *)) \
     X(int, whm_http_start, (void)) \
     X(int, whm_sync_init, (void)) \
-    X(int, whm_media_live_frag, (const char *, uint32_t, uint8_t, uint8_t, \
-        uint16_t, uint16_t, uint32_t, int64_t, const uint8_t *, uint16_t)) \
+    X(int, whm_media_live_frag, HV_FRAG_ARGS) \
     X(int, whm_media_play, (const char *, int64_t, int)) \
     X(void, whm_media_stop, (void)) \
     X(void, whm_media_live_begin, (void)) \
@@ -109,8 +115,17 @@ typedef struct {
     int drop_u_type, drop_u_n;         /* the MAC gives up on the next n
                                           unicast datagrams of this type */
     uint32_t seed;
+    int air_us;                        /* (rc3) a panel's airtime a datagram,
+                                          if set (else 54 Mbit/s) - see
+                                          HV_BENCH_AIR_US */
 } net_cfg_t;
 extern net_cfg_t g_net;
+/* (rc3) the bench's air, measured: rc2 fanned a 48 KB RLE frame (36
+   fragments) to two peers - 72 datagrams - in ~410 ms ('media status',
+   due +-12 ms left of 400; the owner's 2 fps): 5.7 ms a datagram, ENOMEM
+   waits included. The default model (54 Mbit/s, ~0.3 ms) is 20 x faster
+   and never showed it. */
+#define HV_BENCH_AIR_US 5700
 typedef struct {
     uint64_t sent, delivered, lost, mbox_drop, enomem, to_stranger, bcast,
              ucast, t15, t15_bcast;
@@ -168,12 +183,17 @@ uint64_t sim_unexpected(void);
 
 /* ---- what each panel showed: one record per flip --------------------- */
 enum { CL_BLACK = -1, CL_GARBAGE = -2, CL_SCREEN = -100, CL_PATTERN = -200 };
-typedef struct { int64_t tsf; int cls; int strip; } shown_t;
+typedef struct { int64_t tsf; int cls; int strip; int mode; } shown_t;   /* mode: cls_add's */
 typedef struct { shown_t *v; int n, cap; } shown_log_t;
 extern shown_log_t g_shown[HV_UNITS];
 void cls_reset(void);
 void cls_add(const uint8_t *crop, int id, int strip);
 int  cls_of(const uint8_t *fb, int *strip);
+/* (rc3) the colour mode panel u's frames must be drawn in from settle_us on
+   (1 dithered, 0 as sent; the firmware's default is 1); the counts of
+   frames drawn in it and not */
+void sim_expect_dither(int u, int on, int64_t settle_us);
+extern int g_dith_want[HV_UNITS], g_dith_ok[HV_UNITS], g_dith_bad[HV_UNITS];
 uint64_t fnv64(const void *p, size_t n);
 
 /* type-15 seen on the wire (sender view): seq -> due */

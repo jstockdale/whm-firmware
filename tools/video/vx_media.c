@@ -2,6 +2,10 @@
  * video harness. run_video_harness.sh renames every global symbol per
  * panel (u0_, u1_, u2_): N panels in one process, each with its statics. */
 #include "whm_media.c"
+#if HV_LVL
+#include "whm_jpeg.c"                 /* (rc3) its frames' decoder and dither */
+#include "whm_color.c"
+#endif
 #include "hv.h"
 
 #if !HV_OLD
@@ -14,7 +18,11 @@ int     hv_media_file_open(void) { return s_fp.f != NULL; }
 int64_t hv_media_start(void) { return s_fp.start; }
 int     hv_media_ring_alloc(void) { return s_arena != NULL; }
 int     hv_media_cache_ok(void) { return s_cache_ok; }
-uint32_t hv_media_drop(int rc) { return rc < 0 && -rc < 11 ? s_st.drop[-rc] : 0; }
+uint32_t hv_media_drop(int rc)
+{
+    return rc < 0 && -rc < (int)(sizeof(s_st.drop) / sizeof(s_st.drop[0]))
+           ? s_st.drop[-rc] : 0;
+}
 uint32_t hv_media_shown(void) { return s_st.frames_shown; }
 uint32_t hv_media_reanchors(void) { return s_st.reanchors; }
 #else   /* a pre-0.74.1 tree: the same questions, its own statics */
