@@ -95,6 +95,8 @@ steps):
 | ![music](docs/img/screen-music.png) | ![level](docs/img/screen-level.png) | ![env](docs/img/screen-env.png) | ![net](docs/img/screen-net.png) |
 | **sys** | **sd** | **vu** | **life** |
 | ![sys](docs/img/screen-sys.png) | ![sd](docs/img/screen-sd.png) | ![vu](docs/img/screen-vu.png) | ![life](docs/img/screen-life.png) |
+| **oracle** (shake the panel) | | | |
+| ![oracle](docs/img/screen-oracle.png) | | | |
 
 **The walker** (`pattern walker`) and **wander** (`pattern wander`), across
 three panels:
