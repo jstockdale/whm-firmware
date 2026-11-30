@@ -103,7 +103,7 @@ g "W11: the night ride and walk stats; the hidden asks reach the sim as inputs" 
 # from its own harness) - each fails on rc2 (da54063), passes from rc3.
 g "VIDEO: real panels draw every live frame on its due grid line (2-3 panels, LAN/DTIM/loss), .whm, routing, upload, peers, hostile, races, ASan; walker inputs at the door, signed lines after a router reboot, a lost unicast copy at the adapted lead" \
   'sh tools/video/run_video_harness.sh main > "$SP/video.txt" 2>&1'
-g "VIDEO PAGE: plain http says why and points at --serve; on localhost camera + screen reach the panel" \
+g "VIDEO PAGE: plain http says why and points at --serve; on localhost camera + screen reach the panel; (rc2) a source is previewed until Start, Stop and Start again work, a 401, 400 or 413 stops the cast; the crop and zoom decide the frame the panel gets (1 and 3 panels, Fill, Fit, a drag, the wheel, the slider)" \
   '"$PYW" -I tools/video/browser_test.py > "$SP/page.txt" 2>&1'
 g "VIDEO TOOLS: whmcast stops on a refusal, paces, clamps, uploads; whmconv keeps GIF timing" \
   '"$PYW" -I tools/video/tools_test.py > "$SP/tools.txt" 2>&1'
@@ -391,6 +391,42 @@ else
 echo "SKIP  THE FIRE, END TO END (0.76.0): the virtual fleet needs root for its network namespace - run 'sudo python3 tools/vfleet/vfleet.py fire'"
 fi
 # ---- end 0.76.0-rc1 -------------------------------------------------------
+# ---- 0.76.0-rc2: the fire cheaper, the same picture (the owner: "approved
+# try to cut the expensive parts but remain identical on the draw"). The
+# body drawn once and copied, each spark's and puff's spawn worked out once
+# per slot rather than every frame, floor and ceil without libm; the fire
+# drawn 10 ms ahead of its line (rc1: 8 - its frame took 9-12 ms in 'fire
+# one' on the bench); 'fire time' says where a frame goes; the source's
+# numbering goes on across a restart. golden.c draws rc1's own fire_core.c
+# (from the history, its names prefixed) against this one, frame for frame;
+# it was proven on planted faults - each part of the caches' keys dropped,
+# the smoke's window one column short, the ring walk off by one - each
+# found apart (the AUDIT's rc2 section).
+if git cat-file -e 46d8c59:main/fire_core.c 2> /dev/null; then
+g "THE DRAW IS rc1's (0.76.0-rc2; the owner: remain identical on the draw): rc1's fire_core.c from the history (46d8c59) built beside this one, its names prefixed rc1_, at -O2 with fp-contract off; every frame drawn both ways from the same snapshots - a panel's life (60 Hz, a beacon a second, every scene, mode and setting, strips of 1 and 3, each panel), the harness's way (every panel in turn, the whole strip), the clock jumping, beacons lost, late and doubled, a source restarting, another at the same moments or the same numbers at other moments, a source silent past the ratchet's 20 s: not one byte apart; behaviour: tools/fire/golden.c" \
+  'R1="$FB/rc1" && rm -rf "$R1" && mkdir -p "$R1" && git show 46d8c59:main/fire_core.c > "$R1/fire_core.c" && git show 46d8c59:main/fire_core.h > "$R1/fire_core.h" && DEFS=$(grep -oE "\bfire_[a-z0-9_]+[[:space:]]*\(" "$R1/fire_core.h" | sed "s/[ (]//g" | sort -u | sed "s/.*/-D&=rc1_&/") && cc -std=gnu11 -O2 -ffp-contract=off -c -I"$R1" $DEFS -o "$R1/fire_core_rc1.o" "$R1/fire_core.c" && cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -Imain -o "$R1/golden" tools/fire/golden.c main/fire_core.c main/gfx5x7.c "$R1/fire_core_rc1.o" -lm && "$R1/golden" 8 1 > "$R1/golden.txt" 2>&1 && grep -q ": 0 apart$" "$R1/golden.txt"'
+else
+echo "SKIP  THE DRAW IS rc1's (0.76.0-rc2): needs the repository's history (46d8c59: rc1's fire_core.c)"
+fi
+g "THE FIRE'S LEAD (0.76.0-rc2): its frame starts 10 ms ahead of its line (the walker's 8), both leaving the 5.5 ms splice hold and 1 ms before the next line (asserted); the flip's wait takes the lead its frame wait used, so a 10 ms lead is not taken for a jumped clock" \
+  'grep -q "^#define FIRE_AHEAD_US 10000LL" main/ui.c && grep -q "int64_t tf = ui_frame_wait_ex(1, FIRE_AHEAD_US);" main/ui.c && grep -q "^_Static_assert(FIRE_AHEAD_US + UI_SPLICE_HOLD_US + 1000 <= FRAME_US," main/ui.c && grep -q "^_Static_assert(UI_AHEAD_US + UI_SPLICE_HOLD_US + 1000 <= FRAME_US," main/ui.c && grep -q "int64_t rel = esp_timer_get_time() + UI_SPLICE_HOLD_US;" main/ui.c && grep -q "if (left > s_fw_ahead + 1000) { s_ln_lost++; return; }  /\* jumped \*/" main/ui.c && [ "$(grep -c "s_fw_ahead = ahead;" main/ui.c)" = 2 ] && ! grep -q "UI_AHEAD_US + 1000) { s_ln_lost" main/ui.c'
+g "WHERE A FRAME GOES, AND THE NUMBERING (0.76.0-rc2): fire_core times its stages on a clock the panel gives it (none on this computer: the pixels untouched); 'fire time' prints each stage's mean and worst in one line under the fleet answer's 159 characters, a setting starting the window afresh; the source keeps its snapshot numbers across a restart (rc1 began again at 1: the bench read seq=20-8); behaviour: the virtual fleet's F12, F13" \
+  'grep -q "fire_core_clock(esp_timer_get_time);" main/fire.c && grep -q "if (!strcmp(v, \"time\")) { say_time(); return 0; }" main/fire.c && grep -q "fire \[status|brief|settings|time|" main/console.c && grep -q "    out->seq = (src->last.seq ? src->last.seq : src->seq0) + 1;" main/fire_core.c && grep -q "uint32_t sq = s_srcst.last.seq ? s_srcst.last.seq : s_srcst.seq0;" main/fire.c && grep -q "        s_srcst.seq0 = sq;" main/fire.c && grep -q "fire time: n=%u ms all %.1f/%.1f" main/fire.c'
+# (rc2) THE FIRST CAST ON THE PANELS (the owner, 20:14: "our one and three
+# units crashed during the video playback"): One and Three panicked within
+# 20 s of a cast, again and again - LoadProhibited in
+# xTaskRemoveFromEventList under the Wi-Fi API's mutex, from lv_put. 0.74.1
+# read the TSF inside the live lane's critical section; a task may not
+# take a mutex there. The host model stubbed the read without its mutex,
+# so it never saw it: the video harness and the virtual panel now refuse
+# a TSF read inside a critical section, and crit_check reads every one.
+# Proven on 0.74.1's whm_media.c (0102614): crit_check names the TSF read;
+# the harness aborts four e2e scenarios (task One/httpd) - the AUDIT.
+g "THE CLOCK OUTSIDE THE LOCK (0.76.0-rc2; One and Three panicked in the first cast on the panels): the live lane reads the TSF and this panel's name before its critical section, never in it; nothing in any of the firmware's critical sections may block (crit_check reads all of them); the video harness and the virtual panel end a panel that reads the TSF inside one; behaviour: VIDEO (every scenario, the fix in), and crit_check on 0.74.1's lane fails" \
+  'python3 -I tools/gates/crit_check.py main/*.c > "$SP/crit.txt" 2>&1 && grep -q "    const int64_t tnow = whm_wifi_tsf_now();" main/whm_media.c && grep -q "        if (grid_ceil(s->due) < tnow) {" main/whm_media.c && grep -q "    const bool local = !strncmp(from, whm_sync_node_name(), 16);" main/whm_media.c && grep -q "hv_may_block(\"the TSF read" tools/video/stubs.c && grep -q "vf_may_block(\"the TSF read" tools/vfleet/rt/vf_net.c && git show 0102614:main/whm_media.c > "$SP/media_0741.c" 2> /dev/null && ! python3 -I tools/gates/crit_check.py "$SP/media_0741.c" > "$SP/crit_old.txt" 2>&1 && grep -q "whm_wifi_tsf_now() inside a critical section" "$SP/crit_old.txt"'
+g "THE /live PAGE (0.76.0-rc2; the owner: a stop button and never a start button; choose the crop): k_live_page in http_svc.c is main/live_page.html, written by tools/video/live_page_gen.py - a source is previewed, then Start and Stop casting; the crop and zoom chosen over it (Fill, Fit, a drag, the wheel or a pinch, the slider), 1 to 4 panels or any W x H; the strip shown as it hangs; behaviour: VIDEO PAGE" \
+  'python3 -I tools/video/live_page_gen.py --check > "$SP/livegen.txt" 2>&1'
+# ---- end 0.76.0-rc2 -------------------------------------------------------
 g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
   'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
 g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; frames and uploads need the write token (0.74.2: the window is gone)" \

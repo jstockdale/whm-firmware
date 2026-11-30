@@ -8,7 +8,10 @@ panel serves it) it must say why screen share and camera are missing and
 point at 'whmcast.py --serve'; served by 'whmcast.py --serve' on
 http://localhost (a secure context) the camera and screen-share paths must
 reach the encoder and the frames the panel, through the forwarder.
-Refusals must show on the page. The write token (0.74.2): without it the
+Refusals must show on the page. (0.76.0-rc2) A source is previewed
+until Start casting, and Stop and Start again work; the crop and zoom
+(Fill, Fit, a drag, the wheel, the slider, 1 and 3 panels) decide the
+frame the panel gets. The write token (0.74.2): without it the
 page shows the 401 and where to get one; '#t=<token>' in the URL fills the
 field, leaves the address bar and survives a reload (localStorage); the
 --serve forwarder adds its own.
@@ -96,6 +99,10 @@ tmp = tempfile.mkdtemp()
 clip = os.path.join(tmp, "clip.webm")
 subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25",
                 "-t", "3", "-c:v", "libvpx", "-y", clip], check=True)
+split = os.path.join(tmp, "split.png")            # (rc2) red | blue, 400 x 200
+subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=200x200", "-f", "lavfi",
+                "-i", "color=c=blue:s=200x200", "-filter_complex", "hstack,format=rgb24",
+                "-frames:v", "1", "-y", split], check=True)
 srv = None
 try:
     args = ["--host-resolver-rules=MAP one.local 127.0.0.1", "--use-fake-device-for-media-stream",
@@ -115,13 +122,21 @@ try:
         check(not sec and "secure context" in msg and "--serve" in msg and dis == [True, True],
               "plain http: the page says screen share/camera need a secure context, points at "
               "'whmcast.py --serve', and disables both buttons")
+        # (rc2) a source is picked first and previewed; Start sends
         n0 = fp.stats()["frames"]
         pg.set_input_files("#bf", clip)
+        pg.wait_for_selector("#go:enabled", timeout=5000)
+        time.sleep(0.8)
+        check(fp.stats()["frames"] == n0 and txt(pg, "#go") == "Start casting",
+              "(rc2) a file is previewed, not sent, until Start: %d frames before it" %
+              (fp.stats()["frames"] - n0))
+        pg.click("#go")
         time.sleep(1.5)
         er = txt(pg, "#er")
-        check(fp.stats()["frames"] == n0 and "REFUSED HTTP 401" in er and "token" in er,
-              "no token: every frame is refused, and the page says so and where to get it: %r" % er[:90])
-        pg.click("#bx")
+        check(fp.stats()["frames"] == n0 and "REFUSED HTTP 401" in er and "token" in er and
+              txt(pg, "#go") == "Start casting",
+              "no token: the frame is refused, the cast stops, and the page says so and where "
+              "to get one: %r" % er[:90])
         pg.goto("http://one.local:%d/live#t=%s" % (fp.port, fp.token))
         tv = pg.evaluate("document.getElementById('it').value")
         url = pg.evaluate("location.href")
@@ -132,24 +147,104 @@ try:
         check(tv == fp.token, "the token survives a reload (localStorage)")
         n0 = fp.stats()["frames"]
         pg.set_input_files("#bf", clip)
+        pg.wait_for_selector("#go:enabled", timeout=5000)
+        pg.click("#go")
         time.sleep(2.5)
         st = txt(pg, "#st")
         n1 = fp.stats()
-        check(n1["frames"] - n0 >= 10 and n1["ok"] == n1["frames"] and st.startswith("live:"),
+        check(n1["frames"] - n0 >= 10 and n1["ok"] == n1["frames"] and st.startswith("casting:"),
               "with the token the video-file path works there: %d frames, all valid RLE (%r)" %
               (n1["frames"] - n0, st[:60]))
-        pg.evaluate("document.getElementById('ifps').value=100")
-        time.sleep(0.5)
+        check(fp.last and fp.last[:2] == (192, 64), "(rc2) the default frame is the strip of "
+              "three: %s" % (fp.last[:2] if fp.last else None,))
+        pg.click("#go")
+        time.sleep(0.4)
+        n1 = fp.stats()["frames"]
+        time.sleep(1.0)
+        n2 = fp.stats()["frames"]
+        check(n2 == n1 and txt(pg, "#go") == "Start casting" and "stopped" in txt(pg, "#st"),
+              "(rc2) Stop: no frame after it (%d in 1 s), the button says Start casting" % (n2 - n1))
+        pg.click("#go")
+        time.sleep(1.0)
+        check(fp.stats()["frames"] - n2 >= 5 and txt(pg, "#go") == "Stop casting",
+              "(rc2) Start again: the frames go again (%d in 1 s) - no new pick of the file" %
+              (fp.stats()["frames"] - n2))
+        pg.fill("#ifps", "100")
+        pg.dispatch_event("#ifps", "change")
+        time.sleep(0.3)
         fps = pg.evaluate("document.getElementById('ifps').value")
         check(fps == "30", "the fps box is clamped to 30 (typed 100, now %s)" % fps)
         k = len(fp.frames)
         fp.refuse = {k + 2: (413, "frame 99999 B > w*h*4 = 32768 B")}
         time.sleep(0.6)
         er = txt(pg, "#er")
-        check("REFUSED HTTP 413" in er and "32768" in er,
-              "a refusal shows on the page, and stays, with its status and reason: %r" % er[:80])
+        check("REFUSED HTTP 413" in er and "32768" in er and txt(pg, "#go") == "Start casting",
+              "a refusal shows on the page, and stays, with its status and reason; a 413 stops "
+              "the cast: %r" % er[:80])
         fp.refuse = {}
-        pg.click("#bx")
+        # ---- C (rc2): the crop and zoom - an image, red on the left half,
+        # blue on the right (400 x 200); the frames the panel gets
+        pg.set_input_files("#bf", split)
+        pg.wait_for_selector("#go:enabled", timeout=5000)
+        pg.select_option("#pre", "64")
+        time.sleep(0.3)
+        pg.click("#bfill")
+        pg.click("#go")
+
+        def px(x, y):
+            time.sleep(0.6)
+            if not fp.last:
+                return None
+            w, h, b = fp.last
+            i = (y * w + x) * 3
+            return tuple(b[i:i + 3])
+
+        def near(p, q):                 # ffmpeg's red is 253, its blue 254
+            return p is not None and all(abs(u - v) <= 4 for u, v in zip(p, q))
+
+        red, blue, blk = (255, 0, 0), (0, 0, 255), (0, 0, 0)
+        a, c = px(8, 32), px(56, 32)
+        check(fp.last[:2] == (64, 64) and near(a, red) and near(c, blue),
+              "(rc2) 1 panel, Fill: the middle square of the picture - red left, blue right "
+              "(%s, %s, %s)" % (fp.last[:2], a, c))
+        pg.locator("#pv").scroll_into_view_if_needed()
+        bb = pg.evaluate("(()=>{const r=document.getElementById('pv').getBoundingClientRect();"
+                         "return [r.left,r.top,r.width,r.height]})()")
+        cxp, cyp = bb[0] + bb[2] / 2, bb[1] + bb[3] / 2
+        pg.mouse.move(cxp, cyp)
+        pg.mouse.down()
+        pg.mouse.move(bb[0] + 2, cyp, steps=6)
+        pg.mouse.up()
+        c = px(56, 32)
+        check(near(c, red), "(rc2) the box dragged left: the left square, all red (%s; %s)" %
+              (c, txt(pg, "#cr")))
+        pg.click("#bfit")
+        a, b2, c = px(32, 4), px(16, 32), px(48, 32)
+        check(near(a, blk) and near(b2, red) and near(c, blue),
+              "(rc2) Fit: the whole picture, black above and below (%s, %s, %s)" % (a, b2, c))
+        cr0 = txt(pg, "#cr")
+        pg.locator("#pv").scroll_into_view_if_needed()
+        pg.mouse.move(cxp, cyp)
+        pg.mouse.wheel(0, -600)
+        time.sleep(0.3)
+        cr1 = txt(pg, "#cr")
+        w0 = int(re.search(r"box (\d+)", cr0).group(1)) if "box" in cr0 else 0
+        w1 = int(re.search(r"box (\d+)", cr1).group(1)) if "box" in cr1 else 0
+        check(0 < w1 < w0, "(rc2) the wheel zooms in: the box %d px wide, then %d" % (w0, w1))
+        pg.select_option("#pre", "192")
+        time.sleep(0.2)
+        pg.click("#bfill")
+        a, c = px(40, 32), px(150, 32)
+        check(fp.last[:2] == (192, 64) and near(a, red) and near(c, blue),
+              "(rc2) 3 panels, Fill: the picture's full width across the strip - red on the left "
+              "half, blue on the right (%s, %s, %s)" % (fp.last[:2], a, c))
+        pg.evaluate("document.getElementById('z').value=1000;"
+                    "document.getElementById('z').dispatchEvent(new Event('input'))")
+        cr2 = txt(pg, "#cr")
+        w2 = int(re.search(r"box (\d+)", cr2).group(1)) if "box" in cr2 else 0
+        check(w2 == 50, "(rc2) the zoom slider's end: 8 times in - the box 400/8 = 50 px wide "
+              "(%r)" % cr2)
+        pg.click("#go")
         pg.close()
         check(not errs, "no page errors (%s)" % errs[:2])
         # ---- W (rc7): the /walk page carries the write token - a fresh
@@ -217,16 +312,19 @@ try:
         check(sec and dis == [False, False], "via --serve: http://localhost is a secure context, "
               "both buttons live")
         for btn, what in (("#bc", "camera (fake device)"), ("#bs", "share screen")):
-            n0 = fp.stats()["frames"]
             pg.click(btn)
+            pg.wait_for_selector("#go:enabled", timeout=5000)
+            time.sleep(0.5)
+            n0 = fp.stats()["frames"]
+            pg.click("#go")
             time.sleep(2.5)
             st = txt(pg, "#st")
             n1 = fp.stats()
             new = n1["frames"] - n0
-            check(new >= 10 and n1["ok"] == n1["frames"] and st.startswith("live:"),
+            check(new >= 10 and n1["ok"] == n1["frames"] and st.startswith("casting:"),
                   "%s reaches the encoder and, forwarded, the panel: %d frames, all valid (%r)" %
                   (what, new, st[:50]))
-            pg.click("#bx")
+            pg.click("#go")                 # (rc2) Stop casting
             time.sleep(0.3)
         check(not errs, "no page errors (%s)" % errs[:2])
         # ---- 3: only its own page may push frames through it (review #14):

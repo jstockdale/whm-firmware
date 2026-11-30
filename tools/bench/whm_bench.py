@@ -44,7 +44,7 @@ Everything goes to an output folder: the consoles' logs (One's and each
 Exit 0: no FAIL; 1: a FAIL; 2: a dependency, the port or the setup.
 """
 # ==================== EDIT IF NEEDED ====================
-VERSION = "0.76.0-rc1"            # what every panel should run
+VERSION = "0.76.0-rc2"            # what every panel should run
 PANELS = ["One", "Two", "Three"]  # the fleet; the FIRST is the anchor, on USB
 ONE_HOST = "one.local"            # the anchor's address (mDNS name or IP)
 ONE_MAC = "9C:CC:01:FB:84:B8"     # finds the anchor's USB port (/dev/serial/by-id)
@@ -1428,6 +1428,16 @@ class Bench:
             r = RESULT.search(t)
             if r and r.group("line") == "walk speed 1.5":
                 said[r.group("name")] = "slewing to 1.50x" in r.group("out")
+        # (0.76.0-rc2) a member's answer is one unicast datagram and may be
+        # lost (the model loses one in 20 - the rc2 gates caught E13 failing
+        # so): that member is asked again, alone - the same speed, said again
+        for p in self.members:
+            for _ in range(2):
+                if p in said:
+                    break
+                r = self.fleet("@%s walk speed 1.5" % p, timeout=5.0)
+                if p in r:
+                    said[p] = "slewing to 1.50x" in r[p]
         R.check(len(said) == len(PANELS) and all(said.values()), "E13",
                 "'fleet walk speed 1.5': every panel says 'slewing to 1.50x' (%s)" % said)
         R.look("E08", "faster, on every panel, in step")
@@ -1693,8 +1703,8 @@ class Bench:
                 {p: (fb[p]["shows"] if fb.get(p) else "no answer") for p in PANELS})
         R.look("J02", "her scenarios: one fire per scenario, brightest first, across the strip")
         ms = {p: fb[p]["ms"] for p in PANELS if fb.get(p)}
-        R.check(ms and max(ms.values()) < 8.0, "J03", "drawing a frame, ms (each panel's "
-                "average): %s - under 8 of the 16.7 a frame has" % ms, warn_only=True)
+        R.check(ms and max(ms.values()) < 10.0, "J03", "drawing a frame, ms (each panel's "
+                "average): %s - under its 10 ms lead (0.76.0-rc2)" % ms, warn_only=True)
         url = self.a.fire_source or src0
         if not url:
             R.skip("J04", "the live fire: One has no source - --fire-source http://<host>:8673 "
@@ -1727,6 +1737,13 @@ class Bench:
         R.check(same and (live == 0 or all(shows[p] == "1/%d" % n for p in PANELS)), "J07",
                 "'fire one': the liveliest torrent across all %d panels (%s)" % (n, shows))
         R.look("J07", "one fire across the strip - the liveliest torrent")
+        # (rc2) where 'fire one' spends a frame, each panel: a setting
+        # starts the window afresh - 5 s more of it first
+        time.sleep(5.0)
+        tm = self.query("fire time", r"^fire time: ")
+        R.info("J07", "where a frame goes in 'fire one' (ms mean/worst): %s" %
+               {p: (re.sub(r"^fire time: ", "", tm[p]) if tm.get(p) else "no answer")
+                for p in PANELS})
         self.one.run("fleet fire rotate 10", settle=1.0)
         R.look("J08", "'fire rotate 10': every 10 s the next live torrent, its name across the "
                "strip at each turn")

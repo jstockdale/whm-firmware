@@ -1,7 +1,10 @@
 # WHM roadmap
 
-Status: 0.76.0-rc1 on the fire-0760 branch - 0.75.0-rc1 (on
-walker-0742-wip; main holds 0.74.1) and the fire. 0.75.0 is 0.74.2's
+Status: 0.76.0-rc2 on the fire-0760 branch - 0.75.0-rc1 (on
+walker-0742-wip; main holds 0.74.1) and the fire. rc2: the fire drawn
+cheaper to the same pixels and 10 ms ahead, `fire time`; the live lane's
+panic on the first casts fixed (it is in 0.75.0-rc1 too, since 0.74.1);
+the /live page rebuilt - Start/Stop, the crop and zoom. 0.75.0 is 0.74.2's
 rc1-rc13 and the work after the rc13 bench (the owner, 2026-11-29: "Lets
 cut 0.75.0 on this next release cycle"); it is cut once 0.75.0-rc1
 benches clean. 0.76.0 is the fire (below); it waits on that bench too.

@@ -6697,7 +6697,21 @@ static int64_t s_fw_stall_up;
    after it: more than this draw-ahead (wk_stamp_at) */
 _Static_assert(WK_INPUT_LEAD_US >= UI_AHEAD_US + 1000,
                "WK_INPUT_LEAD_US must exceed the frame's draw-ahead");
+/* (0.76.0-rc2) THE FIRE'S LEAD: its frame took 9-12 ms on the bench in
+   'fire one' (worst 26), past the walker's 8 ms - a frame that overruns
+   its lead flips late, and each panel late by its own amount. It starts
+   10 ms ahead. The bound: after the flip the splice hold keeps the back
+   buffer UI_SPLICE_HOLD_US, and the next wait must wake ahead of the next
+   line after it (1 ms spare), or a line is skipped */
+#define FIRE_AHEAD_US 10000LL
+#define UI_SPLICE_HOLD_US 5500LL
+_Static_assert(FIRE_AHEAD_US + UI_SPLICE_HOLD_US + 1000 <= FRAME_US,
+               "the fire's lead leaves no room for the splice hold");
+_Static_assert(UI_AHEAD_US + UI_SPLICE_HOLD_US + 1000 <= FRAME_US,
+               "the walker's lead leaves no room for the splice hold");
 static bool s_fw_tsf;              /* the clock the last frame wait used */
+static int64_t s_fw_ahead = UI_AHEAD_US;   /* and its lead (rc2: the fire's
+                                              is longer) */
 static int64_t s_fw_woke;          /* uptime the last frame wait returned */
 static int64_t ui_frame_wait_ex(int div, int64_t ahead)
 {
@@ -6721,11 +6735,13 @@ static int64_t ui_frame_wait_ex(int div, int64_t ahead)
             if (tsf2 != tsf || t2 < t - per) break;    /* clock changed */
             if (t2 >= next + per) {                    /* woke late */
                 s_fw_tsf = tsf;
+                s_fw_ahead = ahead;
                 s_fw_woke = esp_timer_get_time();
                 return (t2 / per) * per;
             }
             if (t2 >= next) {
                 s_fw_tsf = tsf;
+                s_fw_ahead = ahead;
                 s_fw_woke = esp_timer_get_time();
                 return next;
             }
@@ -6746,7 +6762,7 @@ static int64_t ui_frame_wait_div(int div) { return ui_frame_wait_ex(div, 0); }
 static void ui_line_wait(int64_t tf)
 {
     int64_t now0 = esp_timer_get_time();
-    int64_t give_up = now0 + UI_AHEAD_US + 2000;
+    int64_t give_up = now0 + s_fw_ahead + 2000;
     int64_t dr = now0 - s_fw_woke;            /* the draw: wake to here */
     if (dr > (int64_t)s_ln_draw_max) s_ln_draw_max = (uint32_t)dr;
     wp_end(dr > 0 ? (uint32_t)dr : 0u, now0);    /* the frame's budget */
@@ -6754,7 +6770,7 @@ static void ui_line_wait(int64_t tf)
            for its line on the clock the frame wait used */
         int64_t now = s_fw_tsf ? whm_wifi_tsf_now() : esp_timer_get_time();
         int64_t left = tf - now;
-        if (now > 0 && left > 0 && left <= UI_AHEAD_US + 1000)
+        if (now > 0 && left > 0 && left <= s_fw_ahead + 1000)
             ui_nap_until(esp_timer_get_time() + left, UI_NAP_SPIN_US);
     }
     for (;;) {
@@ -6772,7 +6788,7 @@ static void ui_line_wait(int64_t tf)
             }
             return;
         }
-        if (left > UI_AHEAD_US + 1000) { s_ln_lost++; return; }  /* jumped */
+        if (left > s_fw_ahead + 1000) { s_ln_lost++; return; }  /* jumped */
         if (esp_timer_get_time() > give_up) { s_ln_lost++; return; }
         esp_rom_delay_us(left > 200 ? 200u : (uint32_t)left);
     }
@@ -7382,8 +7398,8 @@ static void ui_present_ex(int64_t t, bool at_line)
        timed by the hold's end, so it naps all of it and the loop
        only proves the 5.5 ms. */
     {
-        int64_t rel = esp_timer_get_time() + 5500;   /* 1 refresh
-                                                        + margin */
+        int64_t rel = esp_timer_get_time() + UI_SPLICE_HOLD_US;   /* 1 refresh
+                                                                     + margin */
         ui_nap_until(rel, 0);   /* all of it (#7): a long hold is
                                    harmless, the loop makes it >= 5.5 ms */
         while (esp_timer_get_time() < rel)
@@ -9282,8 +9298,8 @@ void whm_ui_task(void *arg)
             if (p == P_FIRE) {
                 /* (0.76.0) as the walker: drawn AHEAD of its line on the
                    fleet clock, flipped AT it - every panel the same line,
-                   one fire across the strip */
-                int64_t tf = ui_frame_wait_ex(1, UI_AHEAD_US);
+                   one fire across the strip (rc2: 10 ms ahead) */
+                int64_t tf = ui_frame_wait_ex(1, FIRE_AHEAD_US);
                 uint8_t fi, fn;
                 uint16_t fs;
                 whm_ui_wander_get(&fi, &fn, &fs);

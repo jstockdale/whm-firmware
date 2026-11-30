@@ -279,11 +279,18 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
 4. The panel's page, plain http. Open `http://$ONE/live` in a desktop
    browser. PASS: the orange line says screen share and camera need a
    secure context and names `whmcast.py --serve`; both buttons are
-   greyed. Cast a video file with the token field empty: the red line
-   shows `HTTP 401` and says where the token comes from. Open
+   greyed. Pick a video file: it is previewed, nothing is sent. Start
+   casting with the token field empty: the red line shows `HTTP 401`,
+   says where the token comes from, and the cast stops. Open
    `http://$ONE/live#t=<token>`: the field fills, the address bar drops
-   the `#t=`, and the video-file button casts to both panels; a reload
-   keeps the token.
+   the `#t=`, and Start casting sends to every panel; a reload keeps the
+   token. (0.76.0-rc2) Stop, then Start again: the panels go back to
+   their screens 3 s after Stop and come back on Start. The crop: drag
+   the box, size it by its corner, zoom with the wheel or slider, press
+   Fill, Fit, Center; the panels show what "What the panels show"
+   shows, the dashed lines in the box at their edges. Choose 2 panels,
+   then 3: the frame follows. No panel resets (`fleet status brief`:
+   no `rst=PANIC`) - 0.76.0-rc1 panicked One and Three within 20 s.
 5. Screen share and camera. On the laptop:
 
        python3 tools/whmcast.py --host "$ONE" --serve "$PORT"

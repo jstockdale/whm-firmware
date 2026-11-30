@@ -338,7 +338,12 @@ static void poll_start(void)
     if (!s_mx) return;
     xSemaphoreTake(s_mx, portMAX_DELAY);
     if (s_src[0] && !s_poll_task) {
+        /* (rc2) a new start keeps the numbering: the panels' rings hold
+           the last run's snapshots, and their numbers must not go back
+           (the bench read 'seq=20-8' after a 'fire source') */
+        uint32_t sq = s_srcst.last.seq ? s_srcst.last.seq : s_srcst.seq0;
         memset(&s_srcst, 0, sizeof(s_srcst));
+        s_srcst.seq0 = sq;
         s_rows_n = 0;
         s_ok_us = 0;
         s_base_us = esp_timer_get_time();
@@ -356,6 +361,7 @@ static void poll_start(void)
 
 void whm_fire_init(void)
 {
+    fire_core_clock(esp_timer_get_time);     /* (rc2) 'fire time' */
     if (!s_mx) s_mx = xSemaphoreCreateMutex();
     cfg_load();
     poll_start();
@@ -371,6 +377,15 @@ static int64_t s_demo_sec = -1;
 static int s_demo_was = -3;
 static uint32_t s_us_last, s_us_max, s_us_n;
 static uint64_t s_us_sum;
+/* (rc2) where it goes, over the same window: fire_core's stages, then the
+   copy to the glass (the planes) and the rest (the ring, the layout) */
+#define ST_COPY FIRE_ST_N
+#define ST_REST (FIRE_ST_N + 1)
+#define ST_N (FIRE_ST_N + 2)
+static uint64_t s_st_sum[ST_N];
+static uint32_t s_st_max[ST_N];
+static volatile bool s_us_new;   /* a setting changed: a new window (so each
+                                    view's 'fire time' is its own) */
 static bool s_stale_now;
 static fire_region_t s_shown;
 static int64_t s_shown_t;
@@ -422,6 +437,7 @@ void whm_fire_frame(int64_t t, bool fleet_clock, uint8_t idx, uint8_t n)
     fire_render(&c, r, t, gfx_glyph, s_px, false);
     fire_layout(&c, fire_snap_at(r, t), t, &s_shown);
     s_shown_t = t;
+    int64_t t1 = esp_timer_get_time();
     whm_display_direct();             /* this frame's draw buffer */
     const uint8_t *p = s_px;
     for (int y = 0; y < FIRE_H; y++) {
@@ -432,15 +448,32 @@ void whm_fire_frame(int64_t t, bool fleet_clock, uint8_t idx, uint8_t n)
                 whm_display_set_pixel((uint16_t)x, (uint16_t)y, p[0], p[1], p[2]);
         }
     }
-    uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    int64_t t2 = esp_timer_get_time();
+    uint32_t us = (uint32_t)(t2 - t0);
+    uint32_t st[ST_N];
+    fire_core_stages(st);
+    st[ST_COPY] = (uint32_t)(t2 - t1);
+    uint32_t in = st[ST_COPY];
+    for (int k = 0; k < FIRE_ST_N; k++) in += st[k];
+    st[ST_REST] = us > in ? us - in : 0;
+    if (s_us_new) {
+        s_us_new = false;
+        s_us_n = 0;
+    }
+    if (s_us_n == 0) {                /* a new window */
+        s_us_sum = 0;
+        s_us_max = 0;
+        memset(s_st_sum, 0, sizeof(s_st_sum));
+        memset(s_st_max, 0, sizeof(s_st_max));
+    }
     s_us_last = us;
     if (us > s_us_max) s_us_max = us;
     s_us_sum += us;
-    if (++s_us_n >= 600) {            /* a window of 10 s */
-        s_us_n = 0;
-        s_us_sum = 0;
-        s_us_max = us;
+    for (int k = 0; k < ST_N; k++) {
+        s_st_sum[k] += st[k];
+        if (st[k] > s_st_max[k]) s_st_max[k] = st[k];
     }
+    if (++s_us_n >= 600) s_us_n = 0;  /* a window of 10 s */
 }
 
 /* ===================================================================== */
@@ -519,6 +552,8 @@ static void say_brief(void)
            s_us_n ? (double)s_us_sum / (double)s_us_n / 1000.0 : 0.0);
 }
 
+static void say_time(void);
+
 static void say_status(void)
 {
     say_mode();
@@ -563,16 +598,41 @@ static void say_status(void)
                    (unsigned)s_shown.tor + 1, s_shown.panels,
                    s_shown.panels == 1 ? "" : "s");
     }
+    if (s_us_n) say_time();
     if (s_us_n)
         printf("fire: drawing %.2f ms a frame (last %.2f, worst %.2f of the last %u)\n",
                (double)s_us_sum / (double)s_us_n / 1000.0, (double)s_us_last / 1000.0,
                (double)s_us_max / 1000.0, (unsigned)s_us_n);
 }
 
+/* (rc2) 'fire time': where a frame's time goes, in one line (the last
+   line is what a fleet line brings back - 'fleet fire time', 159
+   characters at most: this one is under 150 unless two stages take 10 ms
+   or more): over the window's n frames, all of it and each stage, mean /
+   worst in ms (each its own worst, not one frame's) */
+static void say_time(void)
+{
+    static const char *const k_nm[ST_N] = { "body", "flames", "sparks", "coals",
+                                            "smoke", "name", "copy", "rest" };
+    if (!s_us_n) {
+        printf("fire time: no frame drawn in this window ('pattern fire' draws them)\n");
+        return;
+    }
+    char b[200];
+    int o = snprintf(b, sizeof(b), "fire time: n=%u ms all %.1f/%.1f",
+                     (unsigned)s_us_n, (double)s_us_sum / s_us_n / 1000.0,
+                     (double)s_us_max / 1000.0);
+    for (int k = 0; k < ST_N && o > 0 && o < (int)sizeof(b); k++)
+        o += snprintf(b + o, sizeof(b) - (size_t)o, " %s %.1f/%.1f", k_nm[k],
+                      (double)s_st_sum[k] / s_us_n / 1000.0, (double)s_st_max[k] / 1000.0);
+    printf("%s\n", b);
+}
+
 static void say_help(void)
 {
     printf("fire                       what it shows, where from\n"
            "fire brief                 the same in one line (for the bench)\n"
+           "fire time                  where a frame's time goes: each stage, ms mean/worst\n"
            "fire settings              the settings in one line\n"
            "fire one | each            one fire (the liveliest torrent) | one per live torrent\n"
            "fire rotate <5-3600>|off   step through the live torrents (each: pages)\n"
@@ -626,6 +686,7 @@ int whm_fire_cmd(int argc, char **argv)
     uint8_t b;
     if (!strcmp(v, "help")) { say_help(); return 0; }
     if (!strcmp(v, "brief")) { say_brief(); return 0; }
+    if (!strcmp(v, "time")) { say_time(); return 0; }
     if (!strcmp(v, "settings")) { say_mode(); return 0; }
     if (!strcmp(v, "one") || !strcmp(v, "each")) {
         s_cfg.mode = !strcmp(v, "each") ? FIRE_EACH : FIRE_ONE;
@@ -683,6 +744,7 @@ int whm_fire_cmd(int argc, char **argv)
         printf("fire: no '%s' - 'fire help'\n", v);
         return 1;
     }
+    s_us_new = true;
     say_mode();
     return 0;
 }

@@ -68,6 +68,7 @@ link's usual best, for example `fire maxrate 40`.
 | `fire source <url>` / `off` | this panel asks her server (plain `http://` only; no credentials, queries or fragments in the URL) |
 | `fire maxrate <MB/s>` | the full-blaze rate (the source's: it is in the numbers it sends) |
 | `fire` / `fire status` | what this panel shows and where from; `fire brief` and `fire settings` say it in one line each (the bench reads them over the fleet) |
+| `fire time` | where a frame's time goes on this panel, in ms (mean/worst over the last 10 s, a setting starting it afresh): all of it, then the body, flames, sparks, coals, smoke, name, the copy to the glass and the rest. `fleet fire time` brings every panel's line back |
 
 `fleet fire <...>` sets every panel. Every setting is saved.
 
@@ -111,7 +112,10 @@ for 20 s.
 
 ## The source and the fleet
 
-One panel asks the server: the panel given `fire source`. If several have a source, the
+One panel asks the server: the panel given `fire source`. Its snapshots
+are numbered; a source turned off and on again goes on from its last
+number (0.76.0-rc2), so a panel's ring never sees the numbers go back. A
+reboot starts them at 1. If several have a source, the
 lowest-named of those heard in the last 12 s asks, and the rest follow it. Once a second,
 at the second's 100 ms on the fleet clock, it:
 
@@ -143,7 +147,8 @@ function of the fleet-clock line, its settings and those snapshots:
 - its own sine, exp and log, using `+ - * /` only;
 - no float contraction;
 - no state carried from frame to frame;
-- sparks and smoke computed from their spawn time.
+- sparks and smoke computed from their spawn time (0.76.0-rc2: each slot's
+  spawn worked out once and kept, the same numbers - see "The cost").
 
 So two panels holding the same snapshots draw the same pixels, and one fire across the
 strip is each panel drawing its own 64 columns of it. A panel that joins late draws what
@@ -155,6 +160,23 @@ daemon. The source therefore waits 7 s for an answer and never sends snapshots m
 8.1 s apart. A source counts as polling for 12 s after it is last heard, and the fire
 goes to embers after 20 s with no answer. Asserted at compile time: 12 > 8.1 + 3, and
 20 > 12 + 5.
+
+## The cost
+
+A panel draws its fire 10 ms ahead of the line it shows on (0.76.0-rc2;
+the walker draws 8 ms ahead). The fleet clock and the splice hold after
+each flip set the bound: 10 + 5.5 + 1 ms spare must fit in a 16.7 ms
+frame, and that is asserted at compile time. A frame that takes longer
+flips late. On 0.76.0-rc1, `fire one` took 9-12 ms a frame on the panels
+(worst 26), so rc2 made the frame cheaper without changing a pixel:
+- the furnace body is drawn once and copied;
+- each spark's and smoke puff's spawn is worked out once per slot, not
+  every frame;
+- floor and ceil run without libm.
+On this computer that is 54-58% fewer instructions a frame.
+`tools/fire/golden.c` draws 0.76.0-rc1's own `fire_core.c` against this
+one, frame for frame, and the gates run it: not a byte apart. `fire time`
+says where the panel's time goes.
 
 ## Where it differs from her page
 
@@ -193,7 +215,7 @@ goes to embers after 20 s with no answer. Asserted at compile time: 12 > 8.1 + 3
 | `main/fire_core.c`, `.h` | the model and the picture, pure (no ESP-IDF, no clock, no allocation): her model ported, the layouts, the snapshot from the server's rows, the JSON reader (no allocation, depth ≤ 16), her demo scenarios |
 | `main/fire.c`, `.h` | the panel around it: the pattern's frame (drawn ahead of its line on the display task), the poller task, the ring, the beacon, the console verb |
 | `main/sync.c` | type 34 at the door: sealed, size-exact, never from this panel's own name |
-| `tools/fire/` | the harness (`fire_host.c`: render, seams, same, join, memo, fidelity, parse), the parser fuzzer (`fuzz_parse.c`, ASan + UBSan), the stand-in Transmission and the server's tests, her files for the tests (`naomi/`), and three live series from a real Transmission (`series/`: names replaced, sizes rounded) |
+| `tools/fire/` | the harness (`fire_host.c`: render, seams, same, join, memo, fidelity, parse), `golden.c` (rc1's picture against this one's, frame for frame), the parser fuzzer (`fuzz_parse.c`, ASan + UBSan), the stand-in Transmission and the server's tests, her files for the tests (`naomi/`), and three live series from a real Transmission (`series/`: names replaced, sizes rounded) |
 | `tools/vfleet/vfleet.py fire` | three virtual panels running the release, her server over the stand-in Transmission: the end-to-end run |
 
 The release gates' fire block (`tools/gates/release_gates.sh`, 0.76.0) runs all of it.

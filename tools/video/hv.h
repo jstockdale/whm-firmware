@@ -24,6 +24,7 @@ int64_t hv_uptime(int u);
 int64_t hv_wall_us(int u);
 void    hv_sleep(int u, int64_t us);      /* the running task waits */
 void    hv_crit(int u, int d);
+void    hv_may_block(const char *what);  /* (rc2) dies inside a critical section */
 void   *hv_spawn(int u, const char *name, void (*fn)(void *), void *arg);
 void   *hv_cur_task(void);
 void    hv_notify(void *task);            /* (rc7) xTaskNotifyGive */

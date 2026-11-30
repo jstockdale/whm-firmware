@@ -133,8 +133,13 @@ static float clampf(float v, float lo, float hi)
 {
     return v < lo ? lo : v > hi ? hi : v;
 }
-static int floori(float v) { return (int)floorf(v); }
-static int jsround(float v) { return (int)floorf(v + 0.5f); }  /* Math.round */
+/* (0.76.0-rc2) floor and ceil without libm: the same ints as (int)floorf
+   and (int)ceilf for every float an int holds (truncate, then step
+   toward the floor or the ceiling); a libm call on the panel otherwise -
+   three of them in every blended pixel */
+static int floori(float v) { int i = (int)v; return (float)i > v ? i - 1 : i; }
+static int ceili(float v) { int i = (int)v; return (float)i < v ? i + 1 : i; }
+static int jsround(float v) { return floori(v + 0.5f); }       /* Math.round */
 
 uint16_t fire_q16(float v)
 {
@@ -525,10 +530,41 @@ static rgb_t body_px(const geo_t *g, int x, int y)
     if (!in_rr(x, y, g->cx0, g->cy0, g->cw, g->ch, 1)) return k_stone_dark;
     return k_chamber;
 }
+#ifndef FIRE_REF
+/* (0.76.0-rc2) THE BODY, ONCE: it depends on the region's width, the
+   frame and the columns the window takes of it - drawn into this tile when
+   one of those changes, copied every frame after (a panel's 4,096 pixels
+   were each worked out every frame: a fifth of a frame's work) */
+FIRE_BSS static uint8_t s_body[FIRE_H][FIRE_W * 3];
+static struct { int rw, off, n; bool frame, ok; } s_body_k;
+#endif
 static void draw_body(const geo_t *g, const win_t *w)
 {
     int a = g->rx0 > w->x0 ? g->rx0 : w->x0;
     int b = g->rx0 + g->rw < w->x0 + w->w ? g->rx0 + g->rw : w->x0 + w->w;
+#ifndef FIRE_REF
+    if (b > a && b - a <= FIRE_W) {
+        int off = a - g->rx0, n = b - a;
+        if (!s_body_k.ok || s_body_k.rw != g->rw || s_body_k.frame != g->frame ||
+            s_body_k.off != off || s_body_k.n != n) {
+            for (int y = 0; y < FIRE_H; y++)
+                for (int i = 0; i < n; i++) {
+                    rgb_t c = body_px(g, off + i, y);
+                    s_body[y][i * 3] = c.r;
+                    s_body[y][i * 3 + 1] = c.g;
+                    s_body[y][i * 3 + 2] = c.b;
+                }
+            s_body_k.rw = g->rw;
+            s_body_k.frame = g->frame;
+            s_body_k.off = off;
+            s_body_k.n = n;
+            s_body_k.ok = true;
+        }
+        for (int y = 0; y < FIRE_H; y++)
+            memcpy(w->buf + y * w->stride + (a - w->x0) * 3, s_body[y], (size_t)n * 3);
+        return;
+    }
+#endif
     for (int gx = a; gx < b; gx++) {
         int x = gx - g->rx0;
         for (int y = 0; y < FIRE_H; y++) px_set(w, gx, y, body_px(g, x, y));
@@ -729,6 +765,7 @@ typedef struct {                 /* the snapshots, for a spawn slot */
     uint32_t id;
 } hist_t;
 
+#ifdef FIRE_REF  /* rc1's path: every particle's spawn every frame */
 /* the torrent's record in the snapshot in effect at tau (NULL: none) */
 static const fire_tor_t *hist_rec(const hist_t *h, int64_t tau,
                                   const fire_snap_t **sp)
@@ -805,7 +842,7 @@ static void draw_sparks(const geo_t *g, const win_t *w, const hist_t *hi,
         uint32_t sl = (uint32_t)j;
         if (u01(hs(hseed, sl, 0xFFFFu, 0)) < fr) n++;
         float a = (float)(t - tau) * ((float)SLOT_HZ * 1e-6f) + 1.0f;
-        int lo = (int)ceilf(f.center - f.half), hi2 = (int)floorf(f.center + f.half);
+        int lo = ceili(f.center - f.half), hi2 = floori(f.center + f.half);
         if (lo < 0) lo = 0;
         if (hi2 > g->fw - 1) hi2 = g->fw - 1;
         if (hi2 < lo) continue;
@@ -906,7 +943,7 @@ static void draw_smoke(const geo_t *g, const win_t *w, const hist_t *hi,
             float al = life * 0.3f;
             if (al > 0.26f) al = 0.26f;
             int px0 = g->rx0 + g->fx0 + floori(x);
-            int py0 = g->base - (int)ceilf(y);       /* the square's top row */
+            int py0 = g->base - ceili(y);            /* the square's top row */
             for (int dy = 0; dy < side; dy++) {
                 int py = py0 + dy;
                 if (py < g->cy0 || py >= g->cy0 + g->ch) continue;
@@ -919,6 +956,293 @@ static void draw_smoke(const geo_t *g, const win_t *w, const hist_t *hi,
         }
     }
 }
+
+#else  /* the panels' path */
+
+/* THE SPAWN, ONCE A SLOT (0.76.0-rc2; the owner: "try to cut the expensive
+   parts but remain identical on the draw"). A particle is a pure function
+   of its spawn slot and the snapshot in effect then; only its age moves
+   from frame to frame. rc1 worked every live particle's spawn out again
+   every frame - each slot ~2.5 times a second for its 100 (sparks) or 250
+   (smoke) slots: the hashes, and for a spark the lit-column search with
+   its sines. Now a slot's spawn is worked out once and kept under a key of
+   everything it reads - the slot, the snapshot's time and record, the
+   seeds, the furnace's size - and a frame only ages it, in the same float
+   operations as rc1: the same pixels (tools/fire/golden.c draws rc1's own
+   fire_core.c against this one, frame for frame; the gates run it). */
+
+/* the snapshots in effect at rising taus: the walk a slot loop takes
+   through the ring - fire_snap_at's answer (the last held at or before
+   tau, else the oldest), without its search from the newest each time */
+static const fire_tor_t *hist_walk(const hist_t *h, int64_t tau, int *k,
+                                   const fire_snap_t **sp)
+{
+    const fire_ring_t *r = h->ring;
+    *sp = NULL;
+    if (!r || r->n <= 0) return NULL;
+    while (*k + 1 < r->n && r->s[*k + 1].t <= tau) (*k)++;
+    const fire_snap_t *s = *k >= 0 ? &r->s[*k] : &r->s[0];
+    *sp = s;
+    if (s->fl & FIRE_SF_STALE) return NULL;
+    for (int i = 0; i < s->n && i < FIRE_MAX_TOR; i++)
+        if (s->tor[i].id == h->id) return &s->tor[i];
+    return NULL;
+}
+
+#define SPK_MAX 16               /* a slot's sparks: 2.4 x 430 / 72 < 15 at
+                                    8 panels (vigor, heat <= 1) */
+typedef struct {
+    float rows, vx0, vy0, decay, hue;
+    uint32_t wp;
+    int16_t cx;
+    uint8_t big;
+} spk_t;
+typedef struct {
+    int64_t j, sn_t;             /* the key: the slot, the snapshot's t, */
+    fire_tor_t rec;              /* its record of the torrent, */
+    uint32_t seed, hseed;        /* the seeds, */
+    int32_t fw, fh;              /* the furnace */
+    float peak;                  /* the ratchet at the slot */
+    uint8_t ok, n;
+    spk_t p[SPK_MAX];
+} spk_slot_t;
+#define SPK_SLOTS (SPARK_LIFE + 1)
+FIRE_BSS static spk_slot_t s_spk[SPK_SLOTS];
+
+static void spk_fill(spk_slot_t *e, const geo_t *g, const fire_snap_t *sn,
+                     const fire_tor_t *tr, int64_t j, uint32_t seed, uint32_t hseed)
+{
+    int64_t tau = slot_t(j);
+    e->ok = 1;
+    e->j = j;
+    e->sn_t = sn->t;
+    e->rec = *tr;
+    e->seed = seed;
+    e->hseed = hseed;
+    e->fw = g->fw;
+    e->fh = g->fh;
+    e->n = 0;
+    fire_ts_t s;
+    int64_t ee = tau - sn->t;
+    if (ee < 0) ee = 0;
+    float u = ee >= EASE_US ? 1.0f : (float)ee / (float)EASE_US;
+    float sm = smooth01(u);
+    s.frac = lerp_q(tr->frac0, tr->frac, sm);
+    s.vigor = lerp_q(tr->vigor0, tr->vigor, sm);
+    s.heat = lerp_q(tr->heat0, tr->heat, sm);
+    s.done = (tr->fl & FIRE_TF_DONE) != 0;
+    s.up = tr->up;
+    s.phase = phase_at(tr, ee);
+    /* the ratchet: on from the slot before when it is kept for the same
+       snapshot - peak_at's own steps - within peak_at's 20 s cap; else
+       peak_at (the same float either way) */
+    const spk_slot_t *pv = &s_spk[(j + SPK_SLOTS - 1) % SPK_SLOTS];
+    if (j >= 1 && pv->ok && pv->j == j - 1 && pv->sn_t == sn->t &&
+        !memcmp(&pv->rec, tr, sizeof(*tr)) && j - slot_of(sn->t) <= 20 * SLOT_HZ) {
+        float pk = pv->peak;
+        if (!s.done && j > slot_of(sn->t)) {
+            float v = vigor_at(tr, tau - sn->t);
+            float nx = pk + (v - pk) * 0.03f;
+            if (nx > pk) pk = nx;
+        }
+        e->peak = pk;
+    } else {
+        e->peak = peak_at(tr, sn->t, tau);
+    }
+    s.peak = e->peak;
+    if (s.done) return;
+    fstate_t f;
+    fstate_make(&f, g, &s, seed);
+    if (f.vigor <= 0.0f) return;
+    float scale = (float)g->fw / REF_COLS;
+    float rate = f.vigor * (0.4f + 0.6f * f.heat) * 2.4f * scale;
+    int n = floori(rate);
+    float fr = rate - (float)n;
+    uint32_t sl = (uint32_t)j;
+    if (u01(hs(hseed, sl, 0xFFFFu, 0)) < fr) n++;
+    int lo = ceili(f.center - f.half), hi2 = floori(f.center + f.half);
+    if (lo < 0) lo = 0;
+    if (hi2 > g->fw - 1) hi2 = g->fw - 1;
+    if (hi2 < lo) return;
+    uint32_t span = (uint32_t)(hi2 - lo + 1);
+    for (int i = 0; i < n && e->n < SPK_MAX; i++) {
+        /* a lit column (her litCols: rows > 0.6), by rejection */
+        int cx = -1;
+        float rows = 0.0f;
+        for (uint32_t k = 0; k < 4; k++) {
+            int x = lo + (int)hidx(hs(hseed, sl, (uint32_t)i, 10 + k), span);
+            float r = col_rows(&f, x);
+            if (r > 0.6f) { cx = x; rows = r; break; }
+        }
+        if (cx < 0) continue;
+        spk_t *p = &e->p[e->n++];
+        p->cx = (int16_t)cx;
+        p->rows = rows;
+        p->vx0 = (u01(hs(hseed, sl, (uint32_t)i, 1)) - 0.5f) * 0.5f / REF_CELL;
+        p->vy0 = (0.5f + u01(hs(hseed, sl, (uint32_t)i, 2)) * 1.3f) / REF_CELL;
+        p->decay = 0.010f + u01(hs(hseed, sl, (uint32_t)i, 3)) * 0.02f;
+        p->big = u01(hs(hseed, sl, (uint32_t)i, 4)) < 0.22f;
+        p->hue = u01(hs(hseed, sl, (uint32_t)i, 5));
+        p->wp = hs(hseed, sl, (uint32_t)i, 6);
+    }
+}
+
+static void draw_sparks(const geo_t *g, const win_t *w, const hist_t *hi,
+                        int64_t t, uint32_t seed, uint32_t hseed)
+{
+    int64_t jn = slot_of(t);
+    float top = (float)(g->base - g->cy0) - 2.0f / REF_CELL;   /* fy + 2 */
+    int x0 = g->rx0 + g->fx0;
+    int k = -1;
+    for (int64_t j = jn - SPARK_LIFE; j <= jn; j++) {
+        if (j < 0) continue;
+        int64_t tau = slot_t(j);
+        const fire_snap_t *sn;
+        const fire_tor_t *tr = hist_walk(hi, tau, &k, &sn);
+        if (!tr) continue;
+        spk_slot_t *e = &s_spk[j % SPK_SLOTS];
+        if (!(e->ok && e->j == j && e->sn_t == sn->t && e->seed == seed &&
+              e->hseed == hseed && e->fw == g->fw && e->fh == g->fh &&
+              !memcmp(&e->rec, tr, sizeof(*tr))))
+            spk_fill(e, g, sn, tr, j, seed, hseed);
+        if (!e->n) continue;
+        float a = (float)(t - tau) * ((float)SLOT_HZ * 1e-6f) + 1.0f;
+        for (int i = 0; i < e->n; i++) {
+            const spk_t *p = &e->p[i];
+            float life = 1.0f - p->decay * a;
+            if (life <= 0.0f) continue;
+            /* where it is first - a spark off this panel's columns is
+               drawn by another (px_blend would drop it: the same pixels) */
+            float x = (float)p->cx + 0.5f + p->vx0 * a + walk(p->wp, a) * (0.06f / REF_CELL);
+            int px = floori(x);
+            if (px < 0 || px >= g->fw) continue;       /* her chamber clip */
+            if (x0 + px < w->x0 || x0 + px >= w->x0 + w->w) continue;
+            /* y += vy; vy *= 0.985, a times: a geometric sum */
+            float ra = fire_expf(a * -0.015113637810048184f);   /* 0.985^a */
+            float y = p->rows + 0.5f + p->vy0 * (1.0f - ra) / 0.015f;
+            if (y > top) continue;                     /* her s.y < fy + 2 */
+            int py = g->base - 1 - floori(y);
+            if (py < g->cy0) continue;
+            rgb_t c;
+            if (p->hue < 0.04f) c = pick(k_blue, 7, 0.4f + life * 0.5f);
+            else if (p->hue < 0.06f) c = pick(k_green, 6, 0.4f + life * 0.5f);
+            else c = pick(k_fire, 12, 0.45f + 0.55f * life);
+            float al = life * 1.3f;
+            if (al > 1.0f) al = 1.0f;
+            if (!p->big) al *= 0.6f;                   /* her 1 px spark is
+                                                         a fifth of a cell */
+            px_blend(w, x0 + px, py, c, al);
+        }
+    }
+}
+
+#define SMK_MAX 8                /* a slot's puffs: 0.9 x 430 / 72 < 6 */
+typedef struct {
+    float x0, vx0, vy0, decay, size0, grow;
+    uint32_t wp;
+} smk_t;
+typedef struct {
+    int64_t j, sn_t;             /* the key: the slot, the snapshot's t, */
+    fire_tor_t rec;              /* its record, */
+    uint32_t hseed;              /* the seed, */
+    int32_t fw;                  /* the furnace */
+    uint8_t ok, n;
+    smk_t p[SMK_MAX];
+} smk_slot_t;
+#define SMK_SLOTS (SMOKE_LIFE + 1)
+FIRE_BSS static smk_slot_t s_smk[SMK_SLOTS];
+
+static void smk_fill(smk_slot_t *e, const geo_t *g, const fire_snap_t *sn,
+                     const fire_tor_t *tr, int64_t j, uint32_t hseed)
+{
+    int64_t tau = slot_t(j);
+    e->ok = 1;
+    e->j = j;
+    e->sn_t = sn->t;
+    e->rec = *tr;
+    e->hseed = hseed;
+    e->fw = g->fw;
+    e->n = 0;
+    if (tr->up == 0) return;
+    int64_t ee = tau - sn->t;
+    float u = ee >= EASE_US ? 1.0f : ee <= 0 ? 0.0f : (float)ee / (float)EASE_US;
+    float frac = lerp_q(tr->frac0, tr->frac, smooth01(u));
+    float up6 = (float)tr->up / 6.0f;
+    float scale = (float)g->fw / REF_COLS;
+    float rate = (up6 < 1.0f ? up6 : 1.0f) * 0.9f * scale;
+    int n = floori(rate);
+    float fr = rate - (float)n;
+    uint32_t sl = (uint32_t)j ^ 0x5A5A0000u;
+    if (u01(hs(hseed, sl, 0xFFFFu, 0)) < fr) n++;
+    float active = frac * (float)g->fw;
+    float cleft = ((float)g->fw - active) * 0.5f;
+    float left = cleft + active * 0.15f;
+    float wspan = active * 0.7f;
+    if (wspan < 1.0f) wspan = 1.0f;
+    for (int i = 0; i < n && e->n < SMK_MAX; i++) {
+        smk_t *p = &e->p[e->n++];
+        p->x0 = left + u01(hs(hseed, sl, (uint32_t)i, 1)) * wspan;
+        p->vx0 = (u01(hs(hseed, sl, (uint32_t)i, 2)) - 0.5f) * 0.3f / REF_CELL;
+        p->vy0 = (0.15f + u01(hs(hseed, sl, (uint32_t)i, 3)) * 0.4f) / REF_CELL;
+        p->decay = 0.004f + u01(hs(hseed, sl, (uint32_t)i, 4)) * 0.006f;
+        p->size0 = 0.6f + u01(hs(hseed, sl, (uint32_t)i, 5)) * 0.6f;
+        p->grow = 0.01f + u01(hs(hseed, sl, (uint32_t)i, 6)) * 0.02f;
+        p->wp = hs(hseed, sl, (uint32_t)i, 7);
+    }
+}
+
+static void draw_smoke(const geo_t *g, const win_t *w, const hist_t *hi,
+                       int64_t t, uint32_t hseed)
+{
+    int64_t jn = slot_of(t);
+    float top = (float)(g->base - g->cy0) - 2.0f / REF_CELL;
+    int xmin = g->rx0 + g->cx0, xmax = g->rx0 + g->cx0 + g->cw - 1;
+    if (xmin < w->x0) xmin = w->x0;            /* the chamber, in the window */
+    if (xmax > w->x0 + w->w - 1) xmax = w->x0 + w->w - 1;
+    int k = -1;
+    for (int64_t j = jn - SMOKE_LIFE; j <= jn; j++) {
+        if (j < 0) continue;
+        int64_t tau = slot_t(j);
+        const fire_snap_t *sn;
+        const fire_tor_t *tr = hist_walk(hi, tau, &k, &sn);
+        if (!tr || tr->up == 0) continue;
+        smk_slot_t *e = &s_smk[j % SMK_SLOTS];
+        if (!(e->ok && e->j == j && e->sn_t == sn->t && e->hseed == hseed &&
+              e->fw == g->fw && !memcmp(&e->rec, tr, sizeof(*tr))))
+            smk_fill(e, g, sn, tr, j, hseed);
+        float a = (float)(t - tau) * ((float)SLOT_HZ * 1e-6f) + 1.0f;
+        for (int i = 0; i < e->n; i++) {
+            const smk_t *p = &e->p[i];
+            float life = 1.0f - p->decay * a;
+            if (life <= 0.0f) continue;
+            float ra = fire_expf(a * -0.006018072325648f);    /* 0.994^a */
+            float y = p->vy0 * (1.0f - ra) / 0.006f;   /* above the coals */
+            if (y > top) continue;
+            float x = p->x0 + p->vx0 * a + walk(p->wp, a) * (0.03f / REF_CELL);
+            float size = p->size0 + p->grow * a;
+            int side = jsround(size);
+            if (side < 1) side = 1;
+            int px0 = g->rx0 + g->fx0 + floori(x);
+            if (px0 > xmax || px0 + side - 1 < xmin) continue;   /* none of
+                                                   it in this window */
+            int gv = jsround(70.0f + 80.0f * life);
+            rgb_t c = { (uint8_t)gv, (uint8_t)(gv - 6), (uint8_t)(gv - 14) };
+            float al = life * 0.3f;
+            if (al > 0.26f) al = 0.26f;
+            int py0 = g->base - ceili(y);              /* the square's top row */
+            for (int dy = 0; dy < side; dy++) {
+                int py = py0 + dy;
+                if (py < g->cy0 || py >= g->cy0 + g->ch) continue;
+                for (int dx = 0; dx < side; dx++) {
+                    int gx = px0 + dx;
+                    if (gx < xmin || gx > xmax) continue;   /* the chamber */
+                    px_blend(w, gx, py, c, al);
+                }
+            }
+        }
+    }
+}
+#endif  /* FIRE_REF */
 
 /* ---- the name: once across its fire at each change -------------------- */
 
@@ -979,17 +1303,34 @@ static const char *name_of(const fire_ring_t *ring, uint32_t id)
     return NULL;
 }
 
+/* where the time goes: the clock read between the stages (none: no reads) */
+static fire_clock_fn s_clk;
+static uint32_t s_st[FIRE_ST_N];
+static int64_t s_tk;
+void fire_core_clock(fire_clock_fn fn) { s_clk = fn; }
+void fire_core_stages(uint32_t us[FIRE_ST_N]) { memcpy(us, s_st, sizeof(s_st)); }
+static void stage(int k)
+{
+    if (!s_clk) return;
+    int64_t n = s_clk();
+    if (k >= 0) s_st[k] += (uint32_t)(n - s_tk);
+    s_tk = n;
+}
+
 /* a region, drawn into the window (it may cover part of the region) */
 static void draw_region(const fire_cfg_t *cfg, const fire_ring_t *ring,
                         const fire_snap_t *s, const fire_region_t *rg,
                         int64_t t, fire_glyph_fn glyph, const win_t *w)
 {
     geo_t g;
+    stage(-1);
     geo_make(&g, rg->x0, rg->w, cfg->frame != 0);
     draw_body(&g, w);
+    stage(FIRE_ST_BODY);
     uint32_t bucket = (uint32_t)(slot_of(t) / 3);     /* her frame / 3 */
     if (rg->tor < 0 || !s) {                           /* embers */
         draw_coals(&g, w, 1.0f, 0.08f, bucket, h32(0xE3BE5u ^ rg->seed));
+        stage(FIRE_ST_COALS);
         return;
     }
     const fire_tor_t *tr = &s->tor[rg->tor];
@@ -1000,20 +1341,26 @@ static void draw_region(const fire_cfg_t *cfg, const fire_ring_t *ring,
     fstate_t f;
     fstate_make(&f, &g, &now, rg->seed);
     draw_flames(&g, w, &f, bucket, hseed);
+    stage(FIRE_ST_FLAMES);
     hist_t hi = { ring, tr->id };
     draw_sparks(&g, w, &hi, t, rg->seed, hseed);
+    stage(FIRE_ST_SPARKS);
     float coal_heat = now.done ? (now.heat > 0.45f ? now.heat : 0.45f) : now.heat;
     draw_coals(&g, w, now.frac, coal_heat, bucket, hseed);
+    stage(FIRE_ST_COALS);
     draw_smoke(&g, w, &hi, t, hseed);
+    stage(FIRE_ST_SMOKE);
     if (cfg->names && (s->fl & FIRE_SF_NAMES))
         draw_name(&g, w, name_of(ring, tr->id), name_since(cfg, s, rg, t), t,
                   glyph);
+    stage(FIRE_ST_NAME);
 }
 
 void fire_render(const fire_cfg_t *cfg, const fire_ring_t *ring, int64_t t,
                  fire_glyph_fn glyph, uint8_t *out, bool wide)
 {
     fire_core_init();
+    memset(s_st, 0, sizeof(s_st));
     const fire_snap_t *s = fire_snap_at(ring, t);
     int n = cfg->n < 1 ? 1 : cfg->n > FIRE_MAX_STRIP ? FIRE_MAX_STRIP : cfg->n;
     if (!wide) {
@@ -1393,7 +1740,7 @@ void fire_src_step(fire_src_t *src, const fire_row_t *rows, int nrows,
     memset(out, 0, sizeof(*out));
     out->t = t;
     out->order_t = src->order_t;
-    out->seq = src->last.seq + 1;
+    out->seq = (src->last.seq ? src->last.seq : src->seq0) + 1;
     out->n = (uint8_t)kn;
     out->fl = (stale ? FIRE_SF_STALE : 0) | (old_api ? FIRE_SF_OLDAPI : 0) |
               (names ? FIRE_SF_NAMES : 0);

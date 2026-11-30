@@ -1,0 +1,265 @@
+<!doctype html>
+<!-- The panel's /live page (0.76.0-rc2). The firmware serves it from
+     k_live_page in http_svc.c, which tools/video/live_page_gen.py writes
+     from this file (the gates check the two agree). @MAXW@, @MAXH@ and
+     @MAXFPS@ become whm_media.h's limits. Lines starting with // are left
+     out. -->
+<meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>WHM live</title>
+<style>
+:root{color-scheme:dark;--bg:#111;--pn:#1b1b1b;--ln:#333;--fg:#e8e8e8;--dim:#8a8a8a;--ok:#6c6;--bad:#f66;--warn:#fb4;--acc:#4af}
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+h1{font-size:18px;margin:0 0 10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#pill{font-size:12px;padding:2px 10px;border-radius:10px;background:#333;color:var(--fg)}
+section{background:var(--pn);border:1px solid var(--ln);border-radius:8px;padding:10px;margin:0 0 10px;max-width:760px}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:0 0 8px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0}
+button,select,input{font:inherit;color:var(--fg);background:#262626;border:1px solid #444;border-radius:6px;padding:5px 10px}
+button:hover:enabled{border-color:#666}
+button:disabled{opacity:.4}
+button.on{border-color:var(--acc);color:var(--acc)}
+input[type=number]{width:5.5em}
+input[type=range]{padding:0;border:0;background:none;flex:1;min-width:120px}
+#go{font-size:16px;font-weight:600;padding:8px 22px;border-color:var(--ok);color:var(--ok)}
+#go.stop{border-color:var(--bad);color:var(--bad)}
+canvas{display:block;max-width:100%;background:#000;border-radius:4px}
+#pv{touch-action:none;cursor:move}
+#ov{width:100%;background:none}
+.note{color:var(--warn);font-size:13px}
+.dim{color:var(--dim);font-size:13px}
+#er{color:var(--bad);font-size:13px;min-height:1.2em}
+#it{width:17em;font-family:monospace}
+label{display:inline-flex;gap:4px;align-items:center}
+.hide{display:none}
+.off{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+<h1>WHM live <span id=host class=dim></span> <span id=pill>idle</span></h1>
+
+<section>
+<h2>1 &middot; Source</h2>
+<div class=row>
+<button id=bfb>Video or image file&hellip;</button><input type=file id=bf accept="video/*,image/*" class=hide>
+<button id=bs>Share screen</button>
+<button id=bc>Camera</button><select id=cam class=hide></select>
+</div>
+<div id=sc class=note></div>
+<div id=fc class="row hide">
+<button id=pp>Pause</button><input type=range id=seek min=0 max=1000 value=0>
+<span id=tm class=dim></span><label><input type=checkbox id=lp checked> loop</label>
+</div>
+</section>
+
+<section>
+<h2>2 &middot; Panels</h2>
+<div class=row>
+<select id=pre>
+<option value=64>1 panel &middot; 64&times;64</option>
+<option value=128>2 panels &middot; 128&times;64</option>
+<option value=192 selected>3 panels &middot; 192&times;64</option>
+<option value=256>4 panels &middot; 256&times;64</option>
+<option value=0>custom&hellip;</option>
+</select>
+<span id=cust class=hide>W <input id=iw type=number min=1 value=192> H <input id=ih type=number min=1 value=64></span>
+<label>fps <input id=ifps type=number min=1 value=15></label>
+</div>
+<div class=dim>The fleet shows one frame across the strip: each panel its own 64 columns, left to right.</div>
+</section>
+
+<section>
+<h2>3 &middot; Crop and zoom</h2>
+<canvas id=pv width=640 height=360></canvas>
+<div class=row>
+<span class=dim>zoom</span><input type=range id=z min=0 max=1000 value=0>
+<button id=bfill title="the frame filled, the edges cut">Fill</button>
+<button id=bfit title="the whole picture, black bars">Fit</button>
+<button id=bctr>Center</button>
+</div>
+<div class=dim>Drag the box to move it, its corner to size it; the wheel or a pinch zooms. <span id=cr></span></div>
+</section>
+
+<section>
+<h2>4 &middot; What the panels show</h2>
+<canvas id=ov width=192 height=64></canvas>
+<div class=row style="margin-top:8px">
+<button id=go disabled>Start casting</button>
+<span id=st class=dim>pick a source</span>
+</div>
+<div id=er></div>
+<div class=row><span class=dim>write token</span>
+<input id=it placeholder="'http token' on a panel" autocomplete=off spellcheck=false>
+<span class=dim>kept in this browser &middot; USB or ssh: <code>http token</code> &middot; whmcast --serve adds it</span></div>
+</section>
+
+<video id=v muted playsinline class=off></video><img id=im class=off alt="">
+<canvas id=fc2 class=hide></canvas>
+<script>
+"use strict";
+const MAXW=@MAXW@,MAXH=@MAXH@,MAXFPS=@MAXFPS@,PW=64;
+const $=i=>document.getElementById(i);
+const V=$('v'),IM=$('im'),PV=$('pv'),OV=$('ov'),FC=$('fc2');
+const pvx=PV.getContext('2d'),ovx=OV.getContext('2d'),fcx=FC.getContext('2d',{willReadFrequently:true});
+$('host').textContent=location.host;
+$('iw').max=MAXW;$('ih').max=MAXH;$('ifps').max=MAXFPS;
+// ---- the token: '#t=<token>' in the address, else the one kept here
+let tok='';
+function rt(){const m=location.hash.match(/t=([0-9a-fA-F]{24})/);
+ if(m){tok=m[1];history.replaceState(null,'',location.pathname);try{localStorage.setItem('whm_tok',tok)}catch(e){}}
+ else{try{tok=tok||localStorage.getItem('whm_tok')||''}catch(e){}}
+ $('it').value=tok}
+rt();window.addEventListener('hashchange',rt);
+$('it').onchange=()=>{tok=$('it').value.trim();try{localStorage.setItem('whm_tok',tok)}catch(e){}};
+// ---- status
+function pill(t,c){const p=$('pill');p.textContent=t;p.style.background=c}
+function st(t,c){$('st').textContent=t;$('st').style.color=c||''}
+const cl=(v,a,b,d)=>{v=Math.round(+v);return isNaN(v)?d:v<a?a:v>b?b:v};
+// ---- the source: a video, an image, the screen or a camera
+let src=null,kind='',stream=null;
+const md=navigator.mediaDevices;
+if(!window.isSecureContext||!md||!md.getUserMedia){
+ $('bs').disabled=$('bc').disabled=true;
+ $('sc').textContent='Share screen and Camera need a secure context (https:// or http://localhost); this page is '
+  +location.origin+'. On your computer run: python3 tools/whmcast.py --host '+location.hostname
+  +' --serve 8090 - then open http://localhost:8090/live. A video or image file works here.'}
+function sw(){return kind==='img'?IM.naturalWidth:V.videoWidth}
+function sh(){return kind==='img'?IM.naturalHeight:V.videoHeight}
+function endStream(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}}
+function ready(k){kind=k;src=k==='img'?IM:V;$('go').disabled=false;
+ $('fc').classList.toggle('hide',k!=='file');fitNew=true;
+ if(!run){pill('preview','#246');st('ready - set the crop, then Start casting')}}
+$('bfb').onclick=()=>$('bf').click();
+$('bf').onchange=e=>{const f=e.target.files[0];if(!f)return;endStream();e.target.value='';
+ const u=URL.createObjectURL(f);
+ if(f.type.startsWith('image/')){V.removeAttribute('src');V.srcObject=null;
+  IM.onload=()=>ready('img');IM.src=u}
+ else{V.srcObject=null;V.src=u;V.loop=$('lp').checked;
+  V.onloadeddata=()=>ready('file');V.play().catch(()=>{})}};
+async function cap(fn,k){try{const s=await fn();endStream();stream=s;V.removeAttribute('src');V.srcObject=s;
+ V.onloadeddata=()=>ready(k);V.play().catch(()=>{});
+ s.getVideoTracks()[0].addEventListener('ended',()=>{if(run)stop('the '+(k==='cam'?'camera':'screen share')+' ended')})}
+ catch(e){st('capture failed: '+e,'var(--bad)')}}
+$('bs').onclick=()=>cap(()=>md.getDisplayMedia({video:true}),'screen');
+$('bc').onclick=async()=>{await cap(()=>md.getUserMedia({video:$('cam').value?{deviceId:{exact:$('cam').value}}:true}),'cam');
+ try{const ds=(await md.enumerateDevices()).filter(d=>d.kind==='videoinput');
+  if(ds.length>1&&!$('cam').options.length){ds.forEach((d,i)=>$('cam').add(new Option(d.label||('camera '+(i+1)),d.deviceId)));
+   $('cam').classList.remove('hide')}}catch(e){}};
+$('cam').onchange=()=>$('bc').click();
+// the file's controls
+$('pp').onclick=()=>{if(V.paused){V.play();$('pp').textContent='Pause'}else{V.pause();$('pp').textContent='Play'}};
+$('lp').onchange=()=>{V.loop=$('lp').checked};
+$('seek').oninput=()=>{if(V.duration)V.currentTime=V.duration*$('seek').value/1000};
+V.addEventListener('ended',()=>{$('pp').textContent='Play'});
+const mmss=t=>isFinite(t)?Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0'):'-';
+// ---- the frame: W x H, from the crop box
+function size(){const p=+$('pre').value;
+ return p?[Math.min(p,MAXW),Math.min(64,MAXH)]:[cl($('iw').value,1,MAXW,192),cl($('ih').value,1,MAXH,64)]}
+$('pre').onchange=()=>{$('cust').classList.toggle('hide',+$('pre').value!==0);aspect();save()};
+$('iw').onchange=$('ih').onchange=()=>{const[w,h]=size();$('iw').value=w;$('ih').value=h;aspect();save()};
+$('ifps').onchange=()=>{$('ifps').value=cl($('ifps').value,1,MAXFPS,15);save()};
+// the crop: its centre (source px) and its width; its height is width / (W/H)
+let cx=0,cy=0,cw=0,zf=1,fitNew=true;   // zf: the box's width over the filling one
+function A(){const[w,h]=size();return w/h}
+function wFill(){const a=A(),W=sw(),H=sh();return W/H>a?H*a:W}
+function wFit(){const a=A(),W=sw(),H=sh();return W/H>a?W:H*a}
+function clamp(){const W=sw(),H=sh(),a=A();
+ cw=Math.min(Math.max(cw,wFill()/8),wFit());const ch=cw/a;
+ cx=cw<=W?Math.min(Math.max(cx,cw/2),W-cw/2):W/2;
+ cy=ch<=H?Math.min(Math.max(cy,ch/2),H-ch/2):H/2;
+ const r=Math.log(wFit()/cw)/Math.log(wFit()/(wFill()/8));$('z').value=Math.round(1000*(isFinite(r)?r:0));
+ zf=cw/wFill();
+ $('cr').textContent='box '+Math.round(cw)+'\u00d7'+Math.round(ch)+' of '+W+'\u00d7'+H+' at '+Math.round(cx-cw/2)+','+Math.round(cy-ch/2)}
+function fill(){cw=wFill();cx=sw()/2;cy=sh()/2;clamp();save()}
+function aspect(){if(!src||!sw())return;cw=wFill()*zf;clamp()}   // the new W:H, the same zoom
+$('bfill').onclick=fill;
+$('bfit').onclick=()=>{cw=wFit();clamp();save()};
+$('bctr').onclick=()=>{cx=sw()/2;cy=sh()/2;clamp();save()};
+$('z').oninput=()=>{const f=wFit(),n=wFill()/8;cw=f*Math.pow(n/f,$('z').value/1000);clamp();save()};
+// the preview: the source, the box over it, the panels' edges in it
+let ps=1;
+function drawPv(){const W=sw(),H=sh();if(!W||!H)return;
+ const mw=PV.parentElement.clientWidth-22,s=Math.min(mw/W,420/H,1e9);
+ const pw=Math.max(1,Math.round(W*s)),ph=Math.max(1,Math.round(H*s));
+ if(PV.width!==pw||PV.height!==ph){PV.width=pw;PV.height=ph}ps=s;
+ pvx.drawImage(src,0,0,pw,ph);
+ const a=A(),bx=(cx-cw/2)*s,by=(cy-cw/a/2)*s,bw=cw*s,bh=cw/a*s;
+ pvx.save();pvx.fillStyle='rgba(0,0,0,.6)';pvx.beginPath();pvx.rect(0,0,pw,ph);pvx.rect(bx,by,bw,bh);pvx.fill('evenodd');
+ const[w]=size();pvx.setLineDash([5,5]);   // the panels' edges: dark and light dashes
+ for(let k=PW;k<w;k+=PW){const x=Math.round(bx+bw*k/w)+.5;
+  for(const[c,o]of[['rgba(0,0,0,.7)',0],['rgba(255,255,255,.8)',5]]){pvx.strokeStyle=c;pvx.lineDashOffset=o;
+   pvx.beginPath();pvx.moveTo(x,by);pvx.lineTo(x,by+bh);pvx.stroke()}}
+ pvx.setLineDash([]);pvx.strokeStyle='#4af';pvx.lineWidth=2;pvx.strokeRect(bx,by,bw,bh);
+ pvx.fillStyle='#4af';pvx.fillRect(bx+bw-9,by+bh-9,12,12);pvx.restore()}
+// the box, by pointer: drag it, its corner sizes it, two fingers pinch
+const pts=new Map();let mode='',g0=null;
+function at(e){const r=PV.getBoundingClientRect();return[(e.clientX-r.left)*PV.width/r.width/ps,(e.clientY-r.top)*PV.height/r.height/ps]}
+PV.onpointerdown=e=>{if(!src)return;PV.setPointerCapture(e.pointerId);pts.set(e.pointerId,at(e));
+ const[x,y]=at(e),a=A(),x1=cx+cw/2,y1=cy+cw/a/2,hs=14/ps;
+ if(pts.size===2){const[p,q]=[...pts.values()];mode='pinch';g0={d:Math.hypot(p[0]-q[0],p[1]-q[1]),cw}}
+ else if(Math.abs(x-x1)<hs&&Math.abs(y-y1)<hs){mode='size';g0={x0:cx-cw/2,y0:cy-cw/a/2}}
+ else{mode='move';if(Math.abs(x-cx)>cw/2||Math.abs(y-cy)>cw/a/2){cx=x;cy=y;clamp()}g0={dx:cx-x,dy:cy-y}}};
+PV.onpointermove=e=>{if(!pts.has(e.pointerId))return;pts.set(e.pointerId,at(e));const[x,y]=at(e),a=A();
+ if(mode==='move'){cx=x+g0.dx;cy=y+g0.dy}
+ else if(mode==='size'){const w=Math.max(x-g0.x0,(y-g0.y0)*a);cw=w;cx=g0.x0+w/2;cy=g0.y0+w/a/2}
+ else if(mode==='pinch'&&pts.size===2){const[p,q]=[...pts.values()];cw=g0.cw*g0.d/Math.max(1,Math.hypot(p[0]-q[0],p[1]-q[1]))}
+ clamp()};
+PV.onpointerup=PV.onpointercancel=e=>{pts.delete(e.pointerId);
+ if(!pts.size){mode='';save()}else{const p=[...pts.values()][0];mode='move';g0={dx:cx-p[0],dy:cy-p[1]}}};
+PV.onwheel=e=>{if(!src)return;e.preventDefault();const[x,y]=at(e),f=Math.exp(e.deltaY*.0015),n=Math.min(Math.max(cw*f,wFill()/8),wFit());
+ cx=x+(cx-x)*n/cw;cy=y+(cy-y)*n/cw;cw=n;clamp();save()};
+PV.ondblclick=fill;
+// the frame for the panels: the box into W x H, black where it leaves the source
+function frame(){const[w,h]=size();if(FC.width!==w||FC.height!==h){FC.width=w;FC.height=h}
+ fcx.fillStyle='#000';fcx.fillRect(0,0,w,h);
+ const a=A(),x0=cx-cw/2,y0=cy-cw/a/2,ch=cw/a,W=sw(),H=sh();
+ const ix=Math.max(0,x0),iy=Math.max(0,y0),ix1=Math.min(W,x0+cw),iy1=Math.min(H,y0+ch);
+ if(ix1>ix&&iy1>iy)fcx.drawImage(src,ix,iy,ix1-ix,iy1-iy,(ix-x0)*w/cw,(iy-y0)*h/ch,(ix1-ix)*w/cw,(iy1-iy)*h/ch);
+ return fcx.getImageData(0,0,w,h).data}
+// the strip as it hangs: each panel's 64 columns, a gap between panels
+function drawOv(){const[w,h]=size(),n=Math.ceil(w/PW),G=6,k=Math.max(1,Math.floor(1600/(w+G*(n-1))));
+ const cw_=w*k+G*(n-1),ch_=h*k;if(OV.width!==cw_||OV.height!==ch_){OV.width=cw_;OV.height=ch_}
+ ovx.clearRect(0,0,cw_,ch_);ovx.imageSmoothingEnabled=false;
+ for(let p=0;p<n;p++){const sw_=Math.min(PW,w-p*PW);ovx.drawImage(FC,p*PW,0,sw_,h,p*(PW*k+G),0,sw_*k,h*k)}}
+function rle(d,w,h){const o=[];for(let y=0;y<h;y++){let x=0;while(x<w){
+ const i=(y*w+x)*4,r=d[i],g=d[i+1],b=d[i+2];let n=1;
+ while(x+n<w&&n<255){const j=i+n*4;if(d[j]!==r||d[j+1]!==g||d[j+2]!==b)break;n++}
+ o.push(n,r,g,b);x+=n}}return new Uint8Array(o)}
+// ---- the preview loop (always) and the cast loop (when casting)
+function tick(){if(src&&sw()){if(fitNew){fitNew=false;load()}
+ drawPv();if(!run){frame();drawOv()}
+ if(kind==='file'&&V.duration){$('seek').value=Math.round(1000*V.currentTime/V.duration);$('tm').textContent=mmss(V.currentTime)+' / '+mmss(V.duration)}}
+ requestAnimationFrame(tick)}
+requestAnimationFrame(tick);
+let run=0,t0=0,k=0,nok=0,nbad=0,nsent=0,last='',hist=[];
+async function loop(){if(!run)return;
+ const f=cl($('ifps').value,1,MAXFPS,15),[w,h]=size();
+ const d=frame();drawOv();const body=rle(d,w,h);
+ const pts_=Math.round(performance.now()-t0);nsent++;
+ try{const r=await fetch(`/stream/frame?w=${w}&h=${h}&pts=${pts_}`,{method:'POST',body,
+   headers:tok?{'Authorization':'Bearer '+tok}:{}});
+  const t=(await r.text()).trim();
+  if(r.ok){nok++;last=t;hist.push(performance.now());while(hist.length&&hist[0]<performance.now()-2000)hist.shift();
+   pill('casting','#264');st('casting: '+nok+' frames, '+(hist.length/2).toFixed(1)+' fps, '+Math.round(body.length/1024*10)/10+' KB a frame - '+t,'var(--ok)')}
+  else{nbad++;const m='REFUSED HTTP '+r.status+': '+t;
+   $('er').textContent=nbad+' refused; last: '+m+(r.status===401?' - paste the token below':'');
+   if(r.status===401||r.status===400||r.status===413){stop(m);return}
+   pill('waiting','#640');st('the panel is not taking frames now (it says why below) - still trying','var(--warn)')}}
+ catch(e){nbad++;$('er').textContent=nbad+' refused; last: error: '+e;pill('waiting','#640')}
+ if(!run)return;
+ k++;const now=performance.now();let due=t0+k*1000/f;
+ if(due<now){k=Math.ceil((now-t0)*f/1000);due=t0+k*1000/f}
+ setTimeout(loop,Math.max(0,due-now))}
+function start(){if(!src||run)return;run=1;k=0;nok=0;nbad=0;nsent=0;hist=[];t0=performance.now();$('er').textContent='';
+ $('go').textContent='Stop casting';$('go').classList.add('stop');pill('casting','#264');loop()}
+function stop(why){run=0;$('go').textContent='Start casting';$('go').classList.remove('stop');
+ pill(src?'preview':'idle',why?'#622':'#246');st((why?'stopped - '+why:'stopped')+' (the panels go back to their screens in 3 s)',why?'var(--bad)':'')}
+$('go').onclick=()=>run?stop():start();
+// ---- the settings, kept here: the panels, the fps, the crop (per source kind)
+function save(){try{localStorage.setItem('whm_live',JSON.stringify({pre:$('pre').value,w:$('iw').value,h:$('ih').value,
+ fps:$('ifps').value,[kind]:src&&sw()?{x:cx/sw(),y:cy/sh(),z:cw/wFill()}:undefined,...keep()}))}catch(e){}}
+function keep(){try{const o=JSON.parse(localStorage.getItem('whm_live')||'{}');delete o.pre;delete o.w;delete o.h;delete o.fps;delete o[kind];return o}catch(e){return{}}}
+function load(){let o={};try{o=JSON.parse(localStorage.getItem('whm_live')||'{}')}catch(e){}
+ const c=o[kind];if(c&&isFinite(c.x)&&isFinite(c.z)){cx=c.x*sw();cy=c.y*sh();cw=c.z*wFill();clamp()}else fill()}
+(()=>{let o={};try{o=JSON.parse(localStorage.getItem('whm_live')||'{}')}catch(e){}
+ if(o.pre!==undefined)$('pre').value=o.pre;if(o.w)$('iw').value=o.w;if(o.h)$('ih').value=o.h;if(o.fps)$('ifps').value=o.fps;
+ $('cust').classList.toggle('hide',+$('pre').value!==0);$('ifps').value=cl($('ifps').value,1,MAXFPS,15);size()})();
+</script>

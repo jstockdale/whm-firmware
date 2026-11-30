@@ -159,6 +159,10 @@ typedef struct {                 /* the source's memory between polls */
     struct { uint32_t id; uint16_t peak; float phase; int64_t at; uint16_t frac; }
         gone[32];                /* torrents that left: their width, phase */
     int gone_n;
+    uint32_t seq0;               /* (rc2) the numbering before a restart: the
+                                    next snapshot is seq0 + 1 while none is
+                                    made since (a panel's ring never sees the
+                                    numbers go back) */
 } fire_src_t;
 #define FIRE_RERANK_US 30000000LL   /* a better order must hold 30 s */
 #define FIRE_LIVE_S 60.0f           /* moved data within a minute */
@@ -184,6 +188,16 @@ void fire_demo_forget(void);             /* drop the memo (the harness) */
 void fire_test_cells(int fw, int fh, float vigor, float heat, float frac,
                      float peak, float phase, uint32_t bucket, bool done,
                      uint32_t *flame, uint32_t *coal);
+
+/* ---- where a frame's time goes (0.76.0-rc2; the panel's 'fire time') --- */
+enum { FIRE_ST_BODY, FIRE_ST_FLAMES, FIRE_ST_SPARKS, FIRE_ST_COALS, FIRE_ST_SMOKE,
+       FIRE_ST_NAME, FIRE_ST_N };
+typedef int64_t (*fire_clock_fn)(void);  /* microseconds */
+/* the clock fire_render reads between its stages (NULL, the default: none
+   read - the harness); fire_core_stages: the last fire_render's time in
+   each stage, us, all its regions. Neither touches a pixel */
+void fire_core_clock(fire_clock_fn fn);
+void fire_core_stages(uint32_t us[FIRE_ST_N]);
 
 /* ---- shared ------------------------------------------------------------- */
 void fire_core_init(void);               /* the wander tables (once) */

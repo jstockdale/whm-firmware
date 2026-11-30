@@ -59,7 +59,11 @@ DECL_AS(whm_ui_pattern_off);
 DECL_AS(whm_sync_fleet_send_to);
 
 /* ---- clocks and tasks ---------------------------------------------- */
-int64_t F(whm_wifi_tsf_now)(void) { return hv_tsf(UNIT); }
+int64_t F(whm_wifi_tsf_now)(void)
+{
+    hv_may_block("the TSF read (the Wi-Fi API's mutex)");   /* (rc2) */
+    return hv_tsf(UNIT);
+}
 CHECK(whm_wifi_tsf_now);
 int64_t F(esp_timer_get_time)(void) { return hv_uptime(UNIT); }
 int F(gettimeofday)(struct timeval *tv, void *tz)

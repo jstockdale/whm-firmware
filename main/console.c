@@ -2335,7 +2335,7 @@ static const cmd_ent_t k_cmds[] = {
     { "screen",     "screen <name>|next|back|auto|list|bootmode <home|auto>",
                                                       "info screens",                  cmd_screen },
     { "pattern",    "pattern <name|off> (walker, wander, fire, ...)",       "validation patterns",           cmd_pattern },
-    { "fire",       "fire [status|brief|settings|one|each|rotate <s>|off|span on|off|frame on|off|names on|off|source <url>|off|demo [name]|off|maxrate <MB/s>|help]",
+    { "fire",       "fire [status|brief|settings|time|one|each|rotate <s>|off|span on|off|frame on|off|names on|off|source <url>|off|demo [name]|off|maxrate <MB/s>|help]",
                                                       "Naomi Most's fireplace: torrents as fire ('pattern fire')", whm_fire_cmd },
     { "name",       "name [id|clear]",                "node identity (prompt, SSID)",  cmd_name },
     { "ota",        "ota <host|url> [force] | status", "over-the-air update (staged)", cmd_ota },

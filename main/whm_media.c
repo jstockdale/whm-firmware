@@ -488,6 +488,10 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
     int64_t up = esp_timer_get_time();
     int si = -1;
     uint32_t gen = 0;
+    /* (0.76.0-rc2) nothing that may block between LOCK and UNLOCK: they
+       are a critical section (a spinlock, this core's interrupts off).
+       This panel's name is read here, before it */
+    const bool local = !strncmp(from, whm_sync_node_name(), 16);
     LOCK();
     do {
         if (!s_arena) { rc = WHM_LV_E_NORING; break; }
@@ -507,7 +511,6 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
            are live at once, the lower name (strcasecmp) takes the lane on
            every panel - the same answer everywhere, however the frames
            raced - and the other's frames, and its client, are refused */
-        bool local = !strncmp(from, whm_sync_node_name(), 16);
         if (local && s_mute[0] && strncmp(s_mute, from, 16) &&
             up - s_mute_up < WHM_LIVE_IDLE_MS * 1000LL) {
             strlcpy(s_other, s_mute, sizeof(s_other));
@@ -565,6 +568,17 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
                    (size_t)fi0 * WHM_LIVE_FRAG_PAY;
     UNLOCK();
     memcpy(dst, data, dlen);                 /* outside the lock: claimed */
+    /* THE CLOCK OUTSIDE THE LOCK (0.76.0-rc2; the first cast on the
+       panels: One and Three panicked within 20 s, over and over -
+       LoadProhibited in xTaskRemoveFromEventList, under the Wi-Fi API's
+       mutex, from here). 0.74.1 read the TSF for the lateness check
+       below inside the critical section, and esp_wifi_get_tsf_time takes
+       and gives the Wi-Fi API's mutex - a task may not block there
+       (ESP-IDF's rule for critical sections), and the display task reads
+       the TSF from the other core every 200 us while it waits for its
+       line, so the mutex is often held. Read once, here, before the
+       lock; the check is the same */
+    const int64_t tnow = whm_wifi_tsf_now();
     LOCK();
     lv_slot_t *s = &s_sl[si];
     s->writers--;
@@ -576,7 +590,7 @@ static int lv_put(const char *from, uint32_t seq, uint32_t fi0, uint32_t nf,
     s->ngot += nf;
     s_st.frag_ok += nf;
     if (s->ngot == s->nfrag) {
-        if (grid_ceil(s->due) < whm_wifi_tsf_now()) {
+        if (grid_ceil(s->due) < tnow) {
             s->st = LS_FREE;
             rc = WHM_LV_E_LATE;
             st_drop(rc);

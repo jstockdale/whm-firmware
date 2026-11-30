@@ -492,6 +492,21 @@ const char *hv_sd_root(int u)
     snprintf(b[u], sizeof(b[u]), "%s/u%d", g_sdroot, u);
     return b[u];
 }
+/* (0.76.0-rc2) a call that takes a FreeRTOS mutex on the panel may not
+   run in a critical section - a task cannot block there. The TSF read is
+   one (esp_wifi_get_tsf_time takes the Wi-Fi API's mutex): 0.74.1's live
+   lane read it under its lock, and the first cast on the panels panicked
+   One and Three within 20 s; this model had stubbed the read as a plain
+   function and never saw it */
+void hv_may_block(const char *what)
+{
+    if (g_cur ? g_cur->crit : g_main_crit) {
+        static char b[200];
+        snprintf(b, sizeof(b), "%s inside a critical section (it takes a mutex on "
+                 "the panel)", what);
+        die(b);
+    }
+}
 void hv_file_hook(int u, const char *op)
 {
     if (g_cur ? g_cur->crit : g_main_crit) die("file I/O inside a critical section");

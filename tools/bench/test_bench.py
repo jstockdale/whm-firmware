@@ -448,6 +448,9 @@ class Fleet:
             return [self.fire_brief(q)]
         if v == "settings":
             return [self.fire_mode(q)]
+        if v == "time":
+            return ["fire time: n=300 ms all 4.2/7.9 body 0.1/0.2 flames 1.3/2.1 sparks 0.4/0.9 "
+                    "coals 0.1/0.2 smoke 1.2/3.1 name 0.0/0.1 copy 1.0/1.1 rest 0.1/0.3"]
         if v in ("one", "each"):
             f["mode"] = v
         elif v in ("span", "frame", "names") and a in ("on", "off"):

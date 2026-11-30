@@ -24,9 +24,21 @@ a verified announce.
 | Host → panel card | Works: `PUT /media/<name>` with the write token, or `sync media <host>` between panels. | `upload`, `sanitize` scenarios, `tools_test.py` |
 
 At the bench, 0.74.2-rc1 ran on two panels for the walker, the fleet OTA,
-`http token` and `media status`; casting and uploads have run in the
+`http token` and `media status`; casting and uploads had run in the
 host model alone. See "Limits" and the bench procedure
 (docs/BENCH-PROTOCOL.md, T15).
+
+**0.76.0-rc2: the first casts on the panels.** On 0.76.0-rc1 (three
+panels, 2026-11-29) a cast, from whmcast or from the page, panicked the
+ingest panel and one member within 20 s, over and over. The live lane
+read the TSF inside its critical section; that read takes the Wi-Fi
+API's mutex, which a task may not do there. The host model had stubbed
+the read without its mutex. 0.76.0-rc2 reads the TSF before the lock.
+The video harness and the virtual panel now end a panel that reads it
+inside a critical section, and `tools/gates/crit_check.py` reads every
+critical section in the firmware (docs/AUDIT-2026-11-27.md, 0.76.0-rc2).
+Every release from 0.74.1 to 0.76.0-rc1 has it (0.75.0-rc1 too); flash 0.76.0-rc2
+before casting.
 
 ## The `.whm` container
 
@@ -214,14 +226,38 @@ address, and holds at most two addresses per name.
 
 ### Clients
 
-- **The panel's page**, `http://<panel>/live`: paste the write token
-  into its token field (or open `http://<panel>/live#t=<token>`; the
-  page keeps it in the browser and drops it from the address bar), pick
-  a video file; W, H and fps are clamped to 512, 64 and 30; every
-  refusal shows with its status and reason, and a 401 says where the
-  token comes from. Browsers expose screen share and camera only in a
-  secure context (https, or http://localhost), which a panel's plain
-  http page is not – the page says so and disables those two buttons.
+- **The panel's page**, `http://<panel>/live` (0.76.0-rc2), in four
+  steps:
+  1. **Source.** A video or image file, the screen, or a camera (a choice
+     of camera once there are several). A file has play/pause, a seek
+     bar and loop.
+  2. **Panels.** 1 to 4 panels (64 × 64 to 256 × 64), or any W × H up to
+     512 × 64; fps up to 30.
+  3. **Crop and zoom.** The source is previewed with a box over it: the
+     part the panels get. Drag the box to move it; drag its corner to
+     size it; the wheel, a pinch or the slider zooms (from the whole
+     picture with black bars to 8 × in). Fill fills the frame, cutting
+     the edges; Fit shows all of it; Center centres the box. Dashed lines
+     in the box mark where the panels meet.
+  4. **What the panels show.** The frame as the strip hangs, each panel's
+     64 columns with a gap between them. Then **Start casting** and
+     **Stop casting**. The panels go back to their screens 3 s after the
+     last frame.
+
+  The token: paste it into the field, or open
+  `http://<panel>/live#t=<token>` (the page keeps it in the browser and
+  drops it from the address bar). Every refusal shows with its status and
+  reason. A 401, 400 or 413 stops the cast and says why; a 401 also says
+  where the token comes from. A 409 (another caster) or 503 (the panel not
+  ready) keeps trying and says so. The settings, and each kind of
+  source's crop, are kept in the browser.
+
+  Browsers expose screen share and camera only in a secure context
+  (https, or http://localhost), which a panel's plain http page is not:
+  the page says so and disables those two buttons. The crop happens in
+  the browser, so the frames on the wire are as before. The page's
+  source is `main/live_page.html`; `tools/video/live_page_gen.py` writes
+  it into `http_svc.c`.
 - **`tools/whmcast.py --serve`** fetches that same page from the panel,
   serves it on `http://localhost:<port>/live` and forwards each frame to
   the panel:
@@ -318,7 +354,8 @@ the mp3 list); past that it says how many were left out.
 
 ## Limits
 
-- **Unverified on hardware:** Wi-Fi drop behaviour, the AP's real DTIM
+- **Unverified on hardware** (until the 0.76.0-rc2 bench): casting
+  without a panic on every panel; Wi-Fi drop behaviour, the AP's real DTIM
   hold, TX buffer exhaustion and the pacing constants, the UDP mailbox
   (6 deep) under real bursts, card read times, and PSRAM headroom for
   the 2 MiB ring.

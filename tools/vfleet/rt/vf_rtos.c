@@ -125,8 +125,20 @@ void vf_mux_init(portMUX_TYPE *m)
     pthread_mutex_init(&m->m, &a);
     pthread_mutexattr_destroy(&a);
 }
-void vf_mux_enter(portMUX_TYPE *m) { pthread_mutex_lock(&m->m); }
-void vf_mux_exit(portMUX_TYPE *m) { pthread_mutex_unlock(&m->m); }
+/* (0.76.0-rc2) on the panel a critical section is a spinlock with this
+   core's interrupts off, and a task cannot block in one - here it is a
+   mutex, and would let it. Each thread counts its depth, and a call that
+   takes a FreeRTOS mutex on the panel (the TSF read: the Wi-Fi API's)
+   ends this panel inside one: 0.74.1's live lane read the TSF under its
+   lock, and the first cast on the panels panicked two of them */
+static __thread int t_crit;
+void vf_mux_enter(portMUX_TYPE *m) { pthread_mutex_lock(&m->m); t_crit++; }
+void vf_mux_exit(portMUX_TYPE *m) { t_crit--; pthread_mutex_unlock(&m->m); }
+void vf_may_block(const char *what)
+{
+    if (t_crit > 0)
+        vf_fatal("%s inside a critical section (it takes a mutex on the panel)", what);
+}
 
 void *vf_rtos_malloc(size_t n) { return vf_heap_alloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, false); }
 void vf_rtos_free(void *p) { vf_heap_free(p); }

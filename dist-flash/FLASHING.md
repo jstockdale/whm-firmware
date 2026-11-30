@@ -89,6 +89,14 @@ then on the anchor: `fire source http://<its address>:8673` and `fleet
 pattern fire`. With no server: `fleet fire demo`, then `fleet pattern
 fire`.
 
+From 0.76.0-rc1 (0.76.0-rc2): casting no longer panics a panel. Every
+release from 0.74.1 to 0.76.0-rc1 read the clock inside the live lane's
+critical section, and the first casts on three panels panicked two of them
+within 20 s. The /live page is rebuilt: pick a source, choose the crop and
+zoom over it, then Start and Stop casting. The fire draws the same pixels
+for less, 10 ms ahead of its line, and `fire time` says where each frame's
+time goes. No setting changes. Flash every panel before casting.
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity

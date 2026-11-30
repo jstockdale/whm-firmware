@@ -39,6 +39,7 @@ class FakePanel:
         self.walk_page = walk_page  # (rc7) the firmware's /walk page
         self.walks = []             # (rc7) (verb, token ok) per /walk/<verb>
         self.frames = []            # (w, h, pts, ok)
+        self.last = None            # (rc2) the last good frame: (w, h, RGB bytes)
         self.uploads = {}
         self.puts = 0               # PUT requests seen (bodies sent)
         self.preflights = 0
@@ -122,8 +123,11 @@ class FakePanel:
                 with fp.lock:
                     k = len(fp.frames)
                     w, h = int(q.get("w", 0)), int(q.get("h", 0))
-                    ok = 1 <= w <= 512 and 1 <= h <= 64 and rle_decode(body, w, h) is not None
+                    px = rle_decode(body, w, h) if 1 <= w <= 512 and 1 <= h <= 64 else None
+                    ok = px is not None
                     fp.frames.append((w, h, int(q.get("pts", -1)), ok))
+                    if ok:
+                        fp.last = (w, h, px)
                     code = fp.refuse.get(k)
                     stall = fp.stall.get(k, 0)
                 if stall:

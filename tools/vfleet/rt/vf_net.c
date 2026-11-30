@@ -599,11 +599,17 @@ esp_err_t esp_wifi_ap_get_sta_list(wifi_sta_list_t *sta)
     return ESP_OK;
 }
 
-int64_t esp_wifi_get_tsf_time(wifi_interface_t ifx)
+int64_t vf_wifi_tsf_raw(int ifx)
 {
     if (ifx == WIFI_IF_STA) return s_sta_connected ? vf_tsf_us() : 0;
     /* a SoftAP's TSF is its own beacon timer */
     return s_wifi_started ? vf_uptime_us() : 0;
+}
+
+int64_t esp_wifi_get_tsf_time(wifi_interface_t ifx)
+{
+    vf_may_block("the TSF read (esp_wifi_get_tsf_time: the Wi-Fi API's mutex)");
+    return vf_wifi_tsf_raw((int)ifx);
 }
 
 esp_err_t esp_wifi_get_mac(wifi_interface_t ifx, uint8_t *mac)

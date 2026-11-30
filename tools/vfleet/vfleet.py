@@ -1428,6 +1428,44 @@ def cmd_fire(a):
               (sum(held), len(held), worst))
         time.sleep(3)
 
+        # F12 (0.76.0-rc2): the source off and on again - its numbering goes
+        # on: every panel's ring, oldest to newest, never goes back (rc1
+        # began again at 1, and the bench read 'seq=20-8')
+        st0 = fire_status(fleet)
+        hi0 = max(int(st0[p.name]["holding"][1]) for p in fleet.panels
+                  if st0[p.name].get("holding"))
+        one.cmd("fire source off", r"fire: ", 5)
+        time.sleep(4)
+        one.cmd("fire source " + url, r"fire: ", 5)
+        time.sleep(8)
+        st = fire_status(fleet)
+        rng = {p.name: st[p.name].get("holding") for p in fleet.panels}
+        check(all(r and int(r[0]) <= int(r[1]) and int(r[1]) > hi0 for r in rng.values()),
+              "F12 the source off and on: its numbers go on past %d, oldest to newest on "
+              "every panel (%s)" % (hi0, {k: "%s-%s" % (v[0], v[1]) if v else "none"
+                                          for k, v in rng.items()}))
+        # F13 (rc2): where a frame goes, each panel ('fire time': one line,
+        # every stage) - read, and the stages within the frame
+        one.cmd("fleet fire one", r"fire: ", 5)
+        time.sleep(4)
+        marks = {p.name: p.mark() for p in fleet.panels}
+        one.send("fleet fire time")
+        time.sleep(2.5)
+        tl = {}
+        for p in fleet.panels:
+            for t in p.since(marks[p.name]):
+                h = re.search(r"fire time: n=(\d+) ms all ([\d.]+)/([\d.]+)((?: \w+ [\d.]+/[\d.]+){8})$",
+                              t.strip())
+                if h:
+                    tl[p.name] = h
+        ok = len(tl) == len(fleet.panels)
+        for h in tl.values():
+            parts = re.findall(r" \w+ ([\d.]+)/[\d.]+", h.group(4))
+            ok = ok and int(h.group(1)) > 0 and sum(float(x) for x in parts) <= float(h.group(2)) + 0.45
+        check(ok, "F13 'fleet fire time': every panel, eight stages, their means within the "
+              "frame's (%s)" % {k: v.group(0)[:60] for k, v in tl.items()})
+        one.cmd("fleet fire each", r"fire: ", 5)
+
         # K: nothing crashed
         bad = []
         for p in fleet.panels:

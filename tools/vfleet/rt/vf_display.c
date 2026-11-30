@@ -136,7 +136,7 @@ void whm_display_flip(void)
     memcpy(&flips, s_glass + 20, 4);
     hdr_u32(20, flips + 1);
     hdr_u64(24, (uint64_t)vf_uptime_us());
-    hdr_u64(32, (uint64_t)esp_wifi_get_tsf_time(WIFI_IF_STA));
+    hdr_u64(32, (uint64_t)vf_wifi_tsf_raw(WIFI_IF_STA));
     s_glass[40] = s_bright;
     hdr_u64(48, (uint64_t)vf_mono_ns());
     __atomic_store_n((uint32_t *)(s_glass + 8), seq + 2, __ATOMIC_RELEASE);
