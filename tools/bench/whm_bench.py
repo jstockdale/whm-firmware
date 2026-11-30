@@ -1400,8 +1400,13 @@ class Bench:
         cam = re.search(r"cam (-?[\d.]+)", h.string) if h else None
         if cam and self.strip_n:
             x = int(round(float(cam.group(1)) + 32 * self.strip_n))
+            # (0.76.0; the owner at the 0.76.0-rc1 bench: "it was him in the
+            # middle of panel 1") he walks ~16-22 px a second and 'walk to'
+            # holds 10 s; until 0.76.0 'walk auto' came 3 s after it, before
+            # he got there from the side of the strip
             steps.append(("E06", "walk to %d" % x, r"^walk: seek %d @step \d+" % x,
-                          "he walks to the middle of the strip (world x %d) and stands" % x))
+                          "he walks to the middle of the strip (world x %d) and stands "
+                          "there - up to 6 s to get there" % x))
         else:
             R.skip("E06", "walk to: the camera or the strip's size not read")
         steps.append(("E07", "walk auto", r"^walk: auto @step \d+", "he walks on his own again"))
@@ -1409,7 +1414,7 @@ class Bench:
             _, h = self.one.run(cmd, until=rx, timeout=4)
             R.check(h, tid, "%s: %s" % (cmd, h.string.strip() if h else "no answer"))
             R.look(tid, look)
-            time.sleep(3.0)
+            time.sleep(9.0 if tid == "E06" else 3.0)
         tgt = self.walk_speed0 or "1.00"
         L, _ = self.one.run("fleet walk speed 1.5", settle=2.0)
         tg = self.speeds()
