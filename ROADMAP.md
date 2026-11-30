@@ -1,6 +1,6 @@
 # WHM roadmap
 
-Status: 0.76.0-rc4 on the fire-0760 branch - 0.75.0-rc1 (on
+Status: 0.76.0-rc5 on the fire-0760 branch - 0.75.0-rc1 (on
 walker-0742-wip; main holds 0.74.1) and the fire. rc2: the fire drawn
 cheaper to the same pixels and 10 ms ahead, `fire time`; the live lane's
 panic on the first casts fixed (it is in 0.75.0-rc1 too, since 0.74.1);
@@ -10,7 +10,9 @@ panels decode, the fan-out on a task of its own; video dithered below the
 panels' 7-bit step; type-15 layout 4. rc4: the cast's sound on every
 panel's speaker in step with the frames, and in the browser (Opus,
 type 20); the replies without Nagle's stall (rc3's 6 fps); the page's
-cast in a worker; SSH back (the decoder's tables in PSRAM). 0.75.0 is 0.74.2's
+cast in a worker; SSH back (the decoder's tables in PSRAM). rc5: a film
+whose sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD) plays
+with its sound through whmcast --serve, which converts it. 0.75.0 is 0.74.2's
 rc1-rc13 and the work after the rc13 bench (the owner, 2026-11-29: "Lets
 cut 0.75.0 on this next release cycle"); it is cut once 0.75.0-rc1
 benches clean. 0.76.0 is the fire (below); it waits on that bench too.
@@ -92,8 +94,12 @@ the walker; OTA, SSH, reboots).
   `POST /stream/audio`, type 20; every panel plays each sample at its
   due on the music's sync engine, the page in step through a delay for
   this device's output latency); `media status` splits a fan-out's time
-  (rc3: ~6 ms a datagram, the cause unknown). Bench verdict pending:
-  BENCH-PROTOCOL T15 (steps 11, 12).
+  (rc3: ~6 ms a datagram, the cause unknown). rc4 on the bench: the
+  page cast, but a film with DTS sound gave none - the browser cannot
+  decode it, and sent the panels silence. 0.76.0-rc5: whmcast --serve
+  converts such sound as the film plays (ffmpeg; the page lends it the
+  file), and the page says when a browser decodes no sound from a file.
+  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11, 12).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's
   certificate from it, `https://one.local/live` - a secure context, so

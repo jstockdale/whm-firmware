@@ -1,9 +1,10 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc4)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc5)
 
 What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
 `main/whm_color.c`, the type-15 and type-20 code in `main/sync.c`,
 `main/http_svc.c` and (rc4, the sound) `main/whm_la_pkt.c` and MODE L in
-`main/mp3_player.c` do in 0.76.0-rc4, and what the host harnesses
+`main/mp3_player.c` do in 0.76.0-rc5 (and `tools/whmcast.py --serve`'s
+conversion of sound a browser cannot decode, rc5), and what the host harnesses
 (`tools/video/`, `tools/modea/live_harness.c`, `tools/audio/`) check. Where
 something has only been checked on the host, it says so.
 
@@ -23,6 +24,7 @@ a verified announce.
 | Browser → one panel's `/live` → type-15 → every panel | Works. Video file over plain http; screen share and camera through `whmcast.py --serve` (a secure context). Every panel shows each frame on the same 60 Hz grid line. (rc3) JPEG at quality 90 by default, or lossless. | `tools/video` e2e scenarios; `browser_test.py` (headless Chromium) |
 | `tools/whmcast.py` → panels | Works (file or screen). Refusals stop it with the panel's reason and exit 1. (rc3) JPEG at `--quality 90` by default, `--codec rle` for lossless. | `tools_test.py`, e2e scenarios |
 | (rc4) The cast's sound → every panel's speaker, and the browser | Opus, 48 kHz stereo, 128 or 160 kbps, 20 ms packets: every panel plays each sample at its due, on the frames' own clock; the page plays it too, delayed to meet the panels (Bluetooth, speakers, headphones). The page's sound needs a secure context (`whmcast.py --serve`); `whmcast.py --file` sends a file's. Unmeasured on the panels: the decode time. | `tools/modea/live_harness.c` (MODE L's code on a model DAC), `tools/audio/opus_test.c`, the video harness's `sound`, `sound-air`, `sound-refuse`; `browser_test.py`, `tools_test.py` |
+| (rc5) A film whose sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD) | Via `whmcast.py --serve`: converted on the computer by ffmpeg as it plays (the picture copied, the sound stereo Opus), the page lending whmcast the file, seeking and loop; without it the page says the browser decodes no sound from the file. | `tools_test.py` (the lent file's reads, the probe, the remux, the refusals), `browser_test.py` (DTS 5.1 and AC-3 films: the panel gets the film's sound at its level; the clock and a seek; an Opus film played as it is; no ffmpeg: what the page says) |
 | `.whm` on the card → `media play` / `fleet media play` | Works. Every panel computes the same frame on the same grid line; the panel returns to its screen at the end. | `file`, `fleet-late`, `races`, `parser` scenarios |
 | Host → panel card | Works: `PUT /media/<name>` with the write token, or `sync media <host>` between panels. | `upload`, `sanitize` scenarios, `tools_test.py` |
 
@@ -578,6 +580,52 @@ the page sends them), on a connection of its own; the frames' pts and
 the sound's both start at the cast's first frame. A file without sound,
 an ffmpeg without libopus, or a panel before rc4 (404): the frames go on
 without it, and whmcast says so. A screen cast (no `--file`) has no sound.
+
+**Films whose sound the browser cannot decode** (0.76.0-rc5). A film's
+sound is often DTS, AC-3, E-AC-3 or TrueHD; Chrome on Linux decodes none
+of them (AC-3 and E-AC-3 only through Windows' and macOS' own decoders,
+DTS nowhere). It plays the picture and drops the sound without a word -
+on rc4 the page then sent the panels silence, and the bundles were all
+"taken". The owner's film (DTS, 6 channels) gave no sound from the panels or the
+computer; Chromium here does the same with DTS, AC-3 and E-AC-3 films.
+`whmcast.py --serve` now converts it, with ffmpeg on the computer:
+- **What it holds.** When the page is served by `--serve` (it asks
+  `GET /media/hello`; a panel answers 404) and its sound is on, picking a
+  video file first asks whmcast what the file holds: ffprobe, ~0.1 s,
+  reading ~6 MB of it. Sound every browser decodes (AAC, MP3, Opus,
+  Vorbis, FLAC) is played as it is; a file with no sound is said to have
+  none.
+- **The file, lent.** The browser never says where a picked file is, and
+  nothing is copied: whmcast gives ffmpeg `http://127.0.0.1:<port>/media/f/<id>`,
+  a file it can seek, and each read ffmpeg makes is asked of the page
+  (`GET /media/need`, a long poll) and answered with that slice of the
+  page's File (`POST /media/give`), 2 MB at a time, two in flight - one
+  connection of the browser's six to the server for each.
+- **The remux.** The page's `<video>` plays `GET /media/play?id=&t=&a=`:
+  ffmpeg from time t, the picture copied as it is, the sound track a
+  (the file's default) to stereo Opus at 192 kbps (AAC 256 kbps without
+  libopus), Matroska, the file's own timestamps (`-copyts`: the page's
+  clock reads the film's time). The stereo is the usual downmix in
+  floating point - the centre and the surrounds at -3 dB, as a browser
+  mixes 5.1 it can decode - then a limiter at -0.5 dBFS for the peaks a
+  loud 5.1 mix would clip (a 5.1 tone comes out at the level a browser
+  gives it; a test mix with all six channels near full scale clipped
+  56,000 samples in 3.5 s without it, none with it; its 5 ms look-ahead
+  compensated). Everything after is the page's usual path: the panels
+  and this computer get the film's sound.
+- **Seeking** restarts the remux at the new time (~0.2 s); the end, with
+  loop on, restarts it at 0; Play after the end too. The page says what
+  it is doing (the codec, the channels, that whmcast converts it).
+- **Only its own page.** `/media/*` takes the same Host and Origin rule as
+  the frames: another site's page, or a rebound DNS name, gets 403; a
+  file's id is 128 random bits. A file the page stops serving (closed,
+  idle 30 s) is closed and its ffmpeg ended; at most four are lent at
+  once.
+- **Without whmcast** (or without ffmpeg there) the page plays the file as
+  it is, and two seconds in, if the browser has decoded no sound from it,
+  says so: it has none, or its sound is one the browser cannot decode -
+  `whmcast.py --serve` converts those, or cast it with `whmcast.py --file`
+  (ffmpeg decodes it there too).
 
 ### Clients
 

@@ -108,6 +108,16 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc4 (0.76.0-rc5): a film whose sound the browser cannot
+decode - DTS, AC-3, E-AC-3 or TrueHD, common in films; Chrome on Linux
+decodes none of them and played the picture alone - now plays with its
+sound on the panels and the computer when the page is served by
+`whmcast.py --serve` (rc5's, from the source tarball; it needs ffmpeg and
+ffprobe, which whmcast's --file casts need already). The page says what
+it is doing. Seeking such a film restarts the conversion (~0.2 s). The
+firmware change is the page itself; flash every panel so each serves the
+same page. No setting changes.
+
 From 0.76.0-rc3 (0.76.0-rc4): casts carry sound, and run at the frame
 rate asked. The /live page sends its source's sound (a video file's, a
 shared tab's, the camera's microphone) to every panel's speaker, in step

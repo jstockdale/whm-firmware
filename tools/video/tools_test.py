@@ -8,6 +8,11 @@ when the panel's fan-out is late; asks before it uploads (a refusal costs no
 transfer), uploads names with spaces and refuses the ones a panel would;
 whmconv.py keeps GIF frame timing, writes files its --check (the
 firmware's rules) accepts, and leaves no traceback or .part behind.
+(0.76.0-rc5) whmcast --serve converts a file's sound the browser cannot
+decode: the page lends it the file (each range read asked of the page),
+ffprobe says what it holds, /media/play remuxes it from a time - the
+picture copied, the sound stereo Opus, the file's own timestamps - and
+only its own page (Host, Origin) may use any of it.
 usage (repo root): python3 tools/video/tools_test.py [tools_dir]
 Exit 0 = all pass; 1 = a check failed; 2 = a dependency is missing."""
 import os
@@ -232,6 +237,135 @@ try:
     rc, out = run("whmcast.py", "--host", host, "--upload", up, "--token", TOK)
     check(rc == 1 and "507" in out and fp.puts == n0, "a full card: the preflight's 507, and no transfer")
     fp.full = False
+    # ---- (rc5) --serve's /media/*: a file the page lends, its probe, its remux
+    import http.client
+    import json
+    import socket
+    import threading
+    import time
+    port = fp.port + 1 if fp.port < 65000 else 40123
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    e = dict(os.environ)
+    e.pop("WHM_TOKEN", None)
+    srv = subprocess.Popen([sys.executable, "-I", "-u", os.path.join(TOOLS, "whmcast.py"), "--host", host,
+                            "--serve", str(port), "--token", TOK], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, env=e)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.2).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    OWN = {"Host": "localhost:%d" % port}
+
+    def hreq(m, path, body=None, hd=None, tmo=60):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=tmo)
+        c.request(m, path, body=body, headers=dict(OWN, **(hd or {})))
+        r = c.getresponse()
+        return r.status, r.read(), r
+
+    def lend(path, fid, asked):
+        """the page's part: each read whmcast asks for, answered from the file"""
+        fh = open(path, "rb")
+        while True:
+            try:
+                st, b, _ = hreq("GET", "/media/need?id=" + fid)
+            except (OSError, http.client.HTTPException):    # --serve ended
+                return
+            j = json.loads(b or b"{}")
+            if st != 200 or j.get("end"):
+                return
+            for q in j["q"]:
+                fh.seek(q["off"])
+                asked.append((q["off"], q["len"]))
+                hreq("POST", "/media/give?id=%s&q=%d" % (fid, q["q"]), fh.read(q["len"]))
+
+    def lent(path):
+        st, b, _ = hreq("POST", "/media/open", json.dumps({"size": os.path.getsize(path), "name": "x"}).encode(),
+                        {"Origin": "http://localhost:%d" % port, "Content-Type": "application/json"})
+        fid = json.loads(b)["id"] if st == 200 else ""
+        asked = []
+        threading.Thread(target=lend, args=(path, fid, asked), daemon=True).start()
+        return fid, asked
+
+    st, b, _ = hreq("GET", "/media/hello")
+    check(st == 200 and json.loads(b).get("ffmpeg") is True, "(rc5) --serve: /media/hello says it can convert (%s)"
+          % b.decode()[:60])
+    enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    films = [("ac3", "ac3", 2)] + ([("dts", "dca", 6)] if " dca " in enc else [])
+    for name, codec, ch in films:
+        film = os.path.join(tmp, "film_%s.mkv" % name)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f", "lavfi",
+                        "-i", "sine=f=440:sample_rate=48000", "-af",
+                        "aformat=channel_layouts=%s" % ("5.1" if ch == 6 else "stereo"), "-t", "6", "-c:v",
+                        "libx264", "-g", "25", "-c:a", codec, "-strict", "-2", "-y", film], check=True)
+        fid, asked = lent(film)
+        st, b, _ = hreq("GET", "/media/probe?id=" + fid)
+        pj = json.loads(b) if st == 200 else {}
+        au = (pj.get("audio") or [{}])[0]
+        check(pj.get("ok") and pj.get("convert") and au.get("codec") == name and au.get("ch") == ch and
+              abs(pj.get("duration", 0) - 6) < 0.2 and pj.get("video") == "h264",
+              "(rc5) the probe of a %s %d-channel film it was lent: %s" % (name.upper(), ch, b.decode()[:150]))
+        data = open(film, "rb").read()
+        sz = len(data)
+        for rg, want, code in (("bytes=100-199", data[100:200], 206), ("bytes=%d-" % (sz - 7), data[-7:], 206),
+                               ("bytes=-50", data[-50:], 206), ("bytes=%d-" % sz, b"", 416)):
+            st, b, r = hreq("GET", "/media/f/" + fid, hd={"Range": rg})
+            check(st == code and b == want, "(rc5) a lent file read as ffmpeg reads it: %s -> %d, %d bytes, "
+                  "the file's own%s" % (rg, st, len(b), " (%s)" % r.getheader("Content-Range") if code == 206 else ""))
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        c.request("GET", "/media/play?id=%s&t=2&a=0" % fid, headers=OWN)
+        r = c.getresponse()
+        out = b""
+        t0 = time.time()
+        while len(out) < (1 << 20) and time.time() - t0 < 10:
+            x = r.read1(65536)
+            if not x:
+                break
+            out += x
+        c.close()
+        mkv = os.path.join(tmp, "remux_%s.mkv" % name)
+        open(mkv, "wb").write(out)
+        pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels",
+                             "-of", "csv=p=0", mkv], capture_output=True, text=True).stdout.split()
+        pts = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                              "packet=pts_time", "-read_intervals", "%+#1", "-of", "csv=p=0", mkv],
+                             capture_output=True, text=True).stdout.split()
+        check(r.status == 200 and r.getheader("Content-Type") == "video/x-matroska" and pr == ["h264", "opus,2"] and
+              pts and abs(float(pts[0]) - 2.0) < 0.05,
+              "(rc5) /media/play from 2 s: Matroska, the picture copied, the sound stereo Opus, its clock the "
+              "film's (%s; first sound at %s s)" % (pr, pts[:1]))
+        ranges = sorted(set(asked))
+        check(ranges and sum(n for _, n in ranges) <= 3 * sz + (4 << 20),
+              "(rc5) what was asked of the page: %d reads, %.1f MB of a %.1f MB film" % (
+                  len(asked), sum(n for _, n in asked) / 1e6, sz / 1e6))
+        st, b, _ = hreq("POST", "/media/close?id=" + fid, b"", {"Origin": "http://localhost:%d" % port})
+        st2, b2, _ = hreq("GET", "/media/probe?id=" + fid)
+        check(st == 200 and st2 == 404, "(rc5) closed by its page: no longer lent (%d)" % st2)
+    aac = os.path.join(tmp, "film_aac.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f", "lavfi",
+                    "-i", "sine=f=440:sample_rate=48000", "-t", "3", "-c:v", "libx264", "-c:a", "aac", "-y", aac],
+                   check=True)
+    fid, _ = lent(aac)
+    st, b, _ = hreq("GET", "/media/probe?id=" + fid)
+    check(st == 200 and json.loads(b).get("convert") is False,
+          "(rc5) an AAC film: nothing to convert - the browser plays it as it is (%s)" % b.decode()[:90])
+    bad = []
+    for m, pth, hd in (("GET", "/media/hello", {"Origin": "http://evil.example"}),
+                       ("GET", "/media/hello", {"Host": "evil.example:%d" % port}),
+                       ("POST", "/media/open", {"Origin": "http://evil.example"}),
+                       ("GET", "/media/f/" + fid, {"Host": "rebound.example:%d" % port, "Range": "bytes=0-9"}),
+                       ("GET", "/media/play?id=%s&t=0&a=0" % fid, {"Origin": "http://evil.example"})):
+        st, _, _ = hreq(m, pth, b'{"size":5}' if m == "POST" else None, hd)
+        bad.append(st)
+    check(bad == [403] * 5, "(rc5) /media/* only for its own page: a foreign Origin or a rebound Host -> %s" % bad)
+    st, _, _ = hreq("GET", "/media/probe?id=" + "0" * 32)
+    check(st == 404, "(rc5) an id it never lent: 404")
+    srv.terminate()
+    so_ = srv.communicate(timeout=10)[0]
+    check("Traceback" not in so_, "(rc5) --serve: no traceback (%r)" % so_[-120:])
     fp.close()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

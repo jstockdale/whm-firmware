@@ -25,7 +25,12 @@ bundles, one stream, every sample counted, pts on the frames' clock, the
 encoder's pre-skip said - and decoded (components/opus, as a panel decodes
 it) it is the file's 440 Hz tone at its level; the page plays it here
 delayed to meet the panels; 'on the panels' off stops it; a panel whose
-firmware has no /stream/audio (404) turns it off, saying why.
+firmware has no /stream/audio (404) turns it off, saying why. (0.76.0-rc5)
+A film whose sound the browser cannot decode (DTS 5.1, AC-3): via --serve
+the page says so, lends whmcast the file and plays its remux, and the
+panel gets the film's tone at its level; the clock is the film's, a seek
+lands where it should; an AAC film plays as it is; without ffmpeg the page
+says that the browser decodes no sound from it.
 usage (repo root): python3 tools/video/browser_test.py [srcdir] [tools_dir]
 Exit 0 = pass; 1 = a check failed; 2 = a dependency is missing."""
 import os
@@ -554,6 +559,65 @@ try:
         fp.no_sound = False
         check(not off and "firmware takes no sound" in why,
               "(rc4) a panel without /stream/audio (404): the page stops the sound and says why (%r)" % why[:80])
+        # (rc5) FILMS WHOSE SOUND THE BROWSER CANNOT DECODE: whmcast converts it
+        # (the 404 above turned 'on the panels' off: on again, as a person would)
+        pg.evaluate("document.getElementById('sp').checked=true;"
+                    "document.getElementById('sp').dispatchEvent(new Event('change'))")
+        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+        films = ([("dts", "dca", "5.1")] if " dca " in enc else []) + [("ac3", "ac3", "stereo")]
+        for name, codec, lay in films:
+            film = os.path.join(tmp, "film_%s.mkv" % name)
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f",
+                            "lavfi", "-i", "sine=f=440:sample_rate=48000", "-af",
+                            "volume=0.6,aformat=channel_layouts=%s" % lay, "-t", "12", "-c:v", "libvpx-vp9",
+                            "-g", "25", "-c:a", codec, "-strict", "-2", "-y", film], check=True)
+            with fp.lock:
+                fp.sound.clear()
+            pg.set_input_files("#bf", film)
+            pg.wait_for_selector("#go:enabled", timeout=8000)
+            time.sleep(0.6)
+            note, vs = txt(pg, "#fsn"), pg.evaluate("document.getElementById('v').src")
+            pg.click("#go")
+            time.sleep(4.0)
+            ct = pg.evaluate("document.getElementById('v').currentTime")
+            with fp.lock:
+                snd = list(fp.sound)          # its level: before the seek's gap
+            pg.evaluate("(()=>{const s=document.getElementById('seek');s.value=500;s.dispatchEvent(new Event('input'))})()")
+            time.sleep(1.5)
+            sk = pg.evaluate("[document.getElementById('v').src, document.getElementById('v').currentTime, "
+                             "document.getElementById('tm').textContent]")
+            pg.click("#go")
+            time.sleep(0.3)
+            check(name.upper() in note and "whmcast converts it" in note and "/media/play?" in vs,
+                  "(rc5) a %s film via --serve: the page says the browser cannot decode its sound and plays "
+                  "whmcast's remux (%r)" % (name.upper(), note[:90]))
+            fq, rms, want = 0, 0, 1
+            if have_dec and snd:
+                raw = os.path.join(tmp, "film.pk")
+                with open(raw, "wb") as f:
+                    for x in snd:
+                        for pk in x[5]:
+                            f.write(bytes([len(pk) & 255, len(pk) >> 8]) + pk)
+                r = subprocess.run([dec, "raw", raw, raw + ".s16", "312"], capture_output=True, text=True)
+                fq, rms = tone(open(raw + ".s16", "rb").read()) if r.returncode == 0 else (0, 0)
+                want = tone(subprocess.run(["ffmpeg", "-v", "error", "-i", film, "-af",       # downmixed in float,
+                                            "aformat=sample_fmts=flt:channel_layouts=stereo",   # as a browser does
+                                            "-f", "s16le", "-ar", "48000", "-"], capture_output=True).stdout)[1]
+            check(len(snd) >= 25 and fq == 440 and abs(rms - want) < 0.15 * want,
+                  "(rc5) ...and the panel gets the film's own sound: %d bundles, %d Hz, RMS %.0f (the film's %.0f, "
+                  "downmixed as a browser does)" % (len(snd), fq, rms, want))
+            check(3.0 <= ct <= 5.5 and "&t=6.000" in sk[0] and 6.0 <= sk[1] <= 8.5 and sk[2].endswith("/ 0:12"),
+                  "(rc5) ...its clock is the film's: %.1f s after 4 s; a seek to half restarts the remux at 6 s "
+                  "(%.1f s 1.5 s later, %r)" % (ct, sk[1], sk[2]))
+        aac = os.path.join(tmp, "film_aac.mkv")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f", "lavfi",
+                        "-i", "sine=f=440:sample_rate=48000", "-t", "4", "-c:v", "libvpx-vp9", "-c:a", "libopus",
+                        "-y", aac], check=True)
+        pg.set_input_files("#bf", aac)
+        pg.wait_for_selector("#go:enabled", timeout=8000)
+        time.sleep(3.0)
+        check(pg.evaluate("document.getElementById('v').src").startswith("blob:") and not txt(pg, "#fsn"),
+              "(rc5) a film the browser decodes (Opus): played as it is, nothing said")
         check(not errs, "no page errors (%s)" % errs[:2])
         # ---- 3: only its own page may push frames through it (review #14):
         # another site's page (Origin) or a rebound DNS name (Host) gets 403
@@ -573,6 +637,33 @@ try:
             check(code == 403 and fp.stats()["frames"] == n0,
                   "--serve refuses a frame from %s (got %s, panel saw %d)" %
                   (what, code, fp.stats()["frames"] - n0))
+        # ---- 4: (rc5) --serve without ffmpeg: nothing converts, the page says why there is no sound
+        port2 = free_port()
+        srv2 = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
+                                 "127.0.0.1:%d" % fp.port, "--serve", str(port2), "--token", fp.token],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                env=dict(os.environ, PATH="/nonexistent"))
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port2), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            pg2 = b.new_page()
+            pg2.goto("http://localhost:%d/live" % port2)
+            pg2.set_input_files("#bf", os.path.join(tmp, "film_%s.mkv" % films[0][0]))
+            pg2.wait_for_selector("#go:enabled", timeout=8000)
+            time.sleep(3.5)
+            note = txt(pg2, "#fsn")
+            check(pg2.evaluate("document.getElementById('v').src").startswith("blob:") and
+                  "decodes no sound from this file" in note and "whmcast.py --serve converts" in note,
+                  "(rc5) --serve without ffmpeg: the %s film plays as it is, and the page says the browser decodes "
+                  "no sound from it (%r)" % (films[0][0].upper(), note[:80]))
+            pg2.close()
+        finally:
+            srv2.terminate()
+            srv2.wait()
         b.close()
 except SystemExit:
     pass

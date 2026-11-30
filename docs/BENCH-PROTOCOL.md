@@ -395,11 +395,20 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        browser reports). Screen share of a tab with "share audio": the
        same. The panel's own page (plain http): the sound controls off,
        and it says why.
+    f. (0.76.0-rc5) A film whose sound the browser cannot decode (DTS,
+       AC-3; `ffprobe` says which), through the page served by rc5's
+       `whmcast.py --serve`. PASS: under the file's controls the page says
+       its sound is DTS (or AC3), that whmcast converts it; the film's
+       sound on the panels and from the computer, together; a seek
+       (the bar) lands where it was put and the sound follows within
+       ~0.5 s; loop on, the end starts it again. Record whmcast's lines
+       and `media status`'s sound lines on One during the film.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after
 11, and the clip of the gradient; (rc4) every panel's `media status`
-after 12b and 12c, the clapper clip, and the slider settings of 12e.
+after 12b and 12c, the clapper clip, and the slider settings of 12e;
+(rc5) the film's codec and what the page said in 12f.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the

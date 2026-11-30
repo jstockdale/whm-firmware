@@ -23,7 +23,11 @@ page writes), a few KB each; --codec rle sends them lossless (~4 B a pixel
 of video - the fan-out to the other panels then takes ~10 x as long, and
 they may miss frames: whmcast says so when the panel reports it). (0.76.0-rc4)
 A --file's sound goes too - Opus, 20 ms packets, beside the frames on their
-clock (--sound off to leave it). Uploads ask the panel first (GET
+clock (--sound off to leave it). (0.76.0-rc5) --serve converts a file's
+sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD - Chrome on
+Linux decodes none of them): the page lends it the file, read by ffmpeg
+here as the page plays a remux of it - the picture as it is, the sound
+stereo Opus (it needs ffmpeg and ffprobe on PATH). Uploads ask the panel first (GET
 /upload), so a refusal never costs the transfer. Exit 0 ok, 1 the panel
 refused or the link failed, 2 bad arguments or a missing dependency.
 """
@@ -31,8 +35,10 @@ import argparse
 import http.client
 import io
 import http.server
+import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -325,6 +331,194 @@ def screen_frames(w, h):
             yield im.resize((w, h), getattr(Image, "Resampling", Image).LANCZOS).tobytes()
 
 
+# ---- (0.76.0-rc5) SOUND THE BROWSER CANNOT DECODE. A film's sound is often
+# DTS, AC-3, E-AC-3 or TrueHD, and a browser decodes none of them on Linux
+# (Chrome: AC-3/E-AC-3 only through Windows' and macOS' own decoders, DTS
+# nowhere): it plays the picture and drops the sound without a word, and
+# the page then sends the panels silence. --serve converts it here with
+# ffmpeg. The browser never tells this server where the file is, so the
+# page lends it: ffmpeg reads http://127.0.0.1:<port>/media/f/<id> as any
+# file it can seek, and each read is asked of the page (GET /media/need),
+# which answers with that slice of its File (POST /media/give) - nothing
+# copied to disk. /media/play remuxes it live from a time t: the picture
+# copied as it is, the sound to Opus, stereo, the file's own timestamps
+# kept (-copyts: the <video> clock reads the file's time) - and the page's
+# <video> plays that, so the panels and this computer get the real sound.
+
+BROWSER_SOUND = {"aac", "mp3", "opus", "vorbis", "flac"}   # every browser decodes these
+MEDIA_CHUNK = 2 << 20             # a read asked of the page
+MEDIA_AHEAD = 2                   # reads in flight per reader
+MEDIA_FILES = 4                   # files lent at once (the oldest closed)
+MEDIA_IDLE_S = 30                 # a file the page stops serving is closed
+
+
+class Lent:
+    """A file the page lends: its reads asked of the page, its answers kept
+    until the reader takes them."""
+
+    def __init__(self, size, name):
+        self.id = secrets.token_hex(16)  # unguessable: only its page and ffmpeg know it
+        self.size, self.name = size, name
+        self.cv = threading.Condition()
+        self.want, self.got, self.dropped, self.q = [], {}, set(), 0
+        self.seen, self.closed, self.procs = time.monotonic(), False, set()
+
+    def ask(self, off, n):
+        with self.cv:
+            self.q += 1
+            self.want.append((self.q, off, n))
+            self.cv.notify_all()
+            return self.q
+
+    def wait(self, q, tmo=20):
+        end = time.monotonic() + tmo
+        with self.cv:
+            while q not in self.got and not self.closed:
+                r = end - time.monotonic()
+                if r <= 0:
+                    return None
+                self.cv.wait(r)
+            return self.got.pop(q, None)
+
+    def drop(self, qs):
+        """a reader gone: what it asked is no longer wanted"""
+        with self.cv:
+            qs = set(qs)
+            self.want = [w for w in self.want if w[0] not in qs]
+            for q in qs:
+                if self.got.pop(q, None) is None:
+                    self.dropped.add(q)
+
+    def need(self, tmo=20):
+        end = time.monotonic() + tmo
+        with self.cv:
+            self.seen = time.monotonic()
+            while not self.want and not self.closed:
+                r = end - time.monotonic()
+                if r <= 0:
+                    break
+                self.cv.wait(r)
+            self.seen = time.monotonic()
+            w, self.want = self.want, []
+            return w
+
+    def give(self, q, b):
+        with self.cv:
+            if q in self.dropped:
+                self.dropped.discard(q)
+            elif not self.closed:
+                self.got[q] = b
+                self.cv.notify_all()
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            self.want, self.got = [], {}
+            self.cv.notify_all()
+            procs = list(self.procs)
+        for p in procs:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+
+class Media:
+    """--serve's /media/*: the files the page lends, their probe, their remux."""
+
+    def __init__(self, port):
+        self.port, self.lock, self.files = port, threading.Lock(), {}
+        self.ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        self.opus = False
+        if self.ffmpeg:
+            try:
+                enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
+                                     text=True, timeout=20).stdout
+                self.opus = "libopus" in enc
+            except (OSError, subprocess.TimeoutExpired):
+                self.ffmpeg = False
+        threading.Thread(target=self.reap, daemon=True).start()
+
+    def url(self, f):
+        return "http://127.0.0.1:%d/media/f/%s" % (self.port, f.id)
+
+    def open(self, size, name):
+        f = Lent(size, name)
+        with self.lock:
+            self.files[f.id] = f
+            old = sorted(self.files.values(), key=lambda x: x.seen)[:-MEDIA_FILES]
+        for o in old:
+            self.close(o.id)
+        return f
+
+    def get(self, fid):
+        with self.lock:
+            return self.files.get(fid or "")
+
+    def close(self, fid):
+        with self.lock:
+            f = self.files.pop(fid or "", None)
+        if f:
+            f.close()
+
+    def reap(self):
+        while True:
+            time.sleep(5)
+            with self.lock:
+                idle = [f.id for f in self.files.values() if time.monotonic() - f.seen > MEDIA_IDLE_S]
+            for fid in idle:
+                self.close(fid)
+
+    def close_all(self):
+        with self.lock:
+            ids = list(self.files)
+        for fid in ids:
+            self.close(fid)
+
+    def probe(self, f):
+        """what the file holds, and whether its sound needs converting"""
+        try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                "format=duration:stream=index,codec_type,codec_name,channels:"
+                                "stream_disposition=default:stream_tags=language", "-of", "json",
+                                self.url(f)], capture_output=True, text=True, timeout=60)
+            j = json.loads(r.stdout or "{}")
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            return {"ok": 0, "why": "ffprobe: %s" % e}
+        st = j.get("streams") or []
+        if r.returncode or not st:
+            return {"ok": 0, "why": (r.stderr.strip().splitlines() or ["ffprobe read nothing"])[-1][:160]}
+        au = [s for s in st if s.get("codec_type") == "audio"]
+        vi = [s for s in st if s.get("codec_type") == "video"]
+        pick = next((i for i, s in enumerate(au) if (s.get("disposition") or {}).get("default")), 0)
+        try:
+            dur = float((j.get("format") or {}).get("duration") or 0)
+        except ValueError:
+            dur = 0.0
+        a = au[pick] if au else None
+        return {"ok": 1, "duration": dur, "video": vi[0].get("codec_name") if vi else None,
+                "audio": [{"codec": s.get("codec_name"), "ch": s.get("channels"),
+                           "lang": (s.get("tags") or {}).get("language")} for s in au],
+                "a": pick, "convert": bool(a) and a.get("codec_name") not in BROWSER_SOUND,
+                "to": "Opus" if self.opus else "AAC"}
+
+    def remux(self, f, t, a):
+        """the file from t (s), its picture copied, its sound a-th track to
+        stereo Opus (AAC without libopus), its own timestamps - Matroska.
+        The stereo: the usual downmix in floating point (the centre and the
+        surrounds at -3 dB, as a browser mixes 5.1 it can decode), then a
+        limiter at -0.5 dBFS for the peaks a loud 5.1 mix would clip (only
+        they are touched; its 5 ms look-ahead compensated, so the sound
+        keeps its place against the picture)"""
+        cmd = ["ffmpeg", "-nostdin", "-v", "error"]
+        if t > 0:
+            cmd += ["-ss", "%.3f" % t]
+        cmd += ["-copyts", "-i", self.url(f), "-map", "0:v:0?", "-map", "0:a:%d" % a, "-c:v", "copy",
+                "-af", "aformat=channel_layouts=stereo,alimiter=limit=0.944:level=0:latency=1"]
+        cmd += (["-c:a", "libopus", "-b:a", "192k"] if self.opus else ["-c:a", "aac", "-b:a", "256k"])
+        return cmd + ["-f", "matroska", "pipe:1"]
+
+
 def serve(host, port, tokens):
     tok = tokens.get(host)
     if not tok:
@@ -335,6 +529,8 @@ def serve(host, port, tokens):
         print("whmcast: %s gave no /live page (%s %s)" % (host, st or "", page))
         return 1
     lock = threading.Lock()
+    media = Media(port)               # (rc5) sound the browser cannot decode
+    mine = ("localhost:%d" % port, "127.0.0.1:%d" % port)
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -349,32 +545,169 @@ def serve(host, port, tokens):
 
         def reply(self, code, ctype, body):
             b = body.encode() if isinstance(body, str) else body
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(b)))
-            self.end_headers()
-            self.wfile.write(b)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            except OSError:                  # the page went (a reload, a closed tab)
+                self.close_connection = True
 
-        def do_GET(self):
-            if urllib.parse.urlparse(self.path).path in ("/", "/live"):
-                self.reply(200, "text/html", page)
-            else:
-                self.reply(404, "text/plain", "only /live here")
-
-        def do_POST(self):
-            u = urllib.parse.urlparse(self.path)
-            n = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(n)
+        def own(self):
             # ONLY ITS OWN PAGE (0.74.2 review #14): this server adds the token,
             # so any web page in the browser could POST frames through it. A
             # browser names the page's origin; it must be this server (and
             # the Host header must be it too - a rebound DNS name is not).
-            mine = ("localhost:%d" % port, "127.0.0.1:%d" % port)
+            # (rc5) The same for /media/*: a file the page lends is the
+            # page's; ffmpeg's own reads come as 127.0.0.1:<port>, no Origin.
             org = self.headers.get("Origin")
-            if self.headers.get("Host", "") not in mine or (
-                    org is not None and org not in ["http://" + h for h in mine]):
+            return self.headers.get("Host", "") in mine and (
+                org is None or org in ["http://" + h for h in mine])
+
+        def jreply(self, code, obj):
+            self.reply(code, "application/json", json.dumps(obj))
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            if u.path in ("/", "/live"):
+                return self.reply(200, "text/html", page)
+            if not u.path.startswith("/media/"):
+                return self.reply(404, "text/plain", "only /live here")
+            if not self.own():
+                return self.reply(403, "text/plain", "whmcast --serve lends files only to its own page")
+            q = dict(urllib.parse.parse_qsl(u.query))
+            if u.path == "/media/hello":
+                return self.jreply(200, {"ok": 1, "ffmpeg": media.ffmpeg, "opus": media.opus})
+            if u.path.startswith("/media/f/"):
+                return self.lent(media.get(u.path[len("/media/f/"):]))
+            f = media.get(q.get("id"))
+            if not f:
+                return self.jreply(404, {"end": 1, "why": "no such file here (closed, or idle 30 s)"})
+            if u.path == "/media/need":
+                w = f.need()
+                if f.closed:
+                    return self.jreply(200, {"end": 1})
+                return self.jreply(200, {"q": [{"q": i, "off": o, "len": n} for i, o, n in w]})
+            if u.path == "/media/probe":
+                return self.jreply(200, media.probe(f))
+            if u.path == "/media/play":
+                try:
+                    t, a = max(0.0, float(q.get("t", "0"))), max(0, int(q.get("a", "0")))
+                except ValueError:
+                    return self.reply(400, "text/plain", "t (s) and a (the sound's track)")
+                return self.play(f, t, a)
+            self.reply(404, "text/plain", "no such /media/ path")
+
+        def lent(self, f):
+            """ffmpeg's read of a lent file: a range, asked of the page in
+            chunks, MEDIA_AHEAD in flight"""
+            if not f:
+                return self.reply(404, "text/plain", "no such file")
+            m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", "bytes=0-"))
+            if not m or not (m.group(1) or m.group(2)):
+                return self.reply(416, "text/plain", "a byte range")
+            if m.group(1):
+                s0, e = int(m.group(1)), min(int(m.group(2) or f.size - 1), f.size - 1)
+            else:                                    # the last n bytes
+                s0, e = max(0, f.size - int(m.group(2))), f.size - 1
+            if s0 >= f.size or e < s0:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % f.size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (s0, e, f.size))
+            self.send_header("Content-Length", str(e - s0 + 1))
+            self.end_headers()
+            off = nxt = s0
+            fly = []
+            try:
+                while off <= e:
+                    while len(fly) < MEDIA_AHEAD and nxt <= e:
+                        n = min(MEDIA_CHUNK, e - nxt + 1)
+                        fly.append((f.ask(nxt, n), n))
+                        nxt += n
+                    q, n = fly.pop(0)
+                    b = f.wait(q)
+                    if b is None or len(b) != n:     # the page gone, or a short read
+                        break
+                    self.wfile.write(b)
+                    off += n
+            except OSError:                          # ffmpeg seeked: it closed this read
+                pass
+            f.drop([q for q, _ in fly])
+            self.close_connection = True
+
+        def play(self, f, t, a):
+            """the lent file remuxed live from t: what the page's <video> plays"""
+            p = subprocess.Popen(media.remux(f, t, a), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            f.procs.add(p)
+            err = []
+            threading.Thread(target=lambda: err.append(p.stderr.read()[-600:]), daemon=True).start()
+            print("whmcast: playing the page's file from %d:%02d, its sound converted to %s" % (
+                int(t) // 60, int(t) % 60, "Opus" if media.opus else "AAC"))
+            self.send_response(200)
+            self.send_header("Content-Type", "video/x-matroska")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                while True:
+                    b = p.stdout.read1(65536)
+                    if not b:
+                        break
+                    self.wfile.write(b)
+            except OSError:                          # the page moved on (a seek, a new file)
+                pass
+            finally:
+                p.kill()
+                p.wait()
+                f.procs.discard(p)
+                e = err[0].decode("utf-8", "replace").strip() if err and err[0] else ""
+                if e and not f.closed:
+                    print("whmcast: ffmpeg: %s" % e.splitlines()[-1][:200])
+            self.close_connection = True
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path)
+            n = int(self.headers.get("Content-Length", "0"))
+            if not self.own():
+                self.rfile.read(n)
                 return self.reply(403, "text/plain",
                                   "whmcast --serve takes frames only from its own page")
+            if n > MEDIA_CHUNK + 4096:
+                return self.reply(413, "text/plain", "too large")
+            body = self.rfile.read(n)
+            if u.path.startswith("/media/"):         # (rc5) a lent file
+                q = dict(urllib.parse.parse_qsl(u.query))
+                if u.path == "/media/open":
+                    if not media.ffmpeg:
+                        return self.jreply(503, {"ok": 0, "why": "no ffmpeg/ffprobe on this computer"})
+                    try:
+                        j = json.loads(body or b"{}")
+                        size = int(j["size"])
+                    except (ValueError, KeyError, TypeError):
+                        return self.reply(400, "text/plain", "{size, name}")
+                    if not 0 < size < 1 << 44:
+                        return self.reply(400, "text/plain", "size")
+                    return self.jreply(200, {"id": media.open(size, str(j.get("name", ""))[:200]).id})
+                if u.path == "/media/close":
+                    media.close(q.get("id"))
+                    return self.reply(200, "text/plain", "closed")
+                if u.path == "/media/give":
+                    f = media.get(q.get("id"))
+                    if not f:
+                        return self.jreply(404, {"end": 1})
+                    try:
+                        f.give(int(q.get("q", "")), body)
+                    except ValueError:
+                        return self.reply(400, "text/plain", "q")
+                    return self.reply(200, "text/plain", "ok")
+                return self.reply(404, "text/plain", "no such /media/ path")
             if u.path not in ("/stream/frame", "/stream/audio"):   # (rc4) the sound
                 return self.reply(404, "text/plain", "only /stream/frame and /stream/audio here")
             hd = auth(tok)                   # the page's own token wins
@@ -385,12 +718,16 @@ def serve(host, port, tokens):
             self.reply(code or 502, "text/plain", txt if code else "panel unreachable: " + txt)
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+    srv.daemon_threads = True
     print("whmcast: serving %s's cast page - open http://localhost:%d/live" % (host, port))
     print("         (frames and sound go to http://%s/stream/ with the token; Ctrl-C ends)" % host)
+    print("         (rc5) a file's sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD) is " +
+          ("converted here by ffmpeg" if media.ffmpeg else "NOT converted: no ffmpeg/ffprobe on PATH"))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    media.close_all()
     return 0
 
 
