@@ -15,18 +15,23 @@ with every panel on 'fleet pattern walker'.
   python3 whm_bench.py --port /dev/ttyACM0 --watch /dev/ttyACM1
   python3 whm_bench.py --only A,B,C            # some sections (letters below)
   python3 whm_bench.py --skip I --ask
+  python3 whm_bench.py --only J --fire-source http://192.168.1.20:8673
 
 Sections: A One itself; B the fleet; C trust (the door); D display;
 E walker; F media and music (the music screen's look - 'mp3 span', 'mp3
 layout wall' - set and put back; the rest read-only unless --media /
 --music, which also shows the one display across the strip in a show); G
-sound; H the OTA's skip path; I persistence (reboots REBOOT_PANEL); K
-restore (always runs, even after a failure or Ctrl-C).
+sound; H the OTA's skip path; I persistence (reboots REBOOT_PANEL); J the
+fire (0.76.0: Naomi's demo on every panel; with --fire-source, or a source
+One already has, the live fire - one source, the same snapshots on every
+panel, one across the strip, rotation, the frame); K restore (always runs,
+even after a failure or Ctrl-C).
 
 What it changes, and puts back: the patterns and screens (it ends on
 'pattern walker'), a text banner (cleared), the walker's inputs and speed
 (auto, at the speed it found), the life palette (the one it found), each
-panel's music layout and span setting (rc10: as it found them). It
+panel's music layout and span setting (rc10: as it found them), each
+panel's fire settings and One's fire source (0.76.0: as it found them). It
 reboots one panel in I (--no-reboot skips it). It never touches Wi-Fi, a
 name, brightness, the clock, the SD card, the SSH keys or the fleet key; the
 one identity it plants - 'Bench', heard from this computer, pending - it
@@ -39,7 +44,7 @@ Everything goes to an output folder: the consoles' logs (One's and each
 Exit 0: no FAIL; 1: a FAIL; 2: a dependency, the port or the setup.
 """
 # ==================== EDIT IF NEEDED ====================
-VERSION = "0.75.0-rc1"            # what every panel should run
+VERSION = "0.76.0-rc1"            # what every panel should run
 PANELS = ["One", "Two", "Three"]  # the fleet; the FIRST is the anchor, on USB
 ONE_HOST = "one.local"            # the anchor's address (mDNS name or IP)
 ONE_MAC = "9C:CC:01:FB:84:B8"     # finds the anchor's USB port (/dev/serial/by-id)
@@ -564,6 +569,38 @@ def brief_of(s):
     for k in ("up", "key", "strict", "pins", "pend", "heap", "hmin", "tsf", "rssi"):
         d[k] = int(d[k])
     return d
+
+
+FIRE_BRIEF = re.compile(r"fire brief: dig=(?P<dig>[0-9a-f]{8}) seq=(?P<lo>\d+)-(?P<hi>\d+) "
+                        r"from=(?P<frm>\S+) live=(?P<live>\d+) shows=(?P<shows>\S+) "
+                        r"stale=(?P<stale>\d) role=(?P<role>\S+) demo=(?P<demo>\S+) "
+                        r"mode=(?P<mode>\S+) ms=(?P<ms>[\d.]+)")
+FIRE_SET = re.compile(r"fire: (?P<mode>each|one), span (?P<span>on|off), frame (?P<frame>on|off), "
+                      r"names (?P<names>on|off), rotate (?:off|every (?P<rot>\d+) s), full blaze "
+                      r"at (?P<rate>[\d.]+) MB/s, demo (?P<demo>\S+)")
+
+
+def fire_brief_of(s):
+    m = FIRE_BRIEF.search(s)
+    if not m:
+        return None
+    d = m.groupdict()
+    for k in ("lo", "hi", "live", "stale"):
+        d[k] = int(d[k])
+    d["ms"] = float(d["ms"])
+    return d
+
+
+def fire_set_of(s):
+    m = FIRE_SET.search(s)
+    return m.groupdict() if m else None
+
+
+def fire_set_lines(st):
+    """the lines that put a panel's fire settings back as they were"""
+    return ["fire %s" % st["mode"], "fire span %s" % st["span"], "fire frame %s" % st["frame"],
+            "fire names %s" % st["names"], "fire rotate %s" % (st["rot"] or "off"),
+            "fire maxrate %s" % st["rate"], "fire demo %s" % st["demo"]]
 
 
 def trust_of(s):
@@ -1599,6 +1636,116 @@ class Bench:
             R.check(c.drops, "I05", "%s's USB port went away and came back (%d)" % (p, len(c.drops)),
                     warn_only=True)
 
+    # -- J: the fire (0.76.0) -------------------------------------------------------------------
+    def fire_briefs(self):
+        return self.query("fire brief", r"^fire brief: ", fire_brief_of)
+
+    def fire_same(self, tries=6):
+        """every panel holds the same snapshots: the same digest over the
+        same seqs (a beacon landing between two answers: asked again)"""
+        fb = {}
+        for _ in range(tries):
+            fb = self.fire_briefs()
+            got = [fb.get(p) for p in PANELS]
+            if all(got) and len({(b["dig"], b["lo"], b["hi"]) for b in got}) == 1:
+                return True, fb
+            time.sleep(0.7)
+        return False, fb
+
+    def sec_J(self):
+        R = self.rep
+        R.section("J", "the fire (Naomi Most's fireplace)")
+        if not self.fleet_ok:
+            R.skip("J", "One is not the anchor")
+            return
+        sets0 = self.query("fire settings", r"^fire: (each|one), ", fire_set_of)
+        if not all(sets0.get(p) for p in PANELS):
+            R.fail("J01", "'fire settings' from every panel (a panel without 0.76?): %s" %
+                   {p: bool(sets0.get(p)) for p in PANELS})
+            return
+        L, _ = self.one.run("fire", settle=1.5)
+        src0 = next((m.group(1) for m in (re.match(r"^fire: source (\S+) - ", t) for t in L) if m),
+                    None)
+        R.ok("J01", "the fire's settings, as found: %s; One's source: %s" %
+             ({p: "%s/%s" % (sets0[p]["mode"], sets0[p]["demo"]) for p in PANELS}, src0 or "none"))
+        try:
+            self.fire_run(src0)
+        finally:
+            self.fire_restore(sets0, src0)
+
+    def fire_run(self, src0):
+        R = self.rep
+        n = len(PANELS)
+        for line in ("fire each", "fire span on", "fire frame on", "fire names on",
+                     "fire rotate off", "fire demo all"):
+            self.one.run("fleet " + line, settle=0.6)
+        self.one.run("fleet pattern fire", settle=4.0)
+        self.shows(r"^pattern:fire$", "J02", "fleet pattern fire")
+        fb = self.fire_briefs()
+        R.check(all(fb.get(p) and fb[p]["demo"] == "all" and fb[p]["shows"] not in ("-", "embers")
+                    for p in PANELS), "J02",
+                "'fire demo': Naomi's scenarios on every panel (%s)" %
+                {p: (fb[p]["shows"] if fb.get(p) else "no answer") for p in PANELS})
+        R.look("J02", "her scenarios: one fire per scenario, brightest first, across the strip")
+        ms = {p: fb[p]["ms"] for p in PANELS if fb.get(p)}
+        R.check(ms and max(ms.values()) < 8.0, "J03", "drawing a frame, ms (each panel's "
+                "average): %s - under 8 of the 16.7 a frame has" % ms, warn_only=True)
+        url = self.a.fire_source or src0
+        if not url:
+            R.skip("J04", "the live fire: One has no source - --fire-source http://<host>:8673 "
+                   "(Naomi's server, the /api/torrents patch) to run it")
+            return
+        if self.a.fire_source and self.a.fire_source != src0:
+            self.one.run("fire source %s" % self.a.fire_source, settle=1.0)
+        self.one.run("fleet fire demo off", settle=8.0)
+        same, fb = self.fire_same()
+        live = fb[self.me]["live"] if fb.get(self.me) else 0
+        R.check(same and all(fb[p]["frm"] == self.me for p in PANELS) and fb[self.me]["role"] == "src",
+                "J04", "the live fire: One polls %s, every panel holds its snapshots - %s live "
+                "(%s)" % (url, live, {p: (("%s %s-%s %s" % (fb[p]["dig"], fb[p]["lo"], fb[p]["hi"],
+                                                          fb[p]["frm"])) if fb.get(p) else "no answer")
+                                     for p in PANELS}))
+        L, _ = self.one.run("fire", settle=1.5)
+        ago = next((float(m.group(1)) for m in (re.search(r"last answer ([\d.]+) s ago", t)
+                                                for t in L) if m), None)
+        R.check(ago is not None and ago < 10.0, "J05", "One's last answer from the server: %s" %
+                ("%.1f s ago" % ago if ago is not None else "none (%s)" %
+                 next((t for t in L if t.startswith("fire: source")), "no source line")))
+        if live == 0:
+            R.look("J06", "embers on every panel: no torrent moved data in the last minute")
+        else:
+            R.look("J06", "'fire each': a fire per live torrent (%d live), in id order across "
+                   "the strip" % live)
+        self.one.run("fleet fire one", settle=3.0)
+        same, fb = self.fire_same()
+        shows = {p: fb[p]["shows"] if fb.get(p) else "no answer" for p in PANELS}
+        R.check(same and (live == 0 or all(shows[p] == "1/%d" % n for p in PANELS)), "J07",
+                "'fire one': the liveliest torrent across all %d panels (%s)" % (n, shows))
+        R.look("J07", "one fire across the strip - the liveliest torrent")
+        self.one.run("fleet fire rotate 10", settle=1.0)
+        R.look("J08", "'fire rotate 10': every 10 s the next live torrent, its name across the "
+               "strip at each turn")
+        time.sleep(11.0)
+        self.one.run("fleet fire rotate off", settle=1.0)
+        self.one.run("fleet fire frame off", settle=2.0)
+        R.look("J09", "'fire frame off': the fire edge to edge, no furnace")
+        self.one.run("fleet fire frame on", settle=1.0)
+
+    def fire_restore(self, sets0, src0):
+        R = self.rep
+        for p in PANELS:
+            for line in fire_set_lines(sets0[p]):
+                if p == self.me:
+                    self.one.run(line, settle=0.5)
+                else:
+                    self.fleet("@%s %s" % (p, line), timeout=5.0)
+        if self.a.fire_source and self.a.fire_source != src0:
+            self.one.run("fire source %s" % (src0 or "off"), settle=1.0)
+        back = self.query("fire settings", r"^fire: (each|one), ", fire_set_of)
+        R.check(all(back.get(p) == sets0[p] for p in PANELS), "J10",
+                "each panel's fire settings as found (%s)" %
+                {p: ("as found" if back.get(p) == sets0[p] else back.get(p)) for p in PANELS})
+
     # -- K: restore -----------------------------------------------------------------------------
     def sec_K(self):
         R = self.rep
@@ -1698,7 +1845,7 @@ class Bench:
         rc = self.start()
         if rc:
             return rc
-        secs = [s for s in "ABCDEFGHI" if (not self.a.only or s in self.a.only)
+        secs = [s for s in "ABCDEFGHIJ" if (not self.a.only or s in self.a.only)
                 and s not in self.a.skip]
         try:
             for s in secs:
@@ -1748,6 +1895,8 @@ def main():
     ap.add_argument("--media", action="store_true", help="F: play the first .whm on every panel")
     ap.add_argument("--music", action="store_true", help="F: mp3 fleet play 1, for 15 s")
     ap.add_argument("--no-reboot", action="store_true", help="I: do not reboot REBOOT_PANEL")
+    ap.add_argument("--fire-source", default="", help="J: Naomi's server for the live fire, "
+                    "http://<host>:8673 (set on One for the run, put back after)")
     ap.add_argument("--no-udp", action="store_true", help="C: send nothing from this computer")
     ap.add_argument("--no-ssh", action="store_true", help="C: no SSH checks")
     ap.add_argument("--known-hosts", default=KNOWN_HOSTS, help="SSH's known_hosts for this run")

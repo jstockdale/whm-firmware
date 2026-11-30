@@ -87,6 +87,13 @@ def main():
         if not syntax:
             continue                       # empty syntax: a hidden verb ('fw')
         body = body_of(src, fn)
+        if body is None:                   # (0.76.0) a verb of its own file:
+            for name in sorted(os.listdir(os.path.join(repo, "main"))):   # fire.c's
+                if name.endswith(".c") and name != "console.c":
+                    with open(os.path.join(repo, "main", name)) as f:
+                        body = body_of(f.read(), fn)
+                    if body is not None:
+                        break
         if body is None:
             bad.append("%s: no handler %s()" % (verb, fn))
             continue

@@ -1,0 +1,1 @@
+{"torrents": [{"id": 1, "name": "fireplace-test-one-ramps-up.iso", "fraction": 0.124625, "rate_bps": 31662497.94037305, "downloaded": 735287500, "total": 5900000000, "peers": 47, "state": "active", "done": false, "up_peers": 0, "up_rate_bps": 0.0, "piece_bytes": 4194304, "active_s": 0.8, "moving": true}], "count": 1}

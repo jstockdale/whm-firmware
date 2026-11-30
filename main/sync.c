@@ -59,6 +59,8 @@
 #define WHM_VERSION_STR "dev"
 #endif
 #include "ui.h"
+#include "fire.h"          /* (0.76.0) the fire beacon, type 34 */
+#include "fire_core.h"
 
 static void fleet_exec_task(void *arg);   /* defined with the queue */
 static TaskHandle_t s_fexec_task;           /* whm_sync_exec_ctx() */
@@ -1797,6 +1799,20 @@ static void recv_task(void *arg)
             s_ctr_drop_ver++;
             whm_ltsf("fleet: DROP ver %u pkt type %u (%dB) - mixed "
                    "firmware?\n", rbuf[4], rbuf[5], n);
+            continue;
+        }
+        /* (0.76.0) THE FIRE BEACON, type 34: the fire source's snapshot
+           (fire.c). Sealed like every control input; this panel's own
+           copy is applied where it is made. A 0.75 panel has no handler
+           for 34 and passes it by. */
+        if (rbuf[5] == 34) {
+            if (n != (int)sizeof(fire_wire_t) && n != (int)sizeof(fire_wire_t) + 16)
+                continue;
+            if (!seal_rx(rbuf, n, (int)sizeof(fire_wire_t), "fire")) continue;
+            char me34[17] = "";
+            my_name(me34, sizeof(me34));
+            if (strncmp((const char *)rbuf + offsetof(fire_wire_t, from), me34, 16) != 0)
+                whm_fire_rx(rbuf, (int)sizeof(fire_wire_t));
             continue;
         }
         /* version-skew becomes a log line, not a mystery */
@@ -3943,6 +3959,30 @@ esp_err_t whm_sync_nye_send(const char *tz, uint16_t year,
                sizeof(dst));
         sync_tap((const uint8_t *)&y, (int)sizeof(y));
     }
+    return ESP_OK;
+}
+
+/* (0.76.0) THE FIRE BEACON, type 34: fire.c builds the whole snapshot;
+   the sender's name and the seal are this module's. To every peer by
+   unicast and once broadcast: 1,224 B + the tag. The fire poller's task
+   alone sends it (the buffer is its own). */
+esp_err_t whm_sync_fire_send(const void *wire, int len)
+{
+    if (s_sock < 0) return ESP_ERR_INVALID_STATE;
+    if (len != (int)sizeof(fire_wire_t)) return ESP_ERR_INVALID_ARG;
+    EXT_RAM_BSS_ATTR static uint8_t fb[sizeof(fire_wire_t) + 16];
+    memcpy(fb, wire, (size_t)len);
+    fire_wire_t *w = (fire_wire_t *)fb;
+    memcpy(w->magic, "WHML", 4);
+    w->ver = 2;
+    w->type = 34;
+    w->rsv = 0;
+    char me[17] = "";
+    my_name(me, sizeof(me));
+    memset(w->from, 0, sizeof(w->from));
+    memcpy(w->from, me, strnlen(me, sizeof(w->from)));
+    int sl = seal_tx(fb, len);
+    send_fast(fb, sl, 1);
     return ESP_OK;
 }
 

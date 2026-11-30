@@ -66,6 +66,9 @@ esp_err_t whm_sync_wkb_send(uint8_t owner, float x, int8_t y,
 esp_err_t whm_sync_mab_send(int64_t epoch, int64_t tsf, int32_t phase_us);
 esp_err_t whm_sync_nye_send(const char *tz, uint16_t year,
                             int64_t start_tsf);
+/* (0.76.0) the fire beacon (type 34): a fire_wire_t, sealed and sent to the
+   fleet (fire.c's poller task) */
+esp_err_t whm_sync_fire_send(const void *wire, int len);
 esp_err_t whm_sync_djb_send(bool playing, uint32_t rate, uint8_t ch,
                             const char *title);
 const char *whm_sync_node_name(void);

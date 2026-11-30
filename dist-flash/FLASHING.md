@@ -77,6 +77,18 @@ each frame from that frame's own time, so two panels draw the same line
 the same. Flash every panel: a panel at rc13 still stamps its inputs 1-2
 steps on, and answers once.
 
+From 0.75.0-rc1 (0.76.0-rc1): the fire - `pattern fire`, Naomi Most's
+fireplace (docs/FIRE.md in the source). New settings, saved, with
+defaults: `fire each|one`, `fire span|frame|names on|off`, `fire rotate`,
+`fire maxrate` (5 MB/s), `fire demo`, `fire source` (none). Nothing else
+changes. The fire needs every panel on 0.76.0: a panel without it ignores
+the fire's beacon (type 34) and answers 'unknown pattern'. For the live
+fire, run her server with the `/api/torrents` patch
+(`fireplace-api-torrents-v2.tar.gz`) on the machine with Transmission,
+then on the anchor: `fire source http://<its address>:8673` and `fleet
+pattern fire`. With no server: `fleet fire demo`, then `fleet pattern
+fire`.
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity
@@ -116,6 +128,10 @@ What only you can judge it prints as LOOK / LISTEN (`--ask` asks).
 Its logs and report go to a folder it names. rc10: it also sets each
 panel's music look (`mp3 span`, `mp3 layout wall`) and puts it back as
 found; with `--music`, in a show, every panel must say it draws the one
-display across the strip.
+display across the strip. 0.76.0: section J, the fire - her demo on
+every panel; with `--fire-source http://<host>:8673` (or a source One
+already has) the live fire: one source, the same snapshots on every
+panel, one fire across the strip, rotation, the frame - and each panel's
+fire settings put back as found.
 
 Panel power from its own 5V supply, never the logic board's USB.

@@ -62,6 +62,7 @@
 #include "esp_rom_sys.h"
 #include "settings.h"
 #include "timesync.h"
+#include "fire.h"            /* (0.76.0) pattern fire */
 
 static const char *TAG = "whm_ui";
 
@@ -6452,6 +6453,9 @@ typedef enum {
     P_CORNERS, P_RED, P_GREEN, P_BLUE, P_WHITE,
     P_GRADIENT, P_GRAY, P_CHECKER, P_SWEEP, P_CYCLE, P_WANDER, P_WALKER,
     P_MEDIA,
+    P_FIRE,             /* (0.76.0) Naomi Most's fireplace (fire.c): a
+                           pattern only - not in the screens' rotation, not
+                           in 'pattern cycle's tour */
     P_COUNT
 } pattern_t;
 
@@ -6493,7 +6497,7 @@ static void (*k_hold[SCR_COUNT])(void) = {
 static const char *k_pat_names[P_COUNT] = {
     "corners", "red", "green", "blue", "white",
     "gradient", "gray", "checker", "sweep", "cycle", "wander", "walker",
-    "media"};
+    "media", "fire"};
 
 static volatile ui_mode_t s_mode = M_BOOT;      /* boot: Ignition */
 static int64_t s_boot0 = 0;
@@ -9273,6 +9277,18 @@ void whm_ui_task(void *arg)
                 whm_media_tick(tf);          /* redraws its frame EVERY line */
                 ui_present(tf);
                 whm_media_after_present();   /* SD reads after the flip */
+                continue;
+            }
+            if (p == P_FIRE) {
+                /* (0.76.0) as the walker: drawn AHEAD of its line on the
+                   fleet clock, flipped AT it - every panel the same line,
+                   one fire across the strip */
+                int64_t tf = ui_frame_wait_ex(1, UI_AHEAD_US);
+                uint8_t fi, fn;
+                uint16_t fs;
+                whm_ui_wander_get(&fi, &fn, &fs);
+                whm_fire_frame(tf, s_fw_tsf, fi, fn);
+                ui_present_ex(tf, true);
                 continue;
             }
             if (p == P_WANDER || p == P_WALKER) {

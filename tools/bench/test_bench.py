@@ -50,7 +50,8 @@ wb.time = VT
 ME_IP = "127.0.0.9"                       # "this computer"
 PALS = ["classic", "blue", "green", "red", "rainbow", "purple", "ember", "prism"]
 PATTERNS = ["corners", "red", "green", "blue", "white", "gradient", "gray", "checker", "sweep",
-            "cycle", "wander", "walker", "media"]
+            "cycle", "wander", "walker", "media", "fire"]
+FIRE_DEMOS = ["healthy", "flash", "big", "epic", "flashpan", "dyinglight", "rare"]
 SCREENS = ["home", "clock", "timer", "stopwatch", "music", "level", "env", "net", "sys", "sd",
            "vu", "life", "oracle"]
 
@@ -86,6 +87,13 @@ class Panel:
                                             "full"), "on", "off"
         self.down_until = 0.0
         self.said = {}
+        # (0.76.0) the fire's settings (fire.c); Two's not the factory ones,
+        # so putting each panel's back is checked panel by panel
+        self.fire = dict(mode="each", span="on", frame="on", names="on", rot=None, rate="5",
+                         demo="off")
+        if name == wb.PANELS[1]:
+            self.fire.update(frame="off", demo="rare", rate="40")
+        self.fsrc = None
 
     def up(self):
         return VT.time() >= self.down_until
@@ -250,6 +258,8 @@ class Fleet:
             return self.keys(q, args, fleet, org)
         if v == "mp3" and args[:1] in (["layout"], ["span"], ["fleet"]):
             return self.mp3(q, args)
+        if v == "fire":
+            return self.fire(q, args, fleet)
         if v == "secure":
             return ["secure: fleet key PRESENT | strict auto - on (keyed)",
                     "        fleet lines: signed by an approved panel, or refused ('keys')"]
@@ -392,6 +402,69 @@ class Fleet:
         if v in simple:
             return list(simple[v])
         return ["unknown command '%s'" % v]
+
+    # -- (0.76.0) the fire: fire.c's lines ------------------------------------------
+    def fire_mode(self, q):
+        f = q.fire
+        return ("fire: %s, span %s, frame %s, names %s, rotate %s, full blaze at %s MB/s, demo %s"
+                % (f["mode"], f["span"], f["frame"], f["names"],
+                   ("every %s s" % f["rot"]) if f["rot"] else "off", f["rate"], f["demo"]))
+
+    def fire_brief(self, q):
+        names = list(self.p)
+        i, n = names.index(q.name), len(names)
+        src = self.one.fsrc and self.one.up()
+        sec = int(VT.time())
+        if q.fire["demo"] != "off":
+            frm, live, role = "-", 7, "-"
+            shows = "1/%d" % n if q.fire["mode"] == "one" else "%d/1" % (i + 1)
+            dig = "d%07x" % (sec & 0xfffffff)
+        elif src:
+            frm, live, role = self.one.name, 2, ("src" if q is self.one else "-")
+            if q.fire["mode"] == "one":
+                shows = "1/%d" % n
+            else:                                # 2 torrents, 3 panels: the first two
+                shows = "1/2" if i < 2 else "2/1"
+            dig = "%08x" % ((sec * 2654435761) & 0xffffffff)
+            if "fire-apart" in self.f and q.name == names[-1]:
+                dig = "%08x" % ((sec * 2654435761 + 1) & 0xffffffff)
+        else:
+            frm, live, role, shows, dig = "-", 0, "-", "embers", "811c9dc5"
+        return ("fire brief: dig=%s seq=%d-%d from=%s live=%d shows=%s stale=0 role=%s demo=%s "
+                "mode=%s ms=2.31" % (dig, max(0, sec % 100000 - 15), sec % 100000, frm, live, shows,
+                                     role, q.fire["demo"], q.fire["mode"]))
+
+    def fire(self, q, args, fleet):
+        f = q.fire
+        if not args or args[0] == "status":
+            out = [self.fire_mode(q)]
+            if q.fsrc:
+                out.append("fire: source %s - polling: 2 live, last answer 0.4 s ago (12 polls, "
+                           "0 failed)" % q.fsrc)
+            out.append("fire: holding seq 1-16, digest 0badf00d")
+            return out
+        v, a = args[0], args[1] if len(args) > 1 else None
+        if v == "brief":
+            return [self.fire_brief(q)]
+        if v == "settings":
+            return [self.fire_mode(q)]
+        if v in ("one", "each"):
+            f["mode"] = v
+        elif v in ("span", "frame", "names") and a in ("on", "off"):
+            if not (v == "frame" and a == "off" and f["frame"] == "on" and
+                    "fire-settings-stick" in self.f and q.name == wb.PANELS[1]):
+                f[v] = a                         # stick: Two's furnace, once on, stays
+        elif v == "rotate" and a:
+            f["rot"] = None if a == "off" else a
+        elif v == "maxrate" and a:
+            f["rate"] = a
+        elif v == "demo":
+            f["demo"] = "all" if a in (None, "all") else a if a in FIRE_DEMOS + ["off"] else f["demo"]
+        elif v == "source" and a:
+            q.fsrc = None if a == "off" else a
+        else:
+            return ["fire: no '%s' - 'fire help'" % v, "#rc 1"]
+        return [self.fire_mode(q)]
 
     def look(self, q):
         """(rc10) the look line 'mp3 layout' and 'mp3 span' end on"""
@@ -675,7 +748,7 @@ CASES = {
     "addr-moves": {"C19"},
     "unsealed-taken": {"C20", "C21", "C22"},
     "fw-open": {"C32"},
-    "reboot-loses-pins": {"I02", "K01"},     # its anchor's lines run no more
+    "reboot-loses-pins": {"I02", "J01", "K01"},   # its anchor's lines run no more
     # (rc10) the music screen's look
     "span-ignored": {"F06"},                # 'mp3 span on' answers, sets nothing
     "layout-sticks": {"F10"},               # the wall stays: the look not put back
@@ -685,6 +758,9 @@ CASES = {
     "slow-input": {"E10"},
     "music": set(),                         # --music: a show, the one display
     "not-one-display": {"F08"},             # --music: in the show, each its own
+    # (0.76.0) the fire
+    "fire-apart": {"J04", "J07"},           # Three holds other snapshots
+    "fire-settings-stick": {"J10"},         # Two's furnace, once on, stays on
 }
 MUSIC_CASES = {"music", "not-one-display"}
 
@@ -701,6 +777,7 @@ def one_case(name):
     wb.my_ip_towards = lambda ip: ME_IP
     args = wb.argparse.Namespace(port=None, watch=[], out=out, only=set(), skip=set(), ask=False,
                                  media=False, music=name in MUSIC_CASES, no_reboot=False,
+                                 fire_source="http://127.0.0.1:8673",
                                  no_udp=False,
                                  no_ssh=True, known_hosts="kh")
     real_stdout = sys.stdout

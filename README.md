@@ -10,6 +10,13 @@ leaps between platforms when physics allows, sits to watch the sun, and -
 one day in four, in the golden hour - walks past the Golden Gate, the Taj,
 or Stonehenge, depending on where his panel believes it lives.
 
+And a fire burns across them when you ask (0.76.0): Naomi Most's
+[fireplace](https://github.com/nthmost/fireplace), a torrent swarm as fire -
+the download is the flame, the peers feeding it the heat - one fire per
+live torrent, or one across the strip (docs/FIRE.md).
+
+![the fire across three panels](docs/img/fire-live-one.png)
+
 ## Feature matrix
 
 | Area | What ships |
@@ -23,6 +30,7 @@ or Stonehenge, depending on where his panel believes it lives.
 | Audio | Mode-A fleet SHOW: the issuing unit conducts (pristine, beacons its phase on type-8), every other unit resamples to hold it - closed-loop PI servo (+-400ppm, ~0.1ms RMS simulated), physical drop/hold steps, late-join catch-up, fleet pause/resume (docs/MP3.md); Mode-B DJ tee :7778; 1Hz `[A]` ledger |
 | Media | `.whm` player (frame = f(TSF); `fleet media play` starts from the line's deadline); live lane: browser or `tools/whmcast.py` -> one panel -> sealed type-15 unicast fan-out, every panel drawing each frame on the same grid line; one lane fleet-wide; writes (casts, uploads) need the fleet's write token (`http token`) - docs/MEDIA.md |
 | Security | EdDSA identity (edwards25519 + BLAKE2b, Monocypher) + APPROVED pins (0.74.2-rc9: a person approves each panel, `keys approve`; a heard identity is pending until then); signed IDENTs; signed command envelope (284B, replay-windowed) - only an approved panel's runs, never an unsigned one; X25519 fleet keywrap (type-14) to approved panels only; keyed-BLAKE2b tags on the state plane (the Seal; strict once keyed; only the bare announce rides unsealed - docs/SEAL.md, docs/SECURITY.md); `secure strict`, `secure rekey` |
+| Fire | `pattern fire` (0.76.0): Naomi Most's fireplace, ported (MIT) - flame height the download speed, width the fastest yet, the coal bed the progress, the heat the peers feeding it, smoke the peers it feeds; a fire per live torrent, one across the strip, a rotation; fed by her server's `/api/torrents` through one panel and a sealed beacon (type 34) to the rest; every panel draws its slice of the same fire to the pixel; her demo scenarios with no server (docs/FIRE.md) |
 | Ops | OTA (self-judging; the source feeds three panels at once, a panel retries - 0.74.2-rc6), HTTP media replicate + sidecar hash cache (the source logs each file it sends), a fleet line's result line back on the console that sent it (rc6; 0.75.0: each sent twice, 30 ms apart, printed once), console over USB-JTAG, status/keys/secure/audio diagnostics |
 
 - SSH remote console — wolfSSH, public-key only, per-device NVS host
@@ -72,6 +80,41 @@ each other panel.
 With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
 ~20K): `ble disable`, then `reboot`, unless the BLE pad is in use.
 
+## What the panels show
+
+Drawn by this release's firmware on the virtual fleet (`sudo python3
+tools/vfleet/vfleet.py gallery` - the pictures in docs/img), 4x.
+
+**The screens** (`screen <name>`, `screen auto` rotates them; the button
+steps):
+
+| home | clock | timer | stopwatch |
+|---|---|---|---|
+| ![home](docs/img/screen-home.png) | ![clock](docs/img/screen-clock.png) | ![timer](docs/img/screen-timer.png) | ![stopwatch](docs/img/screen-stopwatch.png) |
+| **music** | **level** (the IMU) | **env** (T, RH) | **net** |
+| ![music](docs/img/screen-music.png) | ![level](docs/img/screen-level.png) | ![env](docs/img/screen-env.png) | ![net](docs/img/screen-net.png) |
+| **sys** | **sd** | **vu** | **life** |
+| ![sys](docs/img/screen-sys.png) | ![sd](docs/img/screen-sd.png) | ![vu](docs/img/screen-vu.png) | ![life](docs/img/screen-life.png) |
+
+**The walker** (`pattern walker`) and **wander** (`pattern wander`), across
+three panels:
+
+![the walker](docs/img/pattern-walker.png)
+
+![wander](docs/img/pattern-wander.png)
+
+**The fire** (`pattern fire`, 0.76.0 - docs/FIRE.md has every mode):
+
+| `fire each`: a fire per live torrent | `fire one`: the liveliest, across the strip |
+|---|---|
+| ![each](docs/img/fire-live-each.png) | ![one](docs/img/fire-live-one.png) |
+| **`fire rotate 6`**: the next torrent every 6 s, its name at the turn | **`fire frame off`**: edge to edge |
+| ![rotate](docs/img/fire-live-one-rotate.png) | ![frame off](docs/img/fire-live-one-noframe.png) |
+| **`fire span off`**: each panel its own copy | **embers**: nothing live |
+| ![span off](docs/img/fire-live-one-nospan.png) | ![embers](docs/img/fire-embers.png) |
+| **`fire demo healthy`** (her scenarios, no server) | **`fire demo flash`**: a flash crowd |
+| ![healthy](docs/img/fire-demo-healthy.png) | ![flash](docs/img/fire-demo-flash.png) |
+
 ## Console (the greatest hits)
 
     help [verb]             # every verb and every word it takes (rc11: the
@@ -98,6 +141,17 @@ With BLE on, internal RAM runs short (0.74.2: `status` `mem: int` under
                             # sender: the display task's packets sent by
                             # whm_net_tx, dropped (ring full), worst ms
     pattern walker          # the world (Cold Open decree on every entry)
+    pattern fire            # (0.76.0) Naomi Most's fireplace - docs/FIRE.md
+    fire source http://<host>:8673   # this panel asks her server (one
+                            # panel is enough: the fleet follows it)
+    fire each|one           # a fire per live torrent | the liveliest,
+                            # across the strip ('fleet fire ...': all)
+    fire rotate <s>|off     # step through the live torrents
+    fire span|frame|names on|off     # one fire over panels; the stone
+                            # furnace; the names at each change
+    fire demo [<name>]|off  # her scenarios, no server
+    fire maxrate <MB/s>     # the rate that reads as a full blaze (5)
+    fire                    # what this panel shows, and where from
     walk to <x> | walk stop # summon him; the Edge Law owns off-world
     walk diag [on|off]      # the 1Hz [W] + [P] lines (saved; see below)
     hud on|off              # strip tags + top-right clock (persisted)
@@ -282,6 +336,7 @@ golden-hash lock lands with RSK M2.
 | 17 | 12 +16 sealed | dayclock: the anchor's daylight and minute of day (the fleet sky's zone) |
 | 18 | 20 + record, +16 sealed | WORLD: the owner's complete walker world at a step (anchor, owner strip, inputs held); unicast + one broadcast (0.74.2) |
 | 33 | 28 +16 sealed | display-mode beacon (sender, mode, seq; deduped); unicast + two broadcasts |
+| 34 | 1,224 +16 sealed | the fire (0.76.0): the source panel's name, its newest snapshot and the one before (16 torrents each, fixed point), the names; once a second, unicast + one broadcast (docs/FIRE.md) |
 
 Sealed = 16-byte keyed-BLAKE2b tag; a panel with the fleet key drops an
 unsealed state packet (rc9: strict auto; `secure strict off` reopens the
@@ -300,7 +355,10 @@ grace window on one panel).
                      pixel - pinstore, ota, hub75) and the bench run;
                      vfleet (rc11) - the virtual fleet: the whole
                      firmware, main/*.c as released, on virtual panels on
-                     this computer (tools/vfleet/README.md)
+                     this computer (tools/vfleet/README.md); fire (0.76.0)
+                     - the fire's harness, fuzzer, her files for the tests,
+                     the stand-in Transmission (tools/fire/README.md)
+    docs/img/        the pictures above (vfleet gallery)
     dist-flash/      release-shaped flash set (flash.sh, FLASHING.md)
 
 ## Field record
@@ -343,6 +401,12 @@ accumulates; that inequality held for eight hours.
   their 1-2 steps after the deadline (the line already waited out the
   fleet's lead).
 
+- The fire's coal bed is Transmission's `percentDone`: a daemon that
+  reports 0 while data moves (seen on the owner's for two new torrents)
+  leaves the coals dark under a burning flame. Her server is plain HTTP
+  with no login: the torrent list, names included, is readable by anyone
+  on the LAN who can reach it (docs/FIRE.md).
+
 - wolfSSH first on-device handshake pending (the bundle's own
   [VERIFY-HW] marker) — the API paths meet real silicon at first login.
 
@@ -350,6 +414,9 @@ accumulates; that inequality held for eight hours.
 
 GPL-3.0-or-later for all first-party code (see `LICENSE`); complete
 third-party inventory and the BSD-3-relicense audit in `THIRD_PARTY.md`.
+The fire (`main/fire_core.c`) is a port of Naomi Most's fireplace, MIT -
+her notice is in the file, and her original files used by the tests are
+in `tools/fire/naomi/` with her `LICENSE`.
 Spoiler: nothing in the link graph is copyleft but us.
 
 73

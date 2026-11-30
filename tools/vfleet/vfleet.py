@@ -84,7 +84,8 @@ RESET_OF_EXIT = {EXIT_SW: "SW", EXIT_PANIC: "PANIC", EXIT_TASK_WDT: "TASK_WDT", 
 # whlink_glue.c - rt/vf_stubs.c)
 FW_SOURCES = ["bringup_main", "console", "sync", "http_svc", "ui", "whm_media", "ota", "storage_test",
               "sensors_test", "audio_test", "mp3_player", "monocypher", "gfx5x7", "tz_table", "whm_defer",
-              "whm_nap", "settings", "crypto_id", "timesync", "wifi_tsf"]
+              "whm_nap", "settings", "crypto_id", "timesync", "wifi_tsf",
+              "fire_core", "fire"]                       # (0.76.0) the fire
 IDF_SOURCES = ["esp_http_server/src/httpd_main", "esp_http_server/src/httpd_parse",
                "esp_http_server/src/httpd_sess", "esp_http_server/src/httpd_txrx",
                "esp_http_server/src/httpd_uri", "esp_http_server/src/util/ctrl_sock",
@@ -1123,6 +1124,482 @@ def cmd_reboot(a):
     sys.exit(1 if split else 0)
 
 
+# ---------------------------------------------------------------------------
+# the fire, end to end (0.76.0)
+# ---------------------------------------------------------------------------
+FIRE_DIR = os.path.join(REPO, "tools", "fire")
+FIRE_TORRENTS = [               # Transmission's own fields; a "script" moves with time
+    {"id": 1, "name": "alpha-ramps-up.iso", "sizeWhenDone": 5900000000, "status": 4,
+     "pieceSize": 4194304, "peersConnected": 50, "webseedsSendingToUs": 0,
+     "peersGettingFromUs": 0, "rateUpload": 0, "activityAgo": 0.5,
+     "script": {"percentDone": [[0, 0.095], [600, 0.9]],
+                "rateDownload": [[0, 1.0e6], [15, 1.05e6], [20, 3.0e7], [30, 4.0e7]],
+                "peersSendingToUs": [[0, 48], [600, 48]]}},
+    {"id": 2, "name": "beta-trickles.mkv", "sizeWhenDone": 2000000000, "status": 4,
+     "pieceSize": 1048576, "peersConnected": 5, "webseedsSendingToUs": 0,
+     "peersGettingFromUs": 0, "rateUpload": 0, "activityAgo": 1,
+     "script": {"percentDone": [[0, 0.6], [600, 0.62]], "rateDownload": [[0, 2.0e5]],
+                "peersSendingToUs": [[0, 3]]}},
+    {"id": 3, "name": "gamma-seeding.flac", "sizeWhenDone": 300000000, "status": 6,
+     "percentDone": 1.0, "pieceSize": 262144, "peersConnected": 6, "rateDownload": 0,
+     "peersSendingToUs": 0, "webseedsSendingToUs": 0, "peersGettingFromUs": 4,
+     "rateUpload": 500000, "activityAgo": 1},
+    {"id": 4, "name": "delta-paused.txt", "sizeWhenDone": 5000, "status": 0, "percentDone": 0.3,
+     "pieceSize": 16384, "peersConnected": 0, "rateDownload": 0, "peersSendingToUs": 0,
+     "webseedsSendingToUs": 0, "peersGettingFromUs": 0, "rateUpload": 0, "activityAgo": 600},
+    {"id": 5, "name": "eps-finished.zip", "sizeWhenDone": 7000, "status": 0, "percentDone": 1.0,
+     "pieceSize": 16384, "peersConnected": 0, "rateDownload": 0, "peersSendingToUs": 0,
+     "webseedsSendingToUs": 0, "peersGettingFromUs": 0, "rateUpload": 0, "activityAgo": 900},
+]
+FIRE_LIVE = 3                   # moving now or within a minute: 1, 2, 3
+FIRE_LINE = {
+    "polling": re.compile(r"fire: source \S+ - polling: (\d+) live"),
+    "older": re.compile(r"fire: source \S+ - polling: \d+ live \(an older server"),
+    "notpoll": re.compile(r"fire: source \S+ - not polling"),
+    "following": re.compile(r"fire: following (\S+)'s fire - (\d+) live"),
+    "dead": re.compile(r"its server is not answering: embers"),
+    "holding": re.compile(r"fire: holding seq (\d+)-(\d+), digest ([0-9a-f]{8})"),
+    "torrent": re.compile(r"fire: this panel shows torrent (\d+) of the snapshot, on (\d+) panel"),
+    "embers": re.compile(r"fire: this panel shows embers"),
+    "demo": re.compile(r"fire: demo - "),
+    "drawing": re.compile(r"fire: drawing ([\d.]+) ms a frame"),
+    "answered": re.compile(r"fire: source \S+ - polling: .*last answer ([\d.]+) s ago"),
+}
+
+
+def _free_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _wait_port(host, port, timeout=10.0):
+    import socket
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            socket.create_connection((host, port), 0.3).close()
+            return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def fire_status(fleet):
+    """every panel's 'fire' at once: a fleet line runs on every panel at one
+    moment; each panel's own console has the whole answer"""
+    one = fleet.panels[0]
+    marks = {p.name: p.mark() for p in fleet.panels}
+    one.send("fleet fire")
+    time.sleep(2.5)
+    out = {}
+    for p in fleet.panels:
+        st = {}
+        for t in p.since(marks[p.name]):
+            for k, rx in FIRE_LINE.items():
+                h = rx.search(t)
+                if h:
+                    st[k] = h.groups() if h.groups() else True
+        out[p.name] = st
+    return out
+
+
+def fire_same(fleet, tries=6):
+    """the panels hold the same snapshots: equal digests over the same seqs
+    (a beacon landing between two panels' answers is retried)"""
+    last = None
+    for _ in range(tries):
+        st = fire_status(fleet)
+        h = [st[p.name].get("holding") for p in fleet.panels]
+        last = st
+        if all(h) and len(set(h)) == 1:
+            return True, st
+        if all(h) and len({x[:2] for x in h}) > 1:
+            continue                        # a beacon between: again
+        time.sleep(0.5)
+    return False, last
+
+
+def cmd_fire(a):
+    """THE FIRE, END TO END: Naomi's server (tools/fire/naomi/srv-api-
+    torrents) over a stand-in Transmission (tools/fire/fake_transmission.py:
+    five torrents, three live), and the fleet: One polls, Two and Three
+    follow; one fire, one per panel, rotation; the daemon down and back; her
+    original server (one torrent), then hers again; the demo; a daemon slow
+    to answer"""
+    fleet = start_fleet("fire")
+    ok_ready, got = fleet_ready(fleet, 60)
+    if not ok_ready:
+        say("the fleet is not ready: %s" % got)
+    procs = []
+    fails = []
+    tport, sport = _free_port(), 8673
+    cred = ("vfleet", "test-only-%d" % os.getpid())
+    tj = os.path.join(fleet.run_dir, "torrents.json")
+    with open(tj, "w") as f:
+        json.dump(FIRE_TORRENTS, f)
+    fake = subprocess.Popen([sys.executable, "-I", os.path.join(FIRE_DIR, "fake_transmission.py"),
+                             "--port", str(tport), "--user", cred[0], "--password", cred[1],
+                             "--torrents", tj], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    procs.append(fake)
+
+    def server(which):
+        env = dict(os.environ, TR_HOST="127.0.0.1", TR_PORT=str(tport), TR_RPC_USER=cred[0],
+                   TR_RPC_PASS=cred[1], FIREPLACE_HOST="0.0.0.0", FIREPLACE_PORT=str(sport))
+        env.pop("TR_TORRENT", None)
+        pr = subprocess.Popen([sys.executable, "-I", os.path.join(FIRE_DIR, "naomi", which,
+                               "server", "server.py")], env=env, cwd="/",
+                              stdout=subprocess.DEVNULL, stderr=open(os.path.join(
+                                  fleet.run_dir, "server-%s.log" % which), "a"))
+        procs.append(pr)
+        return pr
+
+    def check(ok, what):
+        say(("PASS  " if ok else "FAIL  ") + what)
+        if not ok:
+            fails.append(what)
+
+    def ctl(path, obj):
+        import urllib.request
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (tport, path),
+                                     data=json.dumps(obj).encode())
+        urllib.request.urlopen(req, timeout=5).read()
+
+    def shot(name):
+        snapshot(fleet, os.path.join(fleet.run_dir, "fire-%s.png" % name))
+
+    try:
+        if not _wait_port("127.0.0.1", tport):
+            die("the stand-in Transmission did not start", 1)
+        srv = server("srv-api-torrents")
+        if not _wait_port("127.0.0.1", sport):
+            die("Naomi's server did not start (see %s)" % fleet.run_dir, 1)
+        one = fleet.panels[0]
+        n = len(fleet.panels)
+        for i, p in enumerate(fleet.panels):
+            p.cmd("wander %d %d" % (i, n), r"wander", 5)
+        for line in ("fire demo off", "fire each", "fire span on", "fire frame on",
+                     "fire names on", "fire rotate off", "fire maxrate 5"):
+            one.cmd("fleet " + line, r"fire: ", 5)
+            time.sleep(0.6)
+        url = "http://%s.2:%d" % (SUBNET, sport)
+        one.cmd("fire source " + url, r"fire: ", 5)
+        one.cmd("fleet pattern fire", r"pattern", 5)
+        time.sleep(8)
+
+        # F1-F3: one source, the same fire everywhere, a torrent a panel
+        same, st = fire_same(fleet)
+        s1 = st[one.name]
+        check(s1.get("polling") == (str(FIRE_LIVE),),
+              "F1 One polls Naomi's server: %s live of %d torrents (%s)" %
+              (s1.get("polling", ("none",))[0], len(FIRE_TORRENTS), s1.get("polling")))
+        check(all(st[p.name].get("following") == (one.name, str(FIRE_LIVE)) for p in fleet.panels),
+              "F1 every panel follows One's fire, %d live (%s)" %
+              (FIRE_LIVE, {p.name: st[p.name].get("following") for p in fleet.panels}))
+        check(same, "F2 the same snapshots on every panel (%s)" %
+              {p.name: st[p.name].get("holding") for p in fleet.panels})
+        shows = [st[p.name].get("torrent") for p in fleet.panels]
+        check(all(shows) and len({x[0] for x in shows}) == n and all(x[1] == "1" for x in shows),
+              "F3 'fire each': a live torrent a panel (%s)" % shows)
+        shot("each")
+
+        # F4: one fire across the strip
+        one.cmd("fleet fire one", r"fire: ", 5)
+        time.sleep(3)
+        same, st = fire_same(fleet)
+        shows = [st[p.name].get("torrent") for p in fleet.panels]
+        check(same and all(x == ("1", str(n)) for x in shows),
+              "F4 'fire one': the liveliest torrent across all %d panels (%s)" % (n, shows))
+        shot("one-span")
+
+        # F5: rotation - every panel the same torrent, and it changes
+        one.cmd("fleet fire rotate 5", r"fire: ", 5)
+        seen = []
+        for _ in range(4):
+            time.sleep(2.6)
+            st = fire_status(fleet)
+            shows = [st[p.name].get("torrent") for p in fleet.panels]
+            seen.append(shows[0][0] if all(shows) and len(set(shows)) == 1 else None)
+        check(None not in seen and len(set(seen)) >= 2,
+              "F5 'fire rotate 5': all panels the same torrent, turning (%s)" % seen)
+        one.cmd("fleet fire rotate off", r"fire: ", 5)
+        one.cmd("fleet fire each", r"fire: ", 5)
+        time.sleep(1)
+
+        # F6: a second source defers to the lower name
+        two = fleet.panels[1]
+        two.cmd("fire source " + url, r"fire: ", 5)
+        time.sleep(5)
+        st = fire_status(fleet)
+        check(st[two.name].get("notpoll") is not None and st[one.name].get("polling") is not None
+              and all(st[p.name].get("following", ("",))[0] == one.name for p in fleet.panels),
+              "F6 a second source (Two) defers to One: one panel polls (%s / %s)" %
+              (st[one.name].get("polling"), st[two.name].get("notpoll")))
+        two.cmd("fire source off", r"fire: ", 5)
+
+        # F7: the daemon down -> embers once 20 s pass without an answer
+        # (fire.c STALE_US); back -> fire
+        ctl("/ctl/down", {"down": True})
+        time.sleep(15)
+        st = fire_status(fleet)              # asked at ~15 s down
+        check(all(st[p.name].get("torrent") for p in fleet.panels),
+              "F7 Transmission down 15 s: the fire holds - not 20 s yet (%s)" %
+              {p.name: st[p.name].get("torrent") for p in fleet.panels})
+        time.sleep(7)
+        st = fire_status(fleet)              # ~25 s down (+2.5 s the answers)
+        check(all(st[p.name].get("embers") for p in fleet.panels),
+              "F7 Transmission down 25 s: every panel embers (%s)" %
+              {p.name: bool(st[p.name].get("embers")) for p in fleet.panels})
+        shot("embers")
+        ctl("/ctl/down", {"down": False})
+        time.sleep(5)
+        st = fire_status(fleet)
+        check(all(st[p.name].get("torrent") for p in fleet.panels),
+              "F7 Transmission back: the fire again (%s)" %
+              [st[p.name].get("torrent") for p in fleet.panels])
+
+        # F8: her server gone, then her original server (no /api/torrents)
+        srv.terminate()
+        srv.wait()
+        time.sleep(25)
+        st = fire_status(fleet)
+        check(all(st[p.name].get("embers") for p in fleet.panels),
+              "F8 Naomi's server gone 25 s: embers (%s)" %
+              {p.name: bool(st[p.name].get("embers")) for p in fleet.panels})
+        srv = server("srv-758f0c0")
+        _wait_port("127.0.0.1", sport)
+        time.sleep(5)
+        same, st = fire_same(fleet)
+        check(st[one.name].get("older") is not None and
+              all(st[p.name].get("following") == (one.name, "1") for p in fleet.panels) and same,
+              "F8 her original server: /api/progress, one torrent, on every panel (%s)" %
+              {p.name: st[p.name].get("following") for p in fleet.panels})
+        shot("older-server")
+        srv.terminate()
+        srv.wait()
+        srv = server("srv-api-torrents")
+        _wait_port("127.0.0.1", sport)
+        t_new = time.time()
+        time.sleep(5)
+
+        # F9: the demo, no server needed
+        one.cmd("fleet fire demo", r"fire: ", 5)
+        time.sleep(4)
+        st = fire_status(fleet)
+        check(all(st[p.name].get("demo") for p in fleet.panels),
+              "F9 'fire demo': Naomi's scenarios on every panel")
+        shot("demo")
+        one.cmd("fleet fire demo off", r"fire: ", 5)
+
+        # F10: hers again - the older server's /api/progress is asked for a
+        # minute after its 404 (fire.c OLD_SRV_US), then /api/torrents
+        s1, back = {}, None
+        while time.time() - t_new < 80:
+            s1 = fire_status(fleet)[one.name]
+            if s1.get("polling") == (str(FIRE_LIVE),) and not s1.get("older"):
+                back = time.time() - t_new
+                break
+            time.sleep(4)
+        check(back is not None and back <= 75,
+              "F10 her server with /api/torrents again: asked for it after the "
+              "older one's minute (%s s; %s live)" %
+              ("%.0f" % back if back is not None else "never",
+               (s1.get("polling") or ("none",))[0]))
+
+        # F11: a daemon slow to answer - 5 s, every answer, for 30 s (a busy
+        # disk: answers of 6.6 s were recorded) - the fire holds everywhere
+        ctl("/ctl/slow", {"s": 5.0})
+        held, worst = [], 0.0
+        t_slow = time.time()
+        while time.time() - t_slow < 30:
+            time.sleep(3)
+            st = fire_status(fleet)
+            held.append(all(st[p.name].get("torrent") and not st[p.name].get("embers")
+                            for p in fleet.panels))
+            ago = st[one.name].get("answered")
+            worst = max(worst, float(ago[0]) if ago else 99.0)
+        ctl("/ctl/slow", {"s": 0})
+        check(held and all(held) and worst < 15,
+              "F11 Transmission answering 5 s late for 30 s: the fire holds on every "
+              "panel (%d/%d looks), One's answers at most %.1f s old" %
+              (sum(held), len(held), worst))
+        time.sleep(3)
+
+        # K: nothing crashed
+        bad = []
+        for p in fleet.panels:
+            with p.lk:
+                for _, t in p.lines:
+                    if re.search(r"Guru Meditation|abort\(\)|panic|Task watchdog|"
+                                 r"stack overflow|assert failed", t):
+                        bad.append("%s: %s" % (p.name, t.strip()[:120]))
+        check(not bad and all(not p.resets for p in fleet.panels),
+              "K no crash, panic or watchdog on any panel; no resets (%s)" % (bad[:3] or "none"))
+    finally:
+        for pr in procs:
+            if pr.poll() is None:
+                pr.terminate()
+                try:
+                    pr.wait(5)
+                except subprocess.TimeoutExpired:
+                    pr.kill()
+        fleet.stop()
+    say("the run: %s - %s" % (fleet.run_dir, "ALL PASS" if not fails else "%d FAIL" % len(fails)))
+    sys.exit(1 if fails else 0)
+
+
+def snapshot_one(panel, path):
+    """one panel's glass alone"""
+    g = panel.glass()
+    if g is None:
+        return False
+    png(path, 64, 64, bytes(g[3]))
+    return True
+
+
+GALLERY_SCREENS = ["home", "clock", "timer", "stopwatch", "music", "level", "env", "net",
+                   "sys", "sd", "vu", "life", "oracle"]
+
+
+def cmd_gallery(a):
+    """THE GALLERY (0.76.0): what the panels show, drawn by this release on
+    the virtual fleet - each screen on One, then the strip: the walker,
+    wander, and the fire (Naomi's demo; then live, from her server over the
+    stand-in Transmission: each, one, rotation, frame off, embers) - PNGs
+    into --out (docs/img: the README's)"""
+    out = os.path.abspath(a.out)
+    os.makedirs(out, exist_ok=True)
+    fleet = start_fleet("gallery")
+    ok_ready, got = fleet_ready(fleet, 60)
+    if not ok_ready:
+        say("the fleet is not ready: %s" % got)
+    procs = []
+    made = []
+    one = fleet.panels[0]
+    n = len(fleet.panels)
+
+    def strip(name, settle):
+        time.sleep(settle)
+        path = os.path.join(out, "%s.png" % name)
+        if snapshot(fleet, path):
+            made.append(path)
+
+    def strip_named(name, secs):
+        """the moment the names show most (they scroll at a turn): the
+        strip every 0.5 s for secs, the one with the most of the names'
+        cream in the top rows"""
+        best, best_n = None, -1
+        end = time.time() + secs
+        while time.time() < end:
+            gl = [p.glass() for p in fleet.panels]
+            if all(gl):
+                n_px = 0
+                for g in gl:
+                    px = g[3]
+                    for y in range(2, 14):
+                        for x in range(64):
+                            r, gg, b = px[(y * 64 + x) * 3:(y * 64 + x) * 3 + 3]
+                            if r > 200 and gg > 150 and b > 90:
+                                n_px += 1
+                if n_px > best_n:
+                    best_n, best = n_px, gl
+            time.sleep(0.5)
+        if best:
+            w, gap = 64, 2
+            W = w * len(best) + gap * (len(best) - 1)
+            buf = bytearray()
+            for y in range(64):
+                for k, g in enumerate(best):
+                    if k:
+                        buf += bytes((40, 40, 46)) * gap
+                    buf += g[3][y * w * 3:(y + 1) * w * 3]
+            path = os.path.join(out, "%s.png" % name)
+            png(path, W, 64, bytes(buf))
+            made.append(path)
+
+    try:
+        for i, p in enumerate(fleet.panels):
+            p.cmd("wander %d %d" % (i, n), r"wander", 5)
+        one.cmd("fleet text clear", r"", 3)
+        for sc in (a.screens.split(",") if a.screens else GALLERY_SCREENS):
+            one.cmd("fleet screen %s" % sc, r"", 5)
+            time.sleep(3.0)
+            path = os.path.join(out, "screen-%s.png" % sc)
+            if snapshot_one(one, path):
+                made.append(path)
+        if a.screens:                        # the screens named, nothing else
+            one.cmd("fleet pattern walker", r"pattern", 5)
+            return
+        one.cmd("fleet pattern walker", r"pattern", 5)
+        strip("pattern-walker", 12)
+        one.cmd("fleet pattern wander", r"pattern", 5)
+        strip("pattern-wander", 6)
+        for line in ("fire each", "fire span on", "fire frame on", "fire names on",
+                     "fire rotate off", "fire maxrate 5", "fire demo all"):
+            one.cmd("fleet " + line, r"fire: ", 5)
+            time.sleep(0.4)
+        one.cmd("fleet pattern fire", r"pattern", 5)
+        strip("fire-demo-each", 10)
+        one.cmd("fleet fire one", r"fire: ", 5)
+        strip("fire-demo-one", 6)
+        for key, settle in (("healthy", 14), ("flash", 25), ("rare", 14), ("dyinglight", 14)):
+            one.cmd("fleet fire demo %s" % key, r"fire: ", 5)
+            strip("fire-demo-%s" % key, settle)
+        one.cmd("fleet fire demo off", r"fire: ", 5)
+        strip("fire-embers", 4)
+        # live: her server over the stand-in Transmission
+        tport, sport = _free_port(), 8673
+        cred = ("vfleet", "test-only-%d" % os.getpid())
+        tj = os.path.join(fleet.run_dir, "torrents.json")
+        with open(tj, "w") as f:
+            json.dump(FIRE_TORRENTS, f)
+        procs.append(subprocess.Popen([sys.executable, "-I", os.path.join(FIRE_DIR, "fake_transmission.py"),
+                                       "--port", str(tport), "--user", cred[0], "--password", cred[1],
+                                       "--torrents", tj], stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.STDOUT))
+        if not _wait_port("127.0.0.1", tport):
+            die("the stand-in Transmission did not start", 1)
+        env = dict(os.environ, TR_HOST="127.0.0.1", TR_PORT=str(tport), TR_RPC_USER=cred[0],
+                   TR_RPC_PASS=cred[1], FIREPLACE_HOST="0.0.0.0", FIREPLACE_PORT=str(sport))
+        env.pop("TR_TORRENT", None)
+        procs.append(subprocess.Popen([sys.executable, "-I", os.path.join(
+            FIRE_DIR, "naomi", "srv-api-torrents", "server", "server.py")], env=env, cwd="/",
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        if not _wait_port("127.0.0.1", sport):
+            die("Naomi's server did not start", 1)
+        one.cmd("fire source http://%s.2:%d" % (SUBNET, sport), r"fire: ", 5)
+        one.cmd("fleet fire each", r"fire: ", 5)
+        strip("fire-live-each", 30)          # alpha's ramp: 30-40 MB/s from 20 s
+        one.cmd("fleet fire one", r"fire: ", 5)
+        strip("fire-live-one", 5)
+        one.cmd("fleet fire frame off", r"fire: ", 5)
+        strip("fire-live-one-noframe", 4)
+        one.cmd("fleet fire frame on", r"fire: ", 5)
+        one.cmd("fleet fire span off", r"fire: ", 5)
+        strip("fire-live-one-nospan", 4)
+        one.cmd("fleet fire span on", r"fire: ", 5)
+        one.cmd("fleet fire rotate 6", r"fire: ", 5)
+        strip_named("fire-live-one-rotate", 7)
+        one.cmd("fleet fire rotate off", r"fire: ", 5)
+        one.cmd("fleet fire each", r"fire: ", 5)
+        one.cmd("fire source off", r"fire: ", 5)
+        one.cmd("fleet pattern walker", r"pattern", 5)
+    finally:
+        for pr in procs:
+            if pr.poll() is None:
+                pr.terminate()
+                try:
+                    pr.wait(5)
+                except subprocess.TimeoutExpired:
+                    pr.kill()
+        fleet.stop()
+    say("the gallery: %d pictures in %s" % (len(made), out))
+    sys.exit(0 if made else 1)
+
+
 def cmd_cover(a):
     coverage(os.path.join(STATE, "coverage"))
 
@@ -1158,6 +1635,14 @@ def main():
     rb.add_argument("--panel", default="anchor", help="the panel to reboot (default: the anchor)")
     rb.add_argument("--watch", type=float, default=60.0, help="seconds watched after the reboot")
     rb.set_defaults(fn=cmd_reboot)
+    fi = sub.add_parser("fire", help="the fire end to end: Naomi's server, a stand-in "
+                        "Transmission, the fleet (0.76.0)")
+    fi.set_defaults(fn=cmd_fire)
+    ga = sub.add_parser("gallery", help="what the panels show, as PNGs: the screens, the "
+                        "walker, wander, the fire's modes (0.76.0)")
+    ga.add_argument("--out", default="docs/img", help="the folder (default: docs/img)")
+    ga.add_argument("--screens", default="", help="only these screens, e.g. oracle,clock")
+    ga.set_defaults(fn=cmd_gallery)
     pr = sub.add_parser("provision", help="set up a new fleet (names, Wi-Fi, keys) and stop")
     pr.set_defaults(fn=cmd_provision)
     c = sub.add_parser("cover", help="coverage of the runs so far")

@@ -1,0 +1,1 @@
+{"torrents": [{"id": 7, "name": "fireplace-test-seven-slow-start.mkv", "fraction": 0.001564, "rate_bps": 363926.680240128, "downloaded": 10948000, "total": 7000000000, "peers": 21, "state": "active", "done": false, "up_peers": 0, "up_rate_bps": 0.0, "piece_bytes": 4194304, "active_s": 0.1, "moving": true}], "count": 1}

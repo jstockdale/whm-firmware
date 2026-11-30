@@ -187,6 +187,18 @@ uint16_t gfx_char(int16_t x, uint16_t y, char c, uint8_t scale,
     return (uint16_t)((m.w + 1) * scale);
 }
 
+/* (0.76.0) a glyph's 8 rows and its ink's first column and width - what
+   gfx_char draws - for a renderer with its own buffer (the fire's names) */
+const uint8_t *gfx_glyph(char c, uint8_t *ink_l, uint8_t *ink_w)
+{
+    metrics_init();
+    if (c < 0x20 || c > 0x7E) c = '?';
+    int gi = c - 0x20;
+    if (ink_l) *ink_l = s_m[gi].l;
+    if (ink_w) *ink_w = s_m[gi].w;
+    return &k_font[gi * GLYPH_ROWS];
+}
+
 void gfx_text(int16_t x, uint16_t y, const char *s, uint8_t scale,
               uint8_t r, uint8_t g, uint8_t b)
 {

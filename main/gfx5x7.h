@@ -18,6 +18,9 @@ void     gfx_text(int16_t x, uint16_t y, const char *s, uint8_t scale,
 uint16_t gfx_text_width(const char *s, uint8_t scale);
 void     gfx_text_center(uint16_t cx, uint16_t y, const char *s, uint8_t scale,
                          uint8_t r, uint8_t g, uint8_t b);
+/* (0.76.0) a glyph's 8 row bytes (MSB-first) and its ink's first column and
+   width, as gfx_char draws it: for a renderer with its own buffer */
+const uint8_t *gfx_glyph(char c, uint8_t *ink_l, uint8_t *ink_w);
 #ifdef __cplusplus
 }
 #endif

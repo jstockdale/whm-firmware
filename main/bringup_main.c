@@ -40,6 +40,7 @@
 #include "wifi_tsf.h"
 #include "console.h"
 #include "mp3_player.h"
+#include "fire.h"
 #include "sync.h"
 #include "crypto_id.h"
 #include "whlink.h"
@@ -180,6 +181,7 @@ void app_main(void)
     whm_id_init();
     whm_sync_init();
     whm_http_start();                   /* fleet link resumes its role */
+    whm_fire_init();                    /* (0.76.0) the fire: its source polls */
     /* chime now fires from Ignition (ui task) for A/V phase lock */
     whm_mp3_init();
     if (whm_storage_mounted()) whm_mp3_scan();

@@ -1,9 +1,11 @@
 # WHM roadmap
 
-Status: 0.75.0-rc1 on the walker-0742-wip branch (main holds 0.74.1).
-0.75.0 is 0.74.2's rc1-rc13 and the work after the rc13 bench (the
-owner, 2026-11-29: "Lets cut 0.75.0 on this next release cycle"); it is
-cut once 0.75.0-rc1 benches clean. Phase 0 long complete. Originals in
+Status: 0.76.0-rc1 on the fire-0760 branch - 0.75.0-rc1 (on
+walker-0742-wip; main holds 0.74.1) and the fire. 0.75.0 is 0.74.2's
+rc1-rc13 and the work after the rc13 bench (the owner, 2026-11-29: "Lets
+cut 0.75.0 on this next release cycle"); it is cut once 0.75.0-rc1
+benches clean. 0.76.0 is the fire (below); it waits on that bench too.
+Phase 0 long complete. Originals in
 docs/. What each release found and fixed since 0.73:
 docs/AUDIT-2026-11-27.md.
 
@@ -39,6 +41,15 @@ docs/AUDIT-2026-11-27.md.
   speed asked for, 512 B more for the event task's stack, and a
   display-mode show drawn from each frame's own time (the walker harness,
   drawing ahead as the panels do, found two panels a frame apart).
+
+- 0.76.0 (rc1): the fire - `pattern fire`, Naomi Most's fireplace (MIT)
+  ported: a fire per live torrent, one across the strip, a rotation;
+  her server's `/api/torrents` (a pull request offered to her) through
+  one panel, a sealed beacon (type 34) to the rest; every panel's slice
+  of one fire to the pixel; checked against her own furnace.js, her own
+  server and the owner's live Transmission (docs/FIRE.md). A new display
+  feature ahead of the scope guard below: the owner asked for it
+  ("approved. please implement. be thorough and meticulous").
 
 Next: the rounds in docs/AUDIT-2026-11-27.md section B that 0.75.0 did not
 close (Round M's robustness items; a full stack audit - since rc12 the

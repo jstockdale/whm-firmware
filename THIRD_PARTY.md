@@ -13,6 +13,18 @@ obligation either way is notice preservation.
 | `main/monocypher.{c,h}` (4.0.2) | monocypher.org | `BSD-2-Clause OR CC0-1.0` | yes | yes (keep notice) |
 | `main/minimp3.h` | github.com/lieff/minimp3 | `CC0-1.0` | yes | yes |
 
+## Ported into `main/` (compiled into the binary)
+
+| Files | Upstream | License (SPDX) | GPLv3 now | BSD-3 later |
+|---|---|---|---|---|
+| `main/fire_core.{c,h}` (0.76.0): the fire model - a port of `web/js/furnace.js` and `web/js/sources.js` (her demo scenarios) to C; the layouts, the wire format and the rest are first-party | github.com/nthmost/fireplace (Naomi Most, 758f0c0) | `GPL-3.0-or-later AND MIT` (her notice whole in `fire_core.c`) | yes | yes (keep notice) |
+
+## Test-only (not compiled into the binary)
+
+| Files | Upstream | License (SPDX) | Notes |
+|---|---|---|---|
+| `tools/fire/naomi/` - `furnace.js`, `sources.js`, her server at 758f0c0 and with the `/api/torrents` pull request offered to her | github.com/nthmost/fireplace (Naomi Most) | `MIT` (her `LICENSE` beside them) | the fire's fidelity check runs her furnace in node; the end-to-end runs serve from her server (tools/fire/naomi/README.md) |
+
 ## Vendored components (compiled into the binary)
 
 | Component | Upstream | License (SPDX) | GPLv3 now | BSD-3 later |

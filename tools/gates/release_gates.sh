@@ -9,7 +9,7 @@
 SP=${SP:-$(mktemp -d)}            # scratch for harness output
 R=0
 need() { command -v "$1" > /dev/null 2>&1 || { echo "MISSING dependency: $1"; R=2; }; }
-for d in python3 strings sha256sum cc ld nm objcopy sh grep git ffmpeg; do need "$d"; done
+for d in python3 strings sha256sum cc ld nm objcopy sh grep git ffmpeg node; do need "$d"; done
 # the page and tool tests need Playwright + Pillow; inside an exported IDF
 # shell 'python3' is IDF's venv, so take the first interpreter that has them
 PYW=""
@@ -337,6 +337,60 @@ g "THE EVENT TASK'S STACK (0.75.0; the rc13 bench's A15: the default event loop'
 g "THE MATRIX PALETTE, ONE TIME A FRAME (0.75.0; drawn ahead as the panels draw, the walker harness found its glass apart between two panels - rc13 too): every pixel of a frame reads the frame's own line, and its turns (on, its text, the colour wipe, off) happen at the frame's start; behaviour: MATRIX-LAN, the whole show cross-rendered on every frame, and the DIRECT gate's Matrix run" \
   'grep -q "^static int64_t mx_frame(void) { return s_mx_ft ? s_mx_ft : mx_now(); }" main/ui.c && grep -q "^    s_mx_ft = t;                       /\* (0.75.0) the palette.s clock \*/" main/ui.c && grep -q "^    mx_turns();                        /\* ... and its turns, here \*/" main/ui.c && ! grep -q "int64_t mt = mx_now() - s_mx_t0" main/ui.c && grep -q "^DIRECT FIELD-LAN + Matrix palette: .* the same glass$" "$SP/direct.txt" && HX_ONLY=MATRIX sh tools/walker/run_walker_harness.sh main 400 > "$SP/matrix75.txt" 2>&1 && grep -q "^MATRIX-LAN .* glass 0/3600 differ .* the palette.s modes drawn 0x1f/0x1f, last 0/0 .* | PIXEL-PERFECT$" "$SP/matrix75.txt"'
 # ---- end 0.75.0-rc1 -------------------------------------------------------
+# ---- 0.76.0-rc1: the fireplace (the owner: "Can we add this as a pattern
+# ... Naomi Most's fireplace"; "So I think Naomi's server is the way to go.
+# Can we also support a mode where multiple streams are shown on multiple
+# panels? Or one where we rotate through all the live torrents"; "approved.
+# please implement. be thorough and meticulous"; "i would like our
+# simulations to be pixel perfect"). 'pattern fire': her furnace on the
+# panels, fed by her server's /api/torrents (the pull request offered to
+# her - tools/fire/naomi/srv-api-torrents) through one panel and the fleet
+# beacon (type 34) to the rest. The checks run main/fire_core.c unchanged
+# on this computer (tools/fire/fire_host.c), her own furnace.js in node,
+# her own server over a stand-in Transmission, and the virtual fleet.
+# The live series (tools/fire/series) come from the owner's Transmission,
+# names replaced, sizes rounded, the progress of the two-torrent run
+# rebuilt from its rates (it reported none) - tools/fire/series/README.md.
+FB="$SP/fire"; mkdir -p "$FB"
+g "THE FIRE BUILDS ON THIS COMPUTER (0.76.0): fire_core.c - the model and the picture, no ESP-IDF - with the harness, at -O2 with fp-contract off as the panels build main, warnings as errors; and again with FIRE_REF (the plain path every fast path is checked against)" \
+  'cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -Imain -o "$FB/fire_host" tools/fire/fire_host.c main/fire_core.c main/gfx5x7.c -lm && cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -DFIRE_REF -Imain -o "$FB/fire_host_ref" tools/fire/fire_host.c main/fire_core.c main/gfx5x7.c -lm'
+g "ONE FIRE ACROSS THE STRIP (0.76.0): each panel draws only its 64 columns, yet its slice is the whole strip drawn at once - strips of 1 to 4, every setting (one/each, span, frame, names, rotate off/7/20), off the frame grid; her seven demo scenarios and the three live series; behaviour: fire_host seams (none apart)" \
+  '"$FB/fire_host" seams demo 4 0 120 4 > "$FB/seams_demo.txt" 2>&1 && grep -q "slices apart 0$" "$FB/seams_demo.txt" && for s in one two three; do "$FB/fire_host" seams series:tools/fire/series/$s 4 0 134 2 > "$FB/seams_$s.txt" 2>&1 && grep -q "slices apart 0$" "$FB/seams_$s.txt" || exit 1; done'
+g "THE SAME SNAPSHOTS DRAW THE SAME FIRE (0.76.0): two panels - one hears every beacon, the other loses 30% of them (both copies), hears some twice, some late, some out of order: wherever it holds what the first holds its glass is the first's, pixel for pixel; and a panel that joins late draws the first's glass within 11 s (with no loss); the demo and the live series, each and one, rotating; behaviour: fire_host same" \
+  'for sc in demo series:tools/fire/series/two series:tools/fire/series/three; do for o in each one "each rot=7"; do "$FB/fire_host" same $sc 3 400 134 0.3 -1 $o > "$FB/same.txt" 2>&1 && grep -q "glass apart 0;" "$FB/same.txt" && "$FB/fire_host" same $sc 3 400 134 0 45 $o > "$FB/join.txt" 2>&1 && grep -q "apart after 11 s 0$" "$FB/join.txt" || exit 1; done; done'
+g "THE DEMO IS THE SAME LATE (0.76.0): her scenarios, made up on every panel from the fleet clock, come out the same whether a panel has run them since boot or starts them now (its memo afresh); behaviour: fire_host memo" \
+  '"$FB/fire_host" memo 5000 400 > "$FB/memo.txt" 2>&1 && grep -q ": 0 differ$" "$FB/memo.txt"'
+g "THE FAST PATHS DRAW THE PLAIN PICTURE (0.76.0): every frame of the demo and the live series, each and one, drawn by the panels' build and by FIRE_REF's plain path - the same pixels" \
+  'for sc in demo series:tools/fire/series/three; do for o in each one; do rm -rf "$FB/ab1" "$FB/ab2"; mkdir -p "$FB/ab1" "$FB/ab2"; "$FB/fire_host" render "$FB/ab1" $sc 3 30 60 6 $o > /dev/null && "$FB/fire_host_ref" render "$FB/ab2" $sc 3 30 60 6 $o > /dev/null && diff -rq "$FB/ab1" "$FB/ab2" > /dev/null || exit 1; done; done'
+g "THE FLAMES ARE HERS (0.76.0): her own furnace.js (tools/fire/naomi, unmodified) draws 16,380 cases - vigor, peers, progress, width and frame swept - on a recording canvas the size of a panel's furnace; fire_core.c draws the same numbers; every flame and coal cell compared: the coal identical, a flame cell apart only where a value sits within float precision of a palette step (her doubles, our floats); behaviour: tools/fire/fidelity.mjs | fire_host fidelity" \
+  'node tools/fire/fidelity.mjs 2> "$FB/fid_js.txt" | "$FB/fire_host" fidelity > "$FB/fidelity.txt" 2>&1'
+g "THE PARSER TAKES ANYTHING (0.76.0): fire_parse reads what the network says - her answers and hand-made edge cases, mutated (bytes and bits flipped, tokens dropped in, ranges cut, doubled, spliced, cut short), 2 million inputs each in a buffer exactly its length, then the source step over the rows and a frame now and then - under AddressSanitizer and UndefinedBehaviorSanitizer: nothing found, every row sane (the count in range, names NUL-ended printable ASCII, progress 0-1, rates not negative); behaviour: tools/fire/fuzz_parse.c" \
+  'cc -std=gnu11 -O1 -g -fno-omit-frame-pointer -ffp-contract=off -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -Wall -Wextra -Werror -Imain -o "$FB/fuzz_parse" tools/fire/fuzz_parse.c main/fire_core.c main/gfx5x7.c -lm && "$FB/fuzz_parse" 2000000 tools/fire/series/one/t-030.json tools/fire/series/two/t-060.json tools/fire/series/three/t-100.json > "$FB/fuzz.txt" 2>&1 && grep -q "; problems 0$" "$FB/fuzz.txt"'
+g "HER SERVER, EVERY TORRENT AT ONCE (0.76.0; the pull request offered to her, tools/fire/naomi/srv-api-torrents): /api/torrents over a stand-in Transmission (the session-id handshake, Basic auth) - every field, ?active and its bad values, the smoothing once a fetch, one torrent-get a second however many ask, a daemon 2 s slow answering four requests with one call in 2 s (the cache counted from the answer: rc1 found it counted from the request - four calls, 8 s - on the owner's busy Transmission), the daemon down and back, a torrent removed; and /api/progress word for word as her original server; behaviour: tools/fire/test_api_torrents.py" \
+  'python3 -I tools/fire/test_api_torrents.py tools/fire/naomi/srv-api-torrents tools/fire/fake_transmission.py tools/fire/naomi/srv-758f0c0 > "$FB/api.txt" 2>&1 && grep -q "^API-TORRENTS: ALL PASS" "$FB/api.txt"'
+g "A PATTERN, NOT A SCREEN (0.76.0; the owner: reached through the pattern command): P_FIRE is named fire, drawn ahead of its line on the fleet clock as the walker is, and appears nowhere in the screens' rotation or the cycle tour; the beacon (type 34) is taken once, sealed and size-exact, and never from this panel's own name; the poller waits 7 s for her server (a busy Transmission answered 6.6 s late on the owner's), embers after 20 s with no answer, a source counted as polling for 12 s; Naomi's MIT notice whole in fire_core.c" 'python3 -I - <<PY
+import re, sys
+ui = open("main/ui.c").read()
+fire = open("main/fire.c").read()
+core = open("main/fire_core.c").read()
+sync = open("main/sync.c").read()
+ok = '"'"'"media", "fire"};'"'"' in ui and "whm_fire_frame(tf, s_fw_tsf, fi, fn);" in ui
+scr = ui[ui.index("static const char *k_scr_names[SCR_COUNT]"):]
+scr = scr[:scr.index("};")]
+ok = ok and "fire" not in scr and "P_FIRE" not in ui[ui.index("if (cycle_stage < 8) {"):ui.index("if (cycle_stage < 8) {") + 2000]
+ok = ok and sync.count("if (rbuf[5] == 34) {") == 1 and "seal_rx(rbuf, n, (int)sizeof(fire_wire_t), \"fire\")" in sync
+ok = ok and "strncmp((const char *)rbuf + offsetof(fire_wire_t, from), me34, 16) != 0" in sync
+ok = ok and "#define HTTP_WAIT_MS 7000" in fire and "#define STALE_US 20000000LL" in fire and "#define FRESH_US 12000000LL" in fire
+ok = ok and "Permission is hereby granted, free of charge" in core and "Naomi Most" in core
+sys.exit(0 if ok else 1)
+PY'
+if sudo -n true 2> /dev/null; then
+g "THE FIRE, END TO END (0.76.0): three virtual panels running this release, her patched server over the stand-in Transmission (five torrents, three live): One polls, the others follow - the same snapshots on every panel; each, one across the strip, rotation; a second source defers; Transmission down: the fire holds 15 s, embers by 25 s, back; her server gone: embers; her original server: /api/progress, one torrent; hers again: /api/torrents after its minute; the demo; Transmission answering 5 s late for 30 s: the fire holds on every panel; no crash; behaviour: tools/vfleet/vfleet.py fire" \
+  'sudo -n python3 tools/vfleet/vfleet.py fire > "$FB/vfire.txt" 2>&1 && grep -q " - ALL PASS$" "$FB/vfire.txt"'
+else
+echo "SKIP  THE FIRE, END TO END (0.76.0): the virtual fleet needs root for its network namespace - run 'sudo python3 tools/vfleet/vfleet.py fire'"
+fi
+# ---- end 0.76.0-rc1 -------------------------------------------------------
 g "#12/#5: strip index loaded before use; media through the pattern-hold path" \
   'grep -q "uint8_t whm_ui_strip_idx(void) { wander_load(); return s_w_idx; }" main/ui.c && grep -q "(void)whm_ui_pattern_set(\"media\");" main/ui.c'
 g "#15/#16: fleet play from exec_at; one media verb; .whm in the manifest; frames and uploads need the write token (0.74.2: the window is gone)" \
