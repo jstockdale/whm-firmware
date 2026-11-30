@@ -6,6 +6,9 @@
 #include "whm_jpeg.c"                 /* (rc3) its frames' decoder and dither */
 #include "whm_color.c"
 #endif
+#if HV_SND
+#include "whm_la_pkt.c"               /* (rc4) the sound's packet check */
+#endif
 #include "hv.h"
 
 #if !HV_OLD

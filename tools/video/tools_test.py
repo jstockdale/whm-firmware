@@ -113,6 +113,34 @@ try:
           "(rc3) the frames are JPEG quality 90 (luma table %s...) and 4:4:4 (sampling %s)" %
           (q90, [s[1:3] for s in sub] if sub else None))
     sizes90 = [f[5] for f in fp.frames]
+    check(not fp.sound and "has no sound" in out,
+          "(rc4) a clip without sound sends none, and says so (%r)" % out.strip().split("; ")[-1][:70])
+    # (rc4) a clip with sound: the sound goes too, Opus, beside the frames
+    clipa = os.path.join(tmp, "clipa.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25",
+                    "-f", "lavfi", "-i", "sine=f=440:sample_rate=44100", "-t", "3", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", "-y", clipa], check=True)
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clipa, "--fps", "10", "--token", TOK)
+    snd = list(fp.sound)
+    cont = all(snd[i + 1][1] == snd[i][1] + 960 * snd[i][3] and
+               snd[i + 1][2] == snd[i][2] + 20000 * snd[i][3] for i in range(len(snd) - 1))
+    check(rc == 0 and len(snd) >= 25 and cont and {x[4] for x in snd} == {312} and
+          len({x[0] for x in snd}) == 1 and fp.stats()["sound_bad"] == 0 and "sound: " in out,
+          "(rc4) whmcast --file sends the file's sound: %d bundles of 20 ms Opus packets, one stream, "
+          "every sample counted, pts 20 ms a packet, pre-skip 312 (%s)" % (
+              len(snd), out.strip().split("; sound: ")[-1][:60]))
+    # each bundle goes when its last sample is due on the cast's clock: never ahead of the frames
+    fp.sound.clear()
+    fp.frames.clear()
+    rc, out = run("whmcast.py", "--host", host, "--file", clipa, "--fps", "10", "--token", TOK,
+                  "--sound", "off")
+    check(rc == 0 and not fp.sound and fp.stats()["ok"] >= 25, "(rc4) --sound off: the frames only")
+    fp.no_sound = True
+    rc, out = run("whmcast.py", "--host", host, "--file", clipa, "--fps", "10", "--token", TOK)
+    fp.no_sound = False
+    check(rc == 0 and fp.stats()["ok"] >= 25 and "takes no sound" in out,
+          "(rc4) a panel without /stream/audio (404): the frames go on, whmcast says why the sound does not")
     fp.frames.clear()
     rc, out = run("whmcast.py", "--host", host, "--file", clip, "--fps", "10", "--token", TOK,
                   "--quality", "50")

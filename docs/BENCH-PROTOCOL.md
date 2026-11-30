@@ -357,10 +357,49 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
       off`, then on. PASS (filmed, close): with the dither the dark
       steps are gone and the colour holds; without it, bands. `media
       dither` on each panel says which; it survives a reboot.
+12. (0.76.0-rc4) The frame rate again, the sound, SSH. Three panels, all
+    on rc4 (rc3 shows rc4's frames but plays no sound). The script
+    `whm_cast_test_rc4.sh` runs a-d with the clips it makes (one has a
+    white flash and a click together once a second):
+    a. SSH: `ssh <panel> status brief` on each of the three. PASS: all
+       answer (rc3: `handshake failed: -1033`).
+    b. The frame rate: a cast as in 11, `--fps 15`, then `--fps 30`.
+       PASS: at 15 fps `accepted` near `sent` (rc3: 120 of 300 asked);
+       at 30 fps, record the count. On One `media status`: record the
+       fan-out line and `the last's time` under it (seals, sendto, the
+       slowest, pauses, the sound) - where rc3's ~6 ms a datagram goes.
+    c. The sound from whmcast: the clapper clip, `--fps 15`, sound on
+       (128 kbps), then `--sound-kbps 160`. PASS: whmcast's last line
+       `sound: N bundles, N taken, 0 refused`; by ear the three panels
+       click as one (no echo, no flam); filmed, each panel's flash and
+       its click together (a camera's own sound may lag its picture by a
+       frame or two: compare the panels with each other first). On every
+       panel `media status`: `sound: playing` while it runs; `packets:
+       ... concealed` a handful at most, `late 0`; `on time` within
+       +-1 ms and its worst under 2 ms (the engine's own view, the
+       markers' noise in it), `steps 0`; record `decode X ms a packet
+       (worst Y)` - not measured before (estimated 1.5-4 ms).
+    d. The speaker's owner: during c, `mp3 play` on Two (a track on its
+       card). PASS: Two plays the track; its `media status` says `sound:
+       busy (mp3 playing)`; after `mp3 stop` the cast's sound comes back
+       on Two by itself.
+       Then `media stop` on Three: Three silent at once, its picture back
+       to its screen; One and Two play on.
+    e. The page (`whmcast.py --serve`, then http://localhost:<port>/live
+       on the computer): a video file with sound, "on the panels" and
+       "here, in step with them" ticked. PASS: the page's sound line
+       counts bundles taken; with the computer's speakers, then
+       headphones, then Bluetooth, the computer's sound and the panels'
+       together - record where the earlier/later slider had to go for
+       each (the page shows the delay it uses and the output latency the
+       browser reports). Screen share of a tab with "share audio": the
+       same. The panel's own page (plain http): the sound controls off,
+       and it says why.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after
-11, and the clip of the gradient.
+11, and the clip of the gradient; (rc4) every panel's `media status`
+after 12b and 12c, the clapper clip, and the slider settings of 12e.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the

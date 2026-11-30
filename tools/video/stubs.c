@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <time.h>
 #include <unistd.h>
 #include "esp_err.h"
@@ -45,6 +46,9 @@
 #include "whm_media.h"
 #include "http_svc.h"
 #include "hv.h"
+#if HV_SND
+#include "whm_live_audio.h"
+#endif
 
 #define CAT_(a, b, c) a##b##_##c
 #define CAT(a, b, c) CAT_(a, b, c)
@@ -571,7 +575,12 @@ void F(mdns_query_results_free)(mdns_result_t *r) { (void)r; }
 int F(socket)(int d, int t, int p) { (void)d; (void)t; (void)p; return 3 + UNIT; }
 int F(bind)(int s, const struct sockaddr *a, socklen_t l) { (void)s; (void)a; (void)l; return 0; }
 int F(setsockopt)(int s, int l, int o, const void *v, socklen_t n)
-{ (void)s; (void)l; (void)o; (void)v; (void)n; return 0; }
+{
+    (void)n;                        /* (rc4) the reply stall's cure: sim.c */
+    if (l == IPPROTO_TCP && o == TCP_NODELAY && v && *(const int *)v)
+        hv_nodelay(UNIT, s);
+    return 0;
+}
 /* a refused request's closing linger (http_svc.c, 0.74.2-rc4): the
    simulated client has gone once its answer is out - the linger ends */
 int F(shutdown)(int s, int how) { (void)s; (void)how; return 0; }
@@ -745,6 +754,21 @@ esp_err_t F(httpd_req_get_hdr_value_str)(httpd_req_t *r, const char *f, char *v,
     return ESP_OK;
 }
 int F(httpd_req_to_sockfd)(httpd_req_t *r) { return (int)R(r)->client_ip; }
+#if HV_SND
+/* (rc4) MODE L is mp3_player.c's (not built here): what a panel is handed
+   to play, and the lane gate's verdict on it there - the real one */
+DECL_AS(whm_media_live_audio_gate);
+void F(whm_la_rx)(const char *from, uint32_t sid, int64_t idx, int64_t due, uint16_t skip,
+                  const uint8_t *b, int len, int npk)
+{
+    hv_la_note(UNIT, from, sid, idx, due, skip, b, len, npk, F(whm_media_live_audio_gate)(from));
+}
+CHECK(whm_la_rx);
+void F(whm_la_stats)(whm_la_stats_t *o) { memset(o, 0, sizeof(*o)); o->state = 2; }
+CHECK(whm_la_stats);
+void F(whm_la_status_print)(void) { printf("sound: (the harness plays none: tools/modea/run_live_harness.sh)\n"); }
+CHECK(whm_la_status_print);
+#endif
 
 void F(hv_dispatch)(hv_req_t *q)
 {

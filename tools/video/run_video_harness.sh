@@ -36,13 +36,15 @@ DXA=0                   # 0.74.2-rc5: the walker's direct write
 grep -q "^bool     whm_display_direct(void);" "$SRC/display_hal.h" && DXA=1
 LVL=0                   # 0.76.0-rc3: JPEG frames, the dither, the levels
 grep -q "^bool     whm_display_levels(uint8_t out\[256\]);" "$SRC/display_hal.h" && LVL=1
+SND=0                   # 0.76.0-rc4: the live lane's sound (POST /stream/audio, type 20)
+[ -f "$SRC/whm_la_pkt.c" ] && SND=1
 LIBC=$(cc -print-file-name=libc.so.6)
 LIBM=$(cc -print-file-name=libm.so.6)
 
 build() {   # $1 = suffix, $2 = extra compile+link flags
     S=$1
     CF="-std=gnu11 -O1 -g -w -fno-builtin -fno-stack-protector -fno-common \
-        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DHV_OLD=$OLD -DHV_WKQ=$WKQ -DHV_DXA=$DXA -DHV_LVL=$LVL \
+        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DHV_OLD=$OLD -DHV_WKQ=$WKQ -DHV_DXA=$DXA -DHV_LVL=$LVL -DHV_SND=$SND \
         -DWHM_VERSION_STR=\"host\" $2"
     INC="-I $H -I $H/stubinc -I $SRC"
     python3 -I $H/extract_cmd.py "$SRC/console.c" > "$OUT/gen_console.c" || return 2

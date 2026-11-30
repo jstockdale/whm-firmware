@@ -12,8 +12,9 @@
  *
  * The input is from the network: every read and write is bounded, any
  * malformed stream ends in an error (fuzzed under ASan + UBSan). Pure C,
- * no allocation, no ESP-IDF. One caller at a time (its state is static):
- * the UI task. */
+ * no allocation; of ESP-IDF only the attribute that puts its 8 KB of
+ * tables in PSRAM on the panel (rc4). One caller at a time (its state is
+ * static): the UI task. */
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

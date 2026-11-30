@@ -35,6 +35,9 @@ TASKS = [
     ("bf_pump_task",    "main/mp3_player.c", r'xTaskCreateWithCaps\(bf_pump_task,\s*"bf_pump",\s*(\w+)'),
     ("bf_client_task",  "main/mp3_player.c", r'xTaskCreateWithCaps\(bf_client_task,\s*"bf_cli",\s*(\w+)'),
     ("dj_server_task",  "main/mp3_player.c", r'xTaskCreateWithCaps\(dj_server_task,\s*"dj_srv",\s*(\w+)'),
+    # 0.76.0-rc4: the live sound's pump - the Opus decoder (libopus, its
+    # pseudo-stack in PSRAM: no VLA frames) and the engine
+    ("la_pump_task",    "main/mp3_player.c", r'xTaskCreateWithCaps\(la_pump_task,\s*"la_pump",\s*(\w+)'),
     ("player_task",     "main/mp3_player.c", r'xTaskCreatePinnedToCore\(player_task,\s*"whm_mp3",\s*(\w+)'),
     ("fleet_exec_task", "main/sync.c",       r'xTaskCreate\(fleet_exec_task,\s*"fleet_exec",\s*(\w+)'),
     ("whm_repl_task",   "main/console.c",    r'xTaskCreatePinnedToCore\(whm_repl_task,\s*"whm_repl",\s*(\w+)'),

@@ -571,6 +571,56 @@ hv_req_t *hv_httpd_wait(int u)
     return r;
 }
 void hv_httpd_done(hv_req_t *r) { r->done = true; wake(r->waiter); }
+/* (rc4) the sockets a panel set TCP_NODELAY on: the simulated client's
+   connection is its address (httpd_req_to_sockfd's stand-in) */
+la_rec_t *g_la[HV_UNITS];
+int g_nla[HV_UNITS];
+static int g_cla[HV_UNITS];
+void sim_la_clear(void) { for (int u = 0; u < HV_UNITS; u++) g_nla[u] = 0; }
+void hv_la_note(int u, const char *from, uint32_t sid, int64_t idx, int64_t due,
+                uint16_t skip, const uint8_t *b, int len, int npk, int gate)
+{
+    int off = 0;
+    for (int k = 0; k < npk && off + 2 <= len; k++) {
+        int pl = b[off] | b[off + 1] << 8;
+        off += 2;
+        if (g_nla[u] == g_cla[u])
+            g_la[u] = realloc(g_la[u], sizeof(la_rec_t) * (size_t)(g_cla[u] = g_cla[u] ? g_cla[u] * 2 : 1024));
+        la_rec_t *r = &g_la[u][g_nla[u]++];
+        memset(r, 0, sizeof(*r));
+        strncpy(r->from, from, 16);
+        r->sid = sid;
+        r->idx = idx + (int64_t)k * 960;
+        r->due = due + (int64_t)k * 20000;
+        r->t = g_now;
+        r->skip = skip;
+        r->gate = gate;
+        r->h = fnv64(b + off, (size_t)(pl > 0 && off + pl <= len ? pl : 0));
+        off += pl;
+    }
+}
+int64_t g_delack_us = 40000;
+uint32_t g_delack_n;
+static uint32_t g_nd[HV_UNITS][16];
+static int g_ndn[HV_UNITS];
+void hv_nodelay(int u, int fd)
+{
+    for (int i = 0; i < g_ndn[u]; i++) if (g_nd[u][i] == (uint32_t)fd) return;
+    if (g_ndn[u] < 16) g_nd[u][g_ndn[u]++] = (uint32_t)fd;
+}
+static bool nodelay_on(int u, uint32_t ip)
+{
+    for (int i = 0; i < g_ndn[u]; i++) if (g_nd[u][i] == ip) return true;
+    return false;
+}
+/* the client waits out the stall (a task sleeps; the driver runs the sim) */
+static void reply_stall(int u, uint32_t ip)
+{
+    if (!g_delack_us || nodelay_on(u, ip)) return;
+    g_delack_n++;
+    if (g_cur) { hv_sleep(u, g_delack_us); return; }
+    sim_run(g_now + g_delack_us);
+}
 void hv_resp_append(hv_req_t *r, const void *b, size_t n)
 {
     if (n && !r->resp_len) r->t_first = g_now;
@@ -605,6 +655,7 @@ int sim_http(int u, int method, const char *uri, const uint8_t *body, size_t len
         int64_t end = g_now + 30000000;
         while (!r->done && g_now < end) sim_run(g_now + 1000);
     }
+    if (r->done) reply_stall(u, client_ip);
     int st = r->done ? r->status : -2;
     if (resp && rn) {
         snprintf(resp, rn, "%s", r->resp ? (char *)r->resp : "");
@@ -643,6 +694,7 @@ int sim_http_fw(int u, const char *uri, const char *want, sim_fw_rx_t *o)
         int64_t end = g_now + 120000000;
         while (!r->done && g_now < end) sim_run(g_now + 1000);
     }
+    if (r->done) reply_stall(u, r->client_ip);
     o->status = r->done ? r->status : -2;
     o->body = r->resp;
     o->n = r->resp_len;

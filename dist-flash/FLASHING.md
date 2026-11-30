@@ -108,6 +108,22 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc3 (0.76.0-rc4): casts carry sound, and run at the frame
+rate asked. The /live page sends its source's sound (a video file's, a
+shared tab's, the camera's microphone) to every panel's speaker, in step
+with the frames, and plays it in the browser too, delayed to meet the
+panels (for Bluetooth, speakers or headphones; a slider takes up what
+the browser does not know of its own latency). The page's sound needs a
+secure context: run `whmcast.py --serve` and open the localhost page
+(the panel's own plain-http page plays the picture only, and says so).
+`whmcast.py --file` sends a file's sound too (it needs an ffmpeg with
+libopus; `--sound off` to leave it). The replies to each frame no longer
+wait for the computer's delayed ACK (rc3 took ~6 fps of 15 for that).
+SSH works again (rc3's new tables crowded its handshake out of internal
+RAM). `media status` has the sound's lines and where the fan-out's time
+goes. rc3 panels show rc4's frames but play no sound: flash every panel.
+No setting changes.
+
 ## A new panel, or a reborn one
 
     esptool.py erase_flash     # wipes EVERYTHING incl. identity

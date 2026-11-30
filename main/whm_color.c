@@ -6,6 +6,15 @@
 
 #include <stdlib.h>
 
+/* the tables in PSRAM (0.76.0-rc4; whm_jpeg.c says why); on a computer
+   plain BSS */
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#define WHM_COLOR_PSRAM EXT_RAM_BSS_ATTR
+#else
+#define WHM_COLOR_PSRAM
+#endif
+
 #define LEVELS 127                       /* (1 << 7) - 1: 7 bit planes */
 
 /* the driver's curve, as color_lut.h computes it (generate_cie1931_lut):
@@ -19,8 +28,8 @@ static double cie(int v)
     return t * t * t;
 }
 
-static uint8_t s_lvl[256];               /* the level of each input */
-static uint8_t s_tab[16][256];           /* threshold -> input -> input */
+WHM_COLOR_PSRAM static uint8_t s_lvl[256];     /* the level of each input */
+WHM_COLOR_PSRAM static uint8_t s_tab[16][256]; /* threshold -> input -> input */
 static bool s_built;
 
 static const uint8_t k_bayer[4][4] = {   /* thresholds (k + 0.5) / 16 */

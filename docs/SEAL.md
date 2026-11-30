@@ -213,6 +213,7 @@ Coverage – which packets carry the SEAL (call sites):
 | 4    | Mode A session  | rx type-4    | 4-slot (from,seq) ring + self-skip (0.73) |
 | 8    | Mode A beacon   | rx type-8    | current show's conductor + epoch only   |
 | 15   | LIVE fragment   | rx type-15 (0.74.1) | exact geometry per fragment; one sender per lane until it idles 3 s (0.74.2: the lower name wins a tie, on every panel); due no more than 1 s ahead and not past; per-fragment mask drops duplicates |
+| 20   | LIVE SOUND (0.76.0-rc4) | rx type-20 | exact size per datagram (48 B header + plen, + the seal), layout 1, 1..10 packets each a whole 20 ms Opus packet (framing checked); then the lane's sender rule (one sender until it idles 3 s, the lower name wins, `media stop` mutes) before the player takes it; a packet already held is a duplicate, one the player has passed is late (both counted, neither kept nor played twice) |
 | 16   | oracle rung     | rx type-16      | judged only at its step, final rungs only (0.74.2) |
 | 17   | dayclock        | rx type-17      | latest wins (a minute of day, idempotent) |
 | 18   | WORLD (0.74.2)  | rx type-18      | compared with this panel's own world at its step (byte for byte); a different one is adopted only from the panel it holds as owner (or while it holds none), and not while this panel holds a newer input the owner hasn't applied yet (~2 s) |
@@ -278,6 +279,22 @@ later than the last it drew). The unicast peer table it fans out to is learned
 from type-1 announces, which are not sealed (B-4): a forged announce can
 add a destination (one copy per address, same subnet only) but cannot
 inject a frame.
+
+Type 20 (0.76.0-rc4, docs/MEDIA.md "The sound"). Like type 15: each
+datagram sealed on its own over its 48 B header and its packets, the
+door's size rule `48 + plen` (unsealed, grace) or `48 + plen + 16`; the
+live sender's queue is filled with datagrams already sealed (`seal_tx`
+in `whm_sync_live_audio_put`, on httpd), and the rx handler calls
+`seal_rx(rbuf, n, 48 + plen, "sound")`, checks every packet's framing,
+drops its own name and hands the bundle to the player (`whm_la_rx`),
+which asks the lane's sender rule (`whm_media_live_audio_gate`) before
+it stores anything. A replayed sealed bundle is counted, not played:
+its packets are still held (duplicates) or already passed (late); a
+replay of a stream that has ended starts no sound, its due being past
+(the due is in the sealed header). The `due` itself is not
+bounded at the door the way type 15's is: a sealed bundle due far ahead
+waits in its slots and is overwritten by the stream's later packets –
+the seal is what keeps a LAN host from sending one.
 
 Command plane v3 (284 B; `fleet_send` signs, the type-3 door in
 `recv_task` checks)

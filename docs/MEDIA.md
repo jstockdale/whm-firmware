@@ -1,8 +1,10 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc3)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc4)
 
 What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
-`main/whm_color.c`, the type-15 code in `main/sync.c` and `main/http_svc.c`
-do in 0.76.0-rc3, and what the host harness (`tools/video/`) checks. Where
+`main/whm_color.c`, the type-15 and type-20 code in `main/sync.c`,
+`main/http_svc.c` and (rc4, the sound) `main/whm_la_pkt.c` and MODE L in
+`main/mp3_player.c` do in 0.76.0-rc4, and what the host harnesses
+(`tools/video/`, `tools/modea/live_harness.c`, `tools/audio/`) check. Where
 something has only been checked on the host, it says so.
 
 **0.74.2 in one paragraph.** Writes need the panel's **write token**
@@ -20,6 +22,7 @@ a verified announce.
 |---|---|---|
 | Browser → one panel's `/live` → type-15 → every panel | Works. Video file over plain http; screen share and camera through `whmcast.py --serve` (a secure context). Every panel shows each frame on the same 60 Hz grid line. (rc3) JPEG at quality 90 by default, or lossless. | `tools/video` e2e scenarios; `browser_test.py` (headless Chromium) |
 | `tools/whmcast.py` → panels | Works (file or screen). Refusals stop it with the panel's reason and exit 1. (rc3) JPEG at `--quality 90` by default, `--codec rle` for lossless. | `tools_test.py`, e2e scenarios |
+| (rc4) The cast's sound → every panel's speaker, and the browser | Opus, 48 kHz stereo, 128 or 160 kbps, 20 ms packets: every panel plays each sample at its due, on the frames' own clock; the page plays it too, delayed to meet the panels (Bluetooth, speakers, headphones). The page's sound needs a secure context (`whmcast.py --serve`); `whmcast.py --file` sends a file's. Unmeasured on the panels: the decode time. | `tools/modea/live_harness.c` (MODE L's code on a model DAC), `tools/audio/opus_test.c`, the video harness's `sound`, `sound-air`, `sound-refuse`; `browser_test.py`, `tools_test.py` |
 | `.whm` on the card → `media play` / `fleet media play` | Works. Every panel computes the same frame on the same grid line; the panel returns to its screen at the end. | `file`, `fleet-late`, `races`, `parser` scenarios |
 | Host → panel card | Works: `PUT /media/<name>` with the write token, or `sync media <host>` between panels. | `upload`, `sanitize` scenarios, `tools_test.py` |
 
@@ -68,6 +71,40 @@ of a busier one (~7 KB, 12 datagrams to two peers: 68 ms of that air)
 panel on its line (the harness's `bench-air`). On the panels, unmeasured until the rc3 bench: the decode
 time (estimated 5–10 ms for a detailed 192 × 64 frame at quality 90, from
 this computer's time and the cores' speeds) and the air for JPEG.
+
+**0.76.0-rc4: the sound, and the replies' stall.** On rc3 (the owner's
+bench, 2026-11-30 00:35) One showed every frame (605 of 605) and every
+JPEG fan-out left with +193 ms or more of its due; but whmcast asked for
+15 fps was taken at ~6 fps whatever the frame's size – ~160 ms a request,
+while the panel's own work was 1–25 ms (a 2 KB frame: 0.8 ms to arrive,
+0.1 ms waiting, 22 ms of fan-out after the reply). ESP-IDF's httpd writes
+a reply in pieces and never sets TCP_NODELAY: lwIP's Nagle held each
+reply's tail until the client's delayed ACK (Linux 40 ms at least, macOS
+~100). rc4:
+- **TCP_NODELAY** on the stream lanes' sockets (`/stream/frame`,
+  `/stream/audio`), and on whmcast's `--serve` proxy (Python's server
+  writes a reply's headers and its body apart, the same pattern; the test
+  panel stalled there at 62 ms a request). An RLE frame's reply now waits out the Wi-Fi driver's queue of
+  its datagrams, which the stall had done by accident. See "Ingest".
+- **The sound.** `POST /stream/audio`: Opus packets, stamped on the
+  frames' own clock, fanned out as type 20, played on every panel's
+  speaker with each sample at its due. The page sends its source's sound
+  (a video file's, a shared tab's, the camera's microphone) and plays it
+  in the browser in step with the panels; whmcast sends a file's. See
+  "The sound".
+- **The page's cast in a worker**: the frames from the track itself where
+  the browser can (scaled before a pixel is read), the JPEG encoding and
+  the POSTs off the page's thread. See "Clients".
+- **Where a fan-out's time goes**, in `media status`: the seals, the
+  `sendto` calls, the pauses, the sound's datagrams between. rc3's bench
+  took 5.5–6.6 ms a datagram (22 ms for 2 fragments to 2 peers, 92 ms for
+  7, no wait for a Wi-Fi buffer) where the model's air takes 0.3; the
+  cause is not known, and this line will say.
+- The JPEG decoder's 8 KB of tables and the dither's 4 KB moved to PSRAM:
+  in internal RAM they took ~13 KB of the panels' free heap (the members
+  47 → 34 KB from rc2), and an SSH handshake failed in its ECC step
+  (`handshake failed: -1033` on One; the cast test's ssh to Two was
+  closed too).
 
 ## The `.whm` container
 
@@ -156,7 +193,7 @@ panel**:
 
 | Reply | Meaning |
 |---|---|
-| 200 `ok seq N, due +400 ms, jpeg 5421 B queued; last fan-out: unicast x2, 1 ms, due +398 ms` | queued here and given to the sender; then the last fan-out that finished: to 2 peers (`broadcast` when none is known; `FAN-OUT FAILED` when nothing went), how long it took, and how much of its due was left when its last fragment went (negative: the peers drop it as late). For an RLE frame the reply waits for that frame's own fan-out (see "Fan-out"), so the last one is this one. |
+| 200 `ok seq N, due +400 ms, jpeg 5421 B queued; last fan-out: unicast x2, 1 ms, due +398 ms` | queued here and given to the sender; then the last fan-out that finished: to 2 peers (`broadcast` when none is known; `FAN-OUT FAILED` when nothing went), how long it took, and how much of its due was left when its last fragment went (negative: the peers drop it as late). For an RLE frame the reply waits for that frame's own fan-out (see "Fan-out"), so the last one is this one – and (rc4) for the Wi-Fi driver's queue of its datagrams to drain: 8 datagrams at the pace that fan-out measured, at most 100 ms. |
 | 401 | no write token, or the wrong one (see "The write token") |
 | 400 | `w`/`h` outside 1..512 / 1..64, `pts` missing, `e` neither `jpeg` nor `rle`, or the body is not a frame of exactly w × h pixels in that coding (JPEG: see "The frames") |
 | 413 | body larger than the coding allows: RLE w·h·4, JPEG w·h·4 + 2048 (the reply says the bound) |
@@ -169,6 +206,28 @@ that covers a 307 ms DTIM). It re-anchors (due = arrival + 400 ms
 again) after 3 s idle, when `pts` goes backwards or jumps by more than
 1 s, and when the sender drifts more than 150 ms early or late. Its own
 copy goes through the same ring as everyone else's.
+
+(rc4) **One lane, one clock.** The frames and the sound share that
+anchor: a frame or a bundle of sound stamped with pts `p` is due at
+`due0 + (p − pts0)`, so a sound and a picture the sender captured at one
+instant are due at one instant on every panel. The re-anchor rules are
+per medium: a medium's pts going back or jumping more than 1 s against
+its own last re-anchors (and the re-anchor forgets both media's last
+pts); the lane idle 3 s with neither medium re-anchors; and a frame off
+the 400 ± 150 ms window re-anchors. A bundle of sound is not held to that
+window while frames come (it arrives ~0.1 s older than a frame – it
+carries 100 ms of sound, encoded before it goes – and would re-anchor on
+every one); with no frames, sound alone, it is. Frames alone: rc3's
+rules exactly.
+
+(rc4) **Every reply at once.** The stream lanes' sockets set
+TCP_NODELAY: httpd writes a reply in pieces (status and headers, then
+the body), and with Nagle on, lwIP held each later piece until the
+client acknowledged the first – which a client delays (Linux 40 ms at
+least, macOS ~100). On rc3's bench that was ~160 ms a request whatever
+the frame (6 fps of 15 asked); on a Linux loopback the same pattern
+costs 44 ms a request, 0.2 ms with TCP_NODELAY. The file and page
+handlers keep Nagle (a bulk transfer wants it).
 
 ### The frames
 
@@ -266,6 +325,10 @@ live table with it before the first dithered frame, and if they differ
            drops: decode 0
     ingest: 1499 frames taken, the last jpeg 5421 B, uploaded in 2.3 ms (worst 9.0), then 0.0 ms waiting for the frame before to be out (worst 0.4)
     fan-out: 1499 sent, the last in 1.2 ms (worst 31.0) - 4 fragments to 2 peers, 12 waits for Wi-Fi buffers in all; due +396 ms as the last fragment went (worst +361); 0 not sent (due passed in the queue)
+             the last's time: seals 0.2 ms, sendto 0.8 ms (the slowest 0.3, the slowest ever 4.1), pauses 0.0 ms, the sound's datagrams between 0.2 ms
+    sound: playing, One's cast (stream 5f3a09c1); 1 streams, 0 re-arms
+           packets: 3010 in, 2996 played, 2 concealed, 0 late, 0 twice, 0 refused; the newest due +296 ms ahead
+           decode 2.1 ms a packet (worst 3.9) of its 20; on time +0.02 ms (worst 0.61), +31 ppm, 0 steps
 
 (The numbers here are illustrative.) `frames:` is every panel's own: the
 frames it drew by coding, the last one's size, its decode and dither
@@ -276,6 +339,34 @@ is until its last datagram is handed to the stack (the air takes longer
 when the Wi-Fi buffers are full: then it waits, and the waits are
 counted); its margin is the due left then – the peers drop a frame whose
 last fragment reaches them after it.
+
+(rc4) `the last's time` splits that fan-out: the time sealing its
+datagrams; the time sending them – `sendto`, with any waits for a Wi-Fi
+buffer (their count is above) – and the slowest single datagram, in this
+fan-out and since boot; the pauses between bursts (6 datagrams, then
+600 µs); and the sound's datagrams sent between its fragments (see "The
+sound"). The rest of its time is the loop itself.
+
+`sound:` (rc4) is every panel's own: `off`, `starting` (a stream heard,
+waiting for its first packet's due), `playing`, or `busy` and why (the
+player holds the speaker: an mp3, a show, a DJ set – the sound tunes in
+when it is free); whose cast and which stream; the streams heard and the
+timeline re-arms (a bundle more than 30 ms off the line the marker set:
+the lane re-anchored). `packets`: taken; played (decoded from a packet);
+concealed (lost or late: libopus's concealment, or silence after 5 in a
+row; the wait at a stream's end to know it has ended is not counted);
+late (arrived after the player had passed them – concealed then, and not
+kept); arrived twice; refused (muted here, or another lane's);
+and how far ahead the newest packet was due when it came. `decode`: one
+packet's time on the pump (the last and the worst, of the 20 ms it
+covers); `on time`: the engine's smoothed error (the sample the DAC plays
+against the one due) and its worst from 3 s after the stream started
+(settled), the resampler's correction and the physical steps it took.
+They are the engine's own view - its error against the markers, the
+markers' noise in it: on the host model the worst read 0.5–1.3 ms where
+the true error stayed under 1 ms. After a stream they stay at its last
+values ("(the last stream's)"). While the sound plays, an `[L]` line in the log prints the same
+every 5 s (`mp3 diag off` silences it with Mode A's `[A]`).
 
 ### Type-15 on the wire (layout 4)
 
@@ -335,7 +426,11 @@ queues its own copy, gives the buffer to the sender; replies. So a
 frame's 400 ms are its own fan-out's, never spent waiting behind
 another's, every frame this panel shows goes to the fleet, and the
 sender's pace is the fan-out's. A JPEG frame's datagrams fit the Wi-Fi
-buffers: it is out in a millisecond or so, and the reply goes at once.
+buffers (8), and the reply goes at once; on rc3's bench its fan-out
+still took ~22 ms for 2 fragments to 2 peers (above: the split in
+`media status` says where). (rc4) The sender sends the sound's queued
+datagrams first on each wake and between a frame's fragments (see "The
+sound").
 An RLE frame of video takes ~0.4 s to go out – its whole budget – and
 its reply waits for it, as every frame's did up to rc2: the next frame
 then comes with a fresh pts and the whole budget (replied at once, it
@@ -354,6 +449,136 @@ and removes that name's other entries; a bare announce (unsealed – a
 and address, can never move a verified name or take a verified
 address, and holds at most two addresses per name.
 
+### The sound (0.76.0-rc4)
+
+The cast's sound goes beside its frames, on their clock, to every
+panel's speaker – and the page plays its own copy in step with them.
+
+**Ingest.** The same ingest panel, token and one casting client as the
+frames:
+
+    POST http://<panel>/stream/audio?sid=<stream>&s=<sample>&pts=<us>&n=<packets>&skip=<pre-skip>
+    Authorization: Bearer <token>          (or ?t=<token> in the URL)
+    body = n × (u16 little-endian length, one Opus packet)
+
+- **The packets**: Opus (RFC 6716), 48 kHz stereo, each exactly 20 ms
+  (960 samples) and 1..1275 B; 1..10 a POST (the page and whmcast send
+  five: 100 ms). Every packet's framing is checked as libopus parses it
+  (`main/whm_la_pkt.c`; `tools/audio/opus_test.c` holds the two to the
+  same verdict and length on a million random packets).
+- `sid`: the sender's stream, a random 32-bit number each start. `s`:
+  the stream's sample index of the first packet's first sample (packet
+  j starts at j × 960). `pts`: that sample's capture instant on the
+  frames' clock, in µs (the frames' `pts` is ms on the same clock and
+  origin). `skip`: the encoder's pre-skip, from its OpusHead (libopus:
+  312), 0..2000.
+
+| Reply | Meaning |
+|---|---|
+| 200 `ok sound 5 packets, due +296 ms; here: playing; sent on` | stamped on the lane's anchor ("One lane, one clock"); this panel's copy taken; the datagrams queued for the others. `here:` this panel's sound (`off`, `starting`, `playing`, or `busy (mp3 playing)` and the like); `NOT SENT ON (the sender's queue is full)` when its 16 datagrams are all still waiting. The page plays its own copy by the `due`. |
+| 400 | `sid`, `s`, `pts`, `n` or `skip` missing or out of range; an empty body; or the body is not exactly `n` packets of 20 ms at 48 kHz, each framed as above |
+| 401 | no write token, or the wrong one |
+| 409 | another client is casting to this panel; another panel is casting to the fleet; or `media stop` muted it here – each until 3 s idle |
+| 413 | the body is over 10 × (2 + 1275) B |
+| 503 | no TSF here; or `late: this sound is due in +38 ms - under 60 ms`: it would be concealed on every panel (the sender is behind – smaller bundles, or JPEG frames: see "Limits") |
+
+**Type 20 on the wire (layout 1).** UDP :7777, little-endian, packed,
+sealed:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `"WHML"` |
+| 4 | 1 | ver = 2 |
+| 5 | 1 | type = 20 |
+| 6 | 1 | lver = 1 |
+| 7 | 1 | `npk` – packets here, 1..10 |
+| 8 | 16 | `from` – the ingest panel's name |
+| 24 | 4 | `sid` |
+| 28 | 2 | `skip` (0..2000) |
+| 30 | 2 | `plen` – the packets' bytes (≤ 1400) |
+| 32 | 8 | `idx` – the stream's sample index of the first packet's first sample |
+| 40 | 8 | `due` – that sample's TSF; each packet after it 20 ms later |
+| 48 | plen | `npk` × (u16 length, packet) |
+| 48 + plen | 16 | the Seal (keyed BLAKE2b over bytes 0..48+plen) |
+
+The ingest splits a bundle into datagrams of whole packets, as many as
+fit 1400 B (a bundle of five at 128 kbps, ~320 B a packet, is two
+datagrams; at 160 kbps, ~400 B, two too), seals each and queues it for
+the live sender: 16 datagrams in PSRAM, httpd filling, the sender
+emptying – first on each wake, and between a frame's fragments, so a
+bundle never waits behind a whole frame (with no sender task httpd
+sends at once). A full queue refuses the bundle's rest (counted). The
+sender unicasts each datagram to every fresh peer (broadcast when none
+is known), as the frames. The receive door is exact: `48 + plen` or
+`48 + plen + 16` bytes, `lver` 1, `plen` ≤ 1400, `npk` 1..10, `skip` ≤
+2000, `idx` ≥ 0, the seal (strict once keyed: docs/SEAL.md), then every
+packet's framing; its own echo is dropped; a refused datagram is
+counted and logged once in 10 s ("DROP type-20 ... mixed firmware?").
+0.76.0-rc3 and earlier have no type 20 and drop it unread: they show the
+frames without the sound.
+
+**Playing it** (every panel, the ingest too: MODE L in
+`main/mp3_player.c`). A panel keeps 64 packet slots (1.28 s, PSRAM);
+the newest bundle is the **marker** – its first sample's index and due.
+A pump task (PSRAM stack, priority 7) decodes each packet with libopus
+1.5.2 (fixed point, `components/opus`) and writes it through the music
+player's sync engine (ENGINE v4: the laws that hold a Mode A show
+together, docs/MP3.md). The error is absolute – the sample the DAC is
+playing now against the sample due now (what was written, less the
+stager and the DMA ring; the encoder's pre-skip counted) – and the
+engine holds it with a PI servo that resamples (gains 2× and 4× Mode
+A's: the sender's sound card may run 100+ ppm off the TSF besides the
+DAC's own), or a physical step (a hold or a drop) when it is far off.
+So every panel plays sample n at its due, and the frames drawn at that
+instant are the ones the sender captured with it (a frame on the first
+60 Hz grid line at or after its due).
+- **The start.** The earliest packet still at least 60 ms ahead. A DMA
+  ring and one descriptor of silence first, so the instant after the
+  last write is the DAC's own; then the silence still owed puts the
+  first sample on its due to the sample (or, a packet come too late for
+  that, its first samples are dropped). A start timed from the clock
+  alone landed 0–5 ms late (the DMA's phase), and the servo took ~20 s
+  to take it out (`tools/modea/live_harness.c` found it).
+- **A lost or late packet** is concealed (libopus's concealment), never
+  waited for; five in a row and it plays silence instead until one
+  comes.
+- **A re-arm**: a new stream (another `sid` or ingest panel), or a
+  bundle more than 30 ms off the marker's line (the lane re-anchored):
+  the slots are cleared and it starts again.
+- **The end**: no packet for 1.5 s; the speaker is released.
+- **Muted** (`media stop` here, or another sender's lane): refused at
+  once, and a stream playing from the muted sender stops now, not
+  after the 0.3 s it holds.
+- **One owner of the speaker.** The sound tunes in only while the
+  player is idle – no mp3, show or DJ set (`media status` says `busy`
+  and why); the player takes the speaker back before it opens anything,
+  and the next bundle tunes the sound in again once it is idle. The
+  volume is the music's (`mp3 vol`, live).
+- **On time** (`tools/modea/live_harness.c`: MODE L's own code on a
+  model DAC with its ring, crystals off the TSF and the network's
+  jitter): 21 µs with clean crystals; at most ~0.7 ms with the sender's
+  clock 130–150 ppm off; ~2.4 ms under ±4 ms of noise on the markers;
+  at most 0.5 ms with 2% of the packets lost.
+
+**In the browser** (the page's "here, in step with them"). The page
+plays its sound through a delay, so it is heard when the panels play
+it: the panels' lead for a captured instant – the reply's arrival, less
+half the shortest round trip, plus the reply's `due +X ms`, less the
+capture instant; the median of the last 9 replies – less this device's
+own output latency as the browser reports it (`outputLatency +
+baseLatency`; Bluetooth's is large and browsers know it only roughly),
+plus the **earlier / later** slider (−400..+400 ms) for the rest; at
+most 2.9 s. With the panels' sound off the page still times its copy,
+from the frames' replies. Its volume is its own slider.
+
+**whmcast.** `--file` sends the file's sound unless `--sound off`:
+ffmpeg's libopus at `--sound-kbps 128` (or 160), 20 ms packets, five a
+POST, each POSTed when its last sample is due on the cast's clock (as
+the page sends them), on a connection of its own; the frames' pts and
+the sound's both start at the cast's first frame. A file without sound,
+an ffmpeg without libopus, or a panel before rc4 (404): the frames go on
+without it, and whmcast says so. A screen cast (no `--file`) has no sound.
+
 ### Clients
 
 - **The panel's page**, `http://<panel>/live` (0.76.0-rc2; the picture
@@ -364,6 +589,10 @@ address, and holds at most two addresses per name.
   2. **Panels.** 1 to 4 panels (64 × 64 to 256 × 64), or any W × H up to
      512 × 64; fps up to 30. (rc3) **Picture**: JPEG with a quality slider
      (50–100, 90 by default), or lossless (RLE; it says what that costs).
+     (rc4) **Sound**: on the panels, here (in step with them), Opus 128 or
+     160 kbps, the camera's microphone; the earlier/later slider and the
+     volume for here. A line says what the sound is doing (bundles taken,
+     refused and why, the delay here and this device's output latency).
   3. **Crop and zoom.** The source is previewed with a box over it: the
      part the panels get. Drag the box to move it; drag its corner to
      size it; the wheel, a pinch or the slider zooms (from the whole
@@ -387,10 +616,34 @@ address, and holds at most two addresses per name.
 
   Browsers expose screen share and camera only in a secure context
   (https, or http://localhost), which a panel's plain http page is not:
-  the page says so and disables those two buttons. The crop, the scaling
-  (the browser's high-quality smoothing) and the JPEG encoding happen in
-  the browser. The page's source is `main/live_page.html`;
-  `tools/video/live_page_gen.py` writes it into `http_svc.c`.
+  the page says so and disables those two buttons. (rc4) The sound needs
+  one too (the browser's Opus encoder – WebCodecs' AudioEncoder – and an
+  AudioWorklet): on the plain http page its controls are off and it says
+  so; a browser without an Opus encoder says that. A screen share has
+  sound only when the browser shares it (Chrome: a tab's, with "share
+  audio" ticked; a window's or the whole screen's only on Windows and
+  ChromeOS); a camera's when "the camera's microphone" is ticked first.
+
+  (rc4) **How the page casts.** Everything but the preview runs in a
+  worker, off the page's thread (a hidden page's timers run once a
+  second; a worker's run on): its own clock paces the frames; each frame
+  comes from the track itself where the browser can
+  (MediaStreamTrackProcessor: the browser crops and scales the video
+  frame to W × H with its high-quality filter before a pixel is read),
+  else from the page as an ImageBitmap scaled the same way – 0.1 ms of
+  the page's thread where the old canvas grab took 4–24 ms (720p to 4K,
+  headless Chromium); the JPEG encoder (its own, ~2 ms a 192 × 64 frame
+  there, libjpeg-turbo's bytes) and the POSTs run there too, one frame
+  and one bundle of sound in flight, each waiting for its reply. The
+  sound: an AudioWorklet taps the source in 20 ms blocks to the worker;
+  the browser's own Opus encoder (complexity 10, 20 ms frames) makes the
+  packets; the context's clock is paired with the frames' every 250 ms,
+  so the sound's pts is on the frames' clock. A frame in flight times
+  out after 5 s. The status line gives the frame's time on this
+  computer: the grab, the encode, the round trip to the panel.
+
+  The page's source is `main/live_page.html`; `tools/video/live_page_gen.py`
+  writes it into `http_svc.c`.
 - **`tools/whmcast.py --serve`** fetches that same page from the panel,
   serves it on `http://localhost:<port>/live` and forwards each frame to
   the panel:
@@ -401,14 +654,18 @@ address, and holds at most two addresses per name.
       # then open http://localhost:8090/live
 
   It forwards the page's own token if the page sent one, else its own
-  (`--token`, `$WHM_TOKEN`, or one fetched over ssh as below).
+  (`--token`, `$WHM_TOKEN`, or one fetched over ssh as below). (rc4) It
+  forwards `/stream/audio` too – the page's sound needs this secure
+  context – and answers without Nagle's stall.
 
 - **`tools/whmcast.py`** casts a file (`--file`, decoded by ffmpeg as it
   plays, scaled with lanczos) or the screen (needs `mss` and Pillow),
   paced on the wall clock: a late frame is skipped so `pts` stays true.
   (rc3) Frames go as JPEG, 4:4:4, `--quality 90` by default (Pillow,
   which it then needs), or lossless with `--codec rle`; it prints the KB
-  a frame and says when the panel reports its fan-out late. It stops on
+  a frame and says when the panel reports its fan-out late. (rc4) A
+  file's sound goes too (`--sound on|off`, `--sound-kbps 128|160`; see
+  "The sound"); its last line counts the bundles taken and refused. It stops on
   any 4xx with the panel's reason and exits 1; ten failed frames in a row
   also end it. The token: `--token`, else `$WHM_TOKEN`, else it runs
   `ssh -o BatchMode=yes <panel> http token` (`--ssh user@host` to name
@@ -519,9 +776,29 @@ the mp3 list); past that it says how many were left out.
   add an address under a new name with a bare announce (audit B-4) –
   never move a verified panel's name, never a second copy to one
   address, never one off the subnet.
+- **The sound** (rc4), not measured on the panels: the decode time
+  (libopus, fixed point, one core – estimated 1.5–4 ms a 20 ms packet at
+  128 kbps; `media status` prints it, and a decode that took longer than
+  the packet would break the sound up), and the panels' agreement by ear
+  and camera (the host model holds every panel within a fraction of a
+  millisecond of its due). Its air: at 128 kbps two datagrams per peer
+  every 100 ms (~1.4 KB and ~0.4 KB) – 40 a second to two peers; at rc3's
+  measured 5.5–6.6 ms a datagram that would be about a quarter of the
+  lane's time (the host model on 5.7 ms: 15 fps of ~3.6 KB JPEG frames
+  and the sound, every frame and every packet on every panel; a busier
+  picture has less room). The
+  page's sound and the RLE frames: an RLE frame's request holds the
+  ingest panel's httpd for its fan-out (~0.4 s on the bench's air), and a
+  bundle behind it may come under the 60 ms floor and be refused `late`
+  (concealed on every panel) – cast JPEG with sound; the page says so.
+  The page's local copy is only as close as the browser's own idea of
+  its output latency (Bluetooth: tens to a few hundred ms, often
+  misreported) – the slider is for the rest.
 - **Mixed firmware:** 0.76.0-rc3 sends and takes type-15 layout 4 only;
   rc2 and earlier (layout 3) and rc3 refuse each other's frames ("DROP
-  type-15 ... mixed firmware?" once in 10 s). 0.74.0 panels parse layout
+  type-15 ... mixed firmware?" once in 10 s). rc4 sends the same layout
+  4 (rc3 and rc4 share frames) and adds type 20, which rc3 drops unread:
+  an rc3 panel shows the frames silently. 0.74.0 panels parse layout
   3 as their old layout and may draw garbage; 0.74.1 panels take uploads
   without a token and ignore verified announce copies; flash every panel.
 - **Late joiners:** a panel that reboots during a `.whm` does not rejoin

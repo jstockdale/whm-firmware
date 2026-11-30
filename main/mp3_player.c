@@ -39,6 +39,10 @@
 #include "esp_rom_sys.h"
 
 #include "audio_test.h"
+#include "whm_live_audio.h"                /* (rc4) MODE L */
+#include "whm_media.h"
+#include "opus.h"
+#include "freertos/semphr.h"
 #include "storage_test.h"
 #include "settings.h"
 
@@ -130,6 +134,14 @@ static int s_hz = 44100, s_ch = 2;
 #define MA_PPM_LIM         400.0f
 #define MA_KP                0.10f   /* ppm per us of error */
 #define MA_KI               0.004f   /* ppm per us per second */
+/* (0.76.0-rc4) MODE L's gains: its markers are absolute and nearly
+   noiseless, and the sender's sound card may run 100+ ppm off TSF besides
+   the DAC's own +-50 - the integrator has more to learn than Mode A's. 2x
+   / 4x Mode A's (tools/modea/live_harness.c: the error while it learns
+   ~1 ms -> ~0.5 ms at 130-150 ppm, rms 0.7 -> 0.25 ms; under +-4 ms marker
+   noise no worse). Mode A and B keep theirs. */
+#define LA_KP                0.20f
+#define LA_KI               0.016f
 #define MA_TAU_S             1.0f    /* phase EMA time constant */
 #define MA_AWAIT_US      5000000LL   /* follower EOF: wait for next track */
 #define MA_REANNOUNCE_US 5000000LL   /* conductor re-sends the session */
@@ -146,7 +158,8 @@ static int s_hz = 44100, s_ch = 2;
 #define MA_FAULT_US      2000000.0f  /* |phase| or |error| above: broken */
 #define MA_FRESH_US     10000000LL   /* STOP/PAUSE older/newer: replay */
 
-typedef enum { ENG_OFF, ENG_MASTER, ENG_FOLLOW_A, ENG_FOLLOW_B } eng_mode_t;
+typedef enum { ENG_OFF, ENG_MASTER, ENG_FOLLOW_A, ENG_FOLLOW_B,
+               ENG_FOLLOW_L } eng_mode_t;          /* L: rc4's live sound */
 static volatile eng_mode_t s_eng_mode = ENG_OFF;
 
 typedef struct {
@@ -723,6 +736,468 @@ void whm_mp3_dj_stop(void)
     whm_mp3_stop();
 }
 
+/* ================= MODE L: the live lane's sound (0.76.0-rc4) =======
+ * whm_live_audio.h; docs/MEDIA.md. Every panel - the ingest too - gets
+ * the cast's Opus packets ~0.3 s before they are due (whm_la_rx: from the
+ * sync receive task, or httpd's own copy), decodes them (libopus 1.5.2,
+ * fixed point, components/opus) and plays each sample at its due TSF on
+ * ENGINE v4, as a Mode B follower plays a DJ's stream: the newest bundle
+ * is the marker (its first sample's index and due), the servo resamples
+ * to hold the stream's line (law 3), a physical step holds or drops
+ * (law 2). Unlike Mode B there is nobody's phase to follow and nothing to
+ * rebase: the error is ABSOLUTE - the sample the DAC plays now (content,
+ * less the stager and the DMA ring) against the one due now - so every
+ * panel plays sample n at due(n), and the frames shown at that instant
+ * are the ones the sender captured with it (whm_media.c: one lane, one
+ * clock). The ring's depth is known to a descriptor (5 ms at 48 kHz) and
+ * the same on every panel: the panels agree to the servo's accuracy; the
+ * sound and the picture to within that 5 ms.
+ * The encoder's pre-skip (its lookahead, 312 samples from libopus): the
+ * decoder's first output samples are older than the packet's own first
+ * sample by that much - counted in the error, never played early.
+ * A lost or late packet is concealed (libopus's PLC), never waited for:
+ * the DAC ring holds 30 ms, and the packets come ~300 ms early.
+ * ONE OWNER of the speaker, as Mode B: the sound tunes in only while the
+ * player is idle (no track, show or DJ set), and the player takes the
+ * speaker back (la_preempt) before it opens anything. */
+#define LA_SLOTS        64          /* 1.28 s of 20 ms packets */
+#define LA_PUMP_STACK   8192        /* PSRAM; tools/gates/stackcheck.py */
+#define LA_END_US       1500000LL   /* no packet this long: the cast ended */
+#define LA_REARM_US     30000LL     /* a bundle this far off the line: a
+                                       new timeline (a re-anchor) */
+#define LA_ARM_US       60000LL     /* arm on a packet due at least this
+                                       far ahead (the ring + a decode) */
+#define LA_DIAG_US      5000000LL   /* the [L] ledger's pace */
+#define LA_SETTLE_US    3000000LL   /* 'on time (worst ...)' from this long
+                                       after a start: the servo has learned
+                                       the clocks (the live harness's own
+                                       settle window) */
+#define LA_PLC_MAX      5           /* concealed packets in a row, then
+                                       silence (100 ms) */
+
+typedef struct {
+    int64_t  idx, due;              /* idx -1: empty */
+    uint32_t sid;
+    uint16_t len;
+    uint8_t  b[WHM_LA_PKT_MAX];
+} la_slot_t;
+
+EXT_RAM_BSS_ATTR static struct {   /* PSRAM: internal RAM is the SSH's */
+    la_slot_t *sl;                  /* LA_SLOTS, PSRAM */
+    int16_t *pcm;                   /* one packet, stereo, PSRAM */
+    OpusDecoder *dec;               /* PSRAM (components/opus/whm) */
+    SemaphoreHandle_t mx;           /* the slots, the stream: rx + pump */
+    /* under mx */
+    char from[17];
+    uint32_t sid;
+    uint16_t skip;
+    volatile uint32_t gen;          /* a new stream or timeline: re-arm */
+    int64_t  pump_idx;              /* the next packet the pump wants (0:
+                                       none yet): one below it is late */
+    volatile uint32_t last_rx_ms;   /* esp_timer, ms: one word (no torn
+                                       64-bit read from the pump) */
+    /* under s_la_mux (the engine reads the marker from the pump) */
+    int64_t ref_tsf, ref_idx;
+    bool ref_ok;
+    volatile bool on;               /* a stream is wanted */
+    volatile bool pump_live;        /* set before create, cleared by the
+                                       task itself at exit (as Mode B) */
+    volatile int state;             /* whm_la_stats_t.state */
+    char busy[24];
+    whm_la_stats_t st;              /* counters: rx under mx, the rest the
+                                       pump's (torn reads are a status
+                                       line's problem only) */
+} s_la;
+static portMUX_TYPE s_la_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int64_t la_due(int64_t now)
+{
+    int64_t rt, ri;
+    portENTER_CRITICAL(&s_la_mux);
+    rt = s_la.ref_tsf;
+    ri = s_la.ref_idx;
+    portEXIT_CRITICAL(&s_la_mux);
+    return ri + (now - rt) * WHM_LA_RATE / 1000000LL;
+}
+
+/* the player task: the speaker back before it opens anything (Mode B's
+   bf_preempt). The cast's sound comes back by itself once the player
+   is idle again - the next bundle tunes in. */
+static void la_preempt(void)
+{
+    if (!s_la.on && !s_la.pump_live) return;
+    s_la.on = false;
+    for (int i = 0; s_la.pump_live && i < 100; i++)
+        vTaskDelay(1);                    /* <= 1 s; a write is ~5 ms */
+    if (s_la.pump_live) whm_ltsf("live sound: pump still running after 1 s\n");
+}
+
+/* why this panel cannot play the cast's sound now, or NULL */
+static const char *la_busy_why(void)
+{
+    bool show;
+    portENTER_CRITICAL(&s_ma_mux);
+    show = s_ma_pub.active;
+    portEXIT_CRITICAL(&s_ma_mux);
+    if (show) return "an mp3 show";
+    if (s_dj.on) return "DJ";
+    if (s_bf.on || s_bf.pump_live) return "a DJ's set";
+    if (s_state != WHM_MP3_STOPPED) return "mp3 playing";
+    if (whm_audio_spk_busy()) return "speaker busy";
+    return NULL;
+}
+
+static void la_pump_task(void *arg);
+
+void whm_la_rx(const char *from, uint32_t sid, int64_t idx, int64_t due,
+               uint16_t skip, const uint8_t *b, int len, int npk)
+{
+    if (!s_la.mx || !s_la.sl || npk < 1 || idx < 0) return;
+    int g = whm_media_live_audio_gate(from);
+    if (g) {
+        s_la.st.pkts_drop += (uint32_t)npk;
+        if (g == WHM_LV_E_MUTED && s_la.on && !strncmp(s_la.from, from, 16))
+            s_la.on = false;              /* 'media stop' here: silent now,
+                                             not after the buffered tail */
+        return;
+    }
+    int64_t up = esp_timer_get_time(), tsf = whm_wifi_tsf_now();
+    xSemaphoreTake(s_la.mx, portMAX_DELAY);
+    bool fresh = strncmp(s_la.from, from, 16) || sid != s_la.sid;
+    if (!fresh && s_la.ref_ok) {          /* the same line as the marker's? */
+        int64_t pd = s_la.ref_tsf +
+                     (idx - s_la.ref_idx) * 1000000LL / WHM_LA_RATE;
+        if (due - pd > LA_REARM_US || pd - due > LA_REARM_US) {
+            fresh = true;                 /* the lane re-anchored */
+            s_la.st.rearms++;
+        }
+    }
+    if (fresh) {
+        for (int i = 0; i < LA_SLOTS; i++) s_la.sl[i].idx = -1;
+        s_la.pump_idx = 0;
+        strlcpy(s_la.from, from, sizeof(s_la.from));
+        if (sid != s_la.sid || !s_la.st.streams) s_la.st.streams++;
+        s_la.sid = sid;
+        s_la.gen++;
+        portENTER_CRITICAL(&s_la_mux);
+        s_la.ref_ok = false;
+        portEXIT_CRITICAL(&s_la_mux);
+    }
+    s_la.skip = skip;
+    int off = 0, kept = 0;
+    for (int k = 0; k < npk; k++) {
+        int pl = b[off] | b[off + 1] << 8;
+        off += 2;
+        int64_t pi = idx + (int64_t)k * WHM_LA_PKT_SAMPLES;
+        la_slot_t *s = &s_la.sl[(pi / WHM_LA_PKT_SAMPLES) % LA_SLOTS];
+        /* late: the pump has passed it (played or concealed), or a newer
+           packet holds its slot - counted, never stored (a slot the pump
+           emptied would otherwise keep a packet nothing plays) */
+        if (pi < s_la.pump_idx || (s->idx > pi && s->sid == sid))
+            s_la.st.pkts_late++;
+        else if (s->idx == pi && s->sid == sid) s_la.st.pkts_dup++;
+        else {
+            s->idx = pi;
+            s->sid = sid;
+            s->due = due + (int64_t)k * WHM_LA_PKT_SAMPLES * 1000000LL /
+                           WHM_LA_RATE;
+            s->len = (uint16_t)pl;
+            memcpy(s->b, b + off, (size_t)pl);
+            s_la.st.pkts_rx++;
+            kept++;
+        }
+        off += pl;
+    }
+    if (!kept) {                          /* all late or held: a copy, or a
+                                             replay - it steers nothing and
+                                             keeps no stream alive */
+        xSemaphoreGive(s_la.mx);
+        return;
+    }
+    portENTER_CRITICAL(&s_la_mux);
+    if (!s_la.ref_ok || idx > s_la.ref_idx) {   /* the newest bundle */
+        s_la.ref_tsf = due;
+        s_la.ref_idx = idx;
+        s_la.ref_ok = true;
+    }
+    portEXIT_CRITICAL(&s_la_mux);
+    s_la.last_rx_ms = (uint32_t)(up / 1000);
+    s_la.st.lead_ms = tsf > 0 ? (int32_t)((due - tsf) / 1000) : 0;
+    xSemaphoreGive(s_la.mx);
+    if (s_la.on || s_la.pump_live) return;
+    const char *why = la_busy_why();
+    if (why) {                            /* the player owns the speaker */
+        strlcpy(s_la.busy, why, sizeof(s_la.busy));
+        s_la.state = 3;
+        return;
+    }
+    s_la.busy[0] = 0;
+    s_la.state = 1;
+    s_la.on = true;
+    s_la.pump_live = true;
+    /* a PSRAM stack: decode, the engine, I2S - no flash operation
+       (tools/gates/psram_stack_check.py) */
+    if (xTaskCreateWithCaps(la_pump_task, "la_pump", LA_PUMP_STACK, NULL, 7,
+                            NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_la.pump_live = false;
+        s_la.on = false;
+        s_la.state = 0;
+    }
+}
+
+/* the packet at idx (stream sid) into p, or false; the pump asks for
+   each packet once, in order, so it is past idx after this */
+static bool la_take(int64_t idx, uint32_t sid, uint8_t *p, int *len)
+{
+    bool ok = false;
+    xSemaphoreTake(s_la.mx, portMAX_DELAY);
+    if (sid == s_la.sid && idx + WHM_LA_PKT_SAMPLES > s_la.pump_idx)
+        s_la.pump_idx = idx + WHM_LA_PKT_SAMPLES;
+    la_slot_t *s = &s_la.sl[(idx / WHM_LA_PKT_SAMPLES) % LA_SLOTS];
+    if (s->idx == idx && s->sid == sid) {
+        *len = s->len;
+        memcpy(p, s->b, s->len);
+        s->idx = -1;
+        ok = true;
+    }
+    xSemaphoreGive(s_la.mx);
+    return ok;
+}
+
+static void la_diag(int64_t t, int64_t next)
+{
+    static int64_t last;
+    if (!s_ma_diag || t - last < LA_DIAG_US) return;
+    last = t;
+    whm_ltsf("[L] %s err=%+.2fms ppm=%+.0f steps=%u played=%lu plc=%lu "
+             "dec=%.1fms (worst %.1f) lead=%dms at=%lld\n", s_la.from,
+             (double)(s_e.ema_us / 1000.0f), (double)s_rs_ppm,
+             (unsigned)s_e.steps, (unsigned long)s_la.st.pkts_played,
+             (unsigned long)s_la.st.pkts_plc, s_la.st.dec_us / 1000.0,
+             s_la.st.dec_us_max / 1000.0, (int)s_la.st.lead_ms,
+             (long long)next);
+}
+
+/* no packet for LA_END_US: the cast has ended (or this panel left it) */
+static bool la_quiet(void)
+{
+    uint32_t nms = (uint32_t)(esp_timer_get_time() / 1000);
+    return nms - s_la.last_rx_ms > (uint32_t)(LA_END_US / 1000);
+}
+
+static void la_pump_task(void *arg)
+{
+    (void)arg;
+    static uint8_t *pk;                   /* one packet, PSRAM */
+    if (!pk) pk = heap_caps_malloc(WHM_LA_PKT_MAX, MALLOC_CAP_SPIRAM);
+    if (!s_la.dec) {
+        int e = 0;
+        s_la.dec = opus_decoder_create(WHM_LA_RATE, 2, &e);
+        if (e != OPUS_OK) s_la.dec = NULL;
+    }
+    bool open = false;
+    if (!pk || !s_la.dec || !s_la.pcm) {
+        whm_ltsf("live sound: no memory for the decoder (PSRAM)\n");
+        s_la.on = false;
+    }
+    while (s_la.on) {
+        /* ARM: the earliest packet still far enough ahead */
+        uint32_t gen, sid;
+        uint16_t skip;
+        int64_t next = -1, due0 = 0, now = whm_wifi_tsf_now();
+        xSemaphoreTake(s_la.mx, portMAX_DELAY);
+        gen = s_la.gen;
+        sid = s_la.sid;
+        skip = s_la.skip;
+        for (int i = 0; i < LA_SLOTS; i++) {
+            const la_slot_t *s = &s_la.sl[i];
+            if (s->idx < 0 || s->sid != sid || s->due < now + LA_ARM_US) continue;
+            if (next < 0 || s->idx < next) { next = s->idx; due0 = s->due; }
+        }
+        xSemaphoreGive(s_la.mx);
+        if (next < 0) {
+            if (la_quiet()) break;                                /* over */
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (!open) {
+            const char *why = la_busy_why();
+            if (why || whm_audio_spk_open(WHM_LA_RATE, 2, s_vol) != ESP_OK) {
+                strlcpy(s_la.busy, why ? why : "speaker busy", sizeof(s_la.busy));
+                s_la.state = 3;
+                s_la.on = false;
+                break;
+            }
+            open = true;
+            whm_ltsf("live sound: playing %s's cast\n", s_la.from);
+        }
+        s_hz = WHM_LA_RATE;
+        eng_reset(ENG_FOLLOW_L);
+        opus_decoder_ctl(s_la.dec, OPUS_RESET_STATE);
+        const int64_t ring = (int64_t)whm_audio_ring_frames();
+        s_e.content = next;
+        s_e.armed = true;
+        s_e.waited = true;
+        s_e.ref_off = ring + skip;        /* absolute: see the head note */
+        s_e.ref_set = true;
+        s_due_fn = la_due;
+        /* THE FIRST SAMPLE ON ITS DUE, to the sample. A ring and a
+           descriptor of silence first: whole descriptors, so the last write
+           waits for the DAC - at its return the ring is exactly full and
+           the instant is the DAC's (law 3a). The next sample written plays
+           a ring later. So the silence still owed - or the source to drop,
+           if the packet came too late for that - is known exactly. The
+           decoder's first sample is the pre-skip older than the packet's.
+           (tools/modea/live_harness.c: a start timed from the clock alone
+           landed 0-5 ms late - the DMA's phase - and the servo took ~20 s
+           to take it out.) */
+        eng_emit(NULL, (int)(ring + whm_audio_dma_frames()));
+        int64_t t1 = whm_wifi_tsf_now();
+        int64_t owe = ((due0 - t1) * WHM_LA_RATE + 500000) / 1000000LL -
+                      skip - ring;
+        if (owe > 0) eng_emit(NULL, (int)owe);    /* staged: no gap after */
+        else s_e.drop = -owe;                     /* late: law 2, physically */
+        s_e.servo_at = t1 + MA_SERVO_AT_US;
+        const int64_t settle_at = t1 + LA_SETTLE_US;
+        s_la.st.err_us = 0;
+        s_la.st.err_worst_us = 0;
+        s_la.state = 2;
+        int plc_run = 0, trail = 0;       /* trail: concealed since the last
+                                             real packet - at the stream's
+                                             end, not a loss: uncounted */
+        while (s_la.on) {
+            int len = 0;
+            int64_t t0 = esp_timer_get_time();
+            int n;
+            if (plc_run >= LA_PLC_MAX && !la_take(next, sid, pk, &len)) {
+                n = 0;                    /* a long gap: silence, not a ghost
+                                             (libopus fades its concealment;
+                                             this spares the CPU too) */
+                s_la.st.pkts_plc++;
+                trail++;
+            } else if (len || la_take(next, sid, pk, &len)) {
+                plc_run = 0;
+                trail = 0;
+                n = opus_decode(s_la.dec, pk, len, s_la.pcm,
+                                WHM_LA_PKT_SAMPLES, 0);
+                if (n != WHM_LA_PKT_SAMPLES) {  /* checked at the door: a
+                                                   decoder error, concealed */
+                    n = opus_decode(s_la.dec, NULL, 0, s_la.pcm,
+                                    WHM_LA_PKT_SAMPLES, 0);
+                    s_la.st.pkts_plc++;
+                } else {
+                    s_la.st.pkts_played++;
+                }
+            } else {                      /* lost or late: concealed */
+                n = opus_decode(s_la.dec, NULL, 0, s_la.pcm,
+                                WHM_LA_PKT_SAMPLES, 0);
+                s_la.st.pkts_plc++;
+                plc_run++;
+                trail++;
+            }
+            uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
+            s_la.st.dec_us = dt;
+            if (dt > s_la.st.dec_us_max) s_la.st.dec_us_max = dt;
+            if (n != WHM_LA_PKT_SAMPLES) {
+                memset(s_la.pcm, 0, WHM_LA_PKT_SAMPLES * 2 * sizeof(int16_t));
+                n = WHM_LA_PKT_SAMPLES;
+            }
+            eng_write(s_la.pcm, n);
+            next += WHM_LA_PKT_SAMPLES;
+            /* the engine's figures for 'media status' - kept after the
+               stream ends, so a status read after a cast still says how
+               it went; the worst once settled. They are the engine's own
+               view - its error against the markers, their noise in it:
+               on the live harness 0.5-1.3 ms worst where the truth was
+               under 1 ms */
+            const int64_t tn = whm_wifi_tsf_now();
+            const int32_t e = (int32_t)s_e.ema_us;
+            s_la.st.err_us = e;
+            s_la.st.ppm = s_rs_ppm;
+            s_la.st.steps = s_e.steps;
+            if (tn >= settle_at && (e < 0 ? -e : e) > s_la.st.err_worst_us)
+                s_la.st.err_worst_us = e < 0 ? -e : e;
+            la_diag(tn, next);
+            if (s_e.fault) {
+                whm_ltsf("live sound: %s - re-arming\n", s_e.fault);
+                break;
+            }
+            if (!whm_audio_spk_busy()) {  /* closed under us */
+                s_la.on = false;
+                break;
+            }
+            if (s_la.gen != gen) break;    /* a new stream or timeline */
+            if (la_quiet()) {              /* the end: what it concealed
+                                              since the last packet was the
+                                              wait to know it, not a loss */
+                s_la.st.pkts_plc -= (uint32_t)trail;
+                break;
+            }
+        }
+        if (la_quiet()) break;
+    }
+    s_eng_mode = ENG_OFF;
+    s_due_fn = NULL;
+    if (open) {
+        whm_audio_spk_close();
+        whm_ltsf("live sound: %s's cast ended\n", s_la.from);
+    }
+    s_la.on = false;
+    if (s_la.state != 3) s_la.state = 0;
+    s_la.pump_live = false;               /* la_preempt waits on this */
+    vTaskDeleteWithCaps(NULL);
+}
+
+/* app_main, before whm_sync_init and whm_http_start: the slots and their
+   lock exist before a receive task or httpd can deliver a packet (the
+   player's own init comes after both) */
+void whm_la_init(void)
+{
+    if (s_la.mx) return;
+    la_slot_t *sl = heap_caps_malloc(LA_SLOTS * sizeof(la_slot_t),
+                                     MALLOC_CAP_SPIRAM);
+    if (sl) for (int i = 0; i < LA_SLOTS; i++) sl[i].idx = -1;
+    s_la.sl = sl;
+    s_la.pcm = heap_caps_malloc(WHM_LA_PKT_SAMPLES * 2 * sizeof(int16_t),
+                                MALLOC_CAP_SPIRAM);
+    s_la.mx = xSemaphoreCreateMutex();
+    if (!sl || !s_la.pcm || !s_la.mx)
+        ESP_LOGE(TAG, "live sound: no memory (PSRAM) - the panels' sound is off");
+}
+
+void whm_la_stats(whm_la_stats_t *o)
+{
+    *o = s_la.st;
+    o->state = s_la.state;
+    memcpy(o->from, s_la.from, sizeof(o->from));
+    o->from[16] = 0;
+    strlcpy(o->busy, s_la.busy, sizeof(o->busy));
+    o->sid = s_la.sid;
+}
+
+void whm_la_status_print(void)
+{
+    whm_la_stats_t s;
+    whm_la_stats(&s);
+    static const char *k_st[] = { "off", "starting", "playing", "busy" };
+    printf("sound: %s", k_st[s.state & 3]);
+    if (s.state == 3) printf(" (%s - it plays when the speaker is free)", s.busy);
+    if (s.from[0]) printf(", %s's cast (stream %08lx)", s.from, (unsigned long)s.sid);
+    printf("; %lu streams, %lu re-arms\n", (unsigned long)s.streams,
+           (unsigned long)s.rearms);
+    printf("       packets: %lu in, %lu played, %lu concealed, %lu late, %lu "
+           "twice, %lu refused; the newest due %+ld ms ahead\n",
+           (unsigned long)s.pkts_rx, (unsigned long)s.pkts_played,
+           (unsigned long)s.pkts_plc, (unsigned long)s.pkts_late,
+           (unsigned long)s.pkts_dup, (unsigned long)s.pkts_drop,
+           (long)s.lead_ms);
+    printf("       decode %.1f ms a packet (worst %.1f) of its 20; on time "
+           "%+.2f ms (worst %.2f), %+.0f ppm, %lu steps%s\n", s.dec_us / 1000.0,
+           s.dec_us_max / 1000.0, s.err_us / 1000.0, s.err_worst_us / 1000.0,
+           (double)s.ppm, (unsigned long)s.steps,
+           s.state != 2 && s.streams ? " (the last stream's)" : "");
+}
+
 /* ================= ENGINE v4 (the four laws: see MODE A above) ===== */
 static void eng_reset(eng_mode_t m)
 {
@@ -829,7 +1304,7 @@ static void eng_diag(int64_t t)
 /* the follower's reference: where the conductor's content is at t */
 static bool eng_ref_due(int64_t t, int64_t *due)
 {
-    if (s_eng_mode == ENG_FOLLOW_B) {
+    if (s_eng_mode == ENG_FOLLOW_B || s_eng_mode == ENG_FOLLOW_L) {
         if (!s_due_fn) return false;
         *due = s_due_fn(t);
         return true;
@@ -989,16 +1464,18 @@ static void eng_follow_measure(int64_t t)
     } else {
         s_e.over_n = 0;
     }
-    float raw = -MA_KP * em + s_e.integ;
+    const float kp = s_eng_mode == ENG_FOLLOW_L ? LA_KP : MA_KP;
+    const float ki = s_eng_mode == ENG_FOLLOW_L ? LA_KI : MA_KI;
+    float raw = -kp * em + s_e.integ;
     bool pinned = (raw > MA_PPM_LIM && em < 0.0f) ||
                   (raw < -MA_PPM_LIM && em > 0.0f);
     if (!pinned) {                    /* anti-windup: never integrate
                                          while the output is pinned */
-        s_e.integ -= MA_KI * em * 0.1f;
+        s_e.integ -= ki * em * 0.1f;
         if (s_e.integ > MA_PPM_LIM) s_e.integ = MA_PPM_LIM;
         if (s_e.integ < -MA_PPM_LIM) s_e.integ = -MA_PPM_LIM;
     }
-    float u = -MA_KP * em + s_e.integ;
+    float u = -kp * em + s_e.integ;
     if (u > MA_PPM_LIM) u = MA_PPM_LIM;
     if (u < -MA_PPM_LIM) u = -MA_PPM_LIM;
     s_rs_ppm = u;
@@ -1467,6 +1944,7 @@ static void track_close(void)
 {
     bf_preempt();                     /* a DJ stream gives the speaker back
                                          first - never two owners */
+    la_preempt();                     /* (rc4) and the cast's sound */
     if (s_f) { fclose(s_f); s_f = NULL; }
     whm_audio_spk_close();
 }
@@ -1611,7 +2089,8 @@ static void sess_end(const char *why)
     bool was = s_ma.active;
     s_ma.active = false;
     ma_publish();
-    if (s_eng_mode != ENG_FOLLOW_B) s_eng_mode = ENG_OFF;
+    if (s_eng_mode != ENG_FOLLOW_B && s_eng_mode != ENG_FOLLOW_L)
+        s_eng_mode = ENG_OFF;
     s_awaiting = false;
     track_close();
     s_state = WHM_MP3_STOPPED;
@@ -1625,7 +2104,8 @@ static void sess_end(const char *why)
 static void sess_leave_solo(void)
 {
     if (!s_ma.active) {
-        if (s_eng_mode != ENG_FOLLOW_B) s_eng_mode = ENG_OFF;
+        if (s_eng_mode != ENG_FOLLOW_B && s_eng_mode != ENG_FOLLOW_L)
+        s_eng_mode = ENG_OFF;
         return;
     }
     portENTER_CRITICAL(&s_ma_mux);
@@ -1737,7 +2217,8 @@ static void track_ended(void)
    the receivers' freshness check) */
 static void ma_fault_check(void)
 {
-    if (!s_e.fault || s_eng_mode == ENG_FOLLOW_B) return;
+    if (!s_e.fault || s_eng_mode == ENG_FOLLOW_B || s_eng_mode == ENG_FOLLOW_L)
+        return;                           /* (rc4) L's pump re-arms itself */
     const char *why = s_e.fault;
     s_e.fault = NULL;
     if (s_ma.active && s_ma.master) {

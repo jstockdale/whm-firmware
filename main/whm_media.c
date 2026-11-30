@@ -31,6 +31,7 @@
  * buffers without copying - 0.74.0 flickered against the stale one).
  */
 #include "whm_media.h"
+#include "whm_live_audio.h"
 #include "whm_jpeg.h"
 #include "whm_color.h"
 #include "settings.h"
@@ -145,9 +146,11 @@ static int64_t s_ring_up;             /* uptime the ring was last used */
 static int64_t s_shown_due;           /* UI task: due of the frame on show */
 static whm_media_stats_t s_st;        /* counters, under s_mux */
 
-/* ingest timing: the httpd task's alone */
-static struct { bool anch; int64_t due0, last_due, last_up; uint32_t pts0,
-                last_pts; } s_in;
+/* ingest timing: the httpd task's alone. (rc4) pts in us: the frames'
+   (ms) and the sound's (us) on one anchor; each medium's last pts */
+static struct { bool anch; int64_t due0, last_due, last_up, pts0_us;
+                bool have_v, have_a; int64_t last_v_us, last_a_us,
+                last_v_up; } s_in;
 
 /* --------------------------------------------------------------- names */
 bool whm_media_name_ok(const char *n)
@@ -718,7 +721,8 @@ void whm_media_note_upload(uint8_t enc, uint32_t bytes, uint32_t us,
 }
 
 void whm_media_note_fanout(uint32_t us, uint32_t frags, int32_t peers,
-                           uint32_t nomem_waits, int32_t margin_ms)
+                           uint32_t nomem_waits, int32_t margin_ms,
+                           const whm_fan_split_t *split)
 {
     LOCK();
     if (!frags) {                         /* its due passed in the queue */
@@ -735,25 +739,47 @@ void whm_media_note_fanout(uint32_t us, uint32_t frags, int32_t peers,
     s_st.fan_peers = peers;
     s_st.fan_nomem += nomem_waits;
     s_st.fan_margin_ms = margin_ms;
+    if (split) {
+        s_st.fan_split = *split;
+        if (split->send_max_us > s_st.fan_send_max_us)
+            s_st.fan_send_max_us = split->send_max_us;
+    }
     UNLOCK();
 }
 
 bool whm_media_live_ready(void) { return ring_ensure(); }
 
-int64_t whm_media_live_stamp(uint32_t pts)
+/* (0.76.0-rc4) ONE LANE, ONE CLOCK. The sound's bundles and the frames
+   map their pts onto one anchor - due = due0 + (pts - pts0) - so a sound
+   and a picture the sender stamped with one pts are due at one instant on
+   every panel. What re-anchors: no anchor yet; the lane idle (3 s with
+   neither medium); a medium's pts going back, or jumping more than 1 s,
+   against its own last (the sender restarted); and a FRAME off the window
+   (now + 400 ms, +-150 ms: the sender fell behind or ran on). A bundle is
+   not held to that window while frames come: it is ~0.1 s older than a
+   frame when it arrives (it carries 100 ms of sound, encoded before it
+   goes) - the window would re-anchor on every one. With no frames (sound
+   alone) the window holds for the bundles. A re-anchor forgets both
+   media's last pts. Frames alone: exactly rc3's rules. */
+static int64_t lane_stamp(int64_t pts_us, bool audio)
 {
     int64_t now = whm_wifi_tsf_now();
     if (now <= 0) return 0;
     int64_t up = esp_timer_get_time();
     const int64_t D = WHM_LIVE_DUE_MS * 1000LL;
+    bool *have = audio ? &s_in.have_a : &s_in.have_v;
+    int64_t *last = audio ? &s_in.last_a_us : &s_in.last_v_us;
+    const bool frames = s_in.have_v &&
+                        up - s_in.last_v_up <= WHM_LIVE_IDLE_MS * 1000LL;
     bool re = !s_in.anch ||
               up - s_in.last_up > WHM_LIVE_IDLE_MS * 1000LL ||
-              pts < s_in.last_pts ||
-              pts - s_in.last_pts > WHM_LIVE_PTS_JUMP_MS;
+              (*have && (pts_us < *last ||
+                         pts_us - *last > WHM_LIVE_PTS_JUMP_MS * 1000LL));
     int64_t due = 0;
     if (!re) {
-        due = s_in.due0 + (int64_t)(pts - s_in.pts0) * 1000LL;
-        if (due < now + D - LIVE_JITTER_US || due > now + D + LIVE_JITTER_US)
+        due = s_in.due0 + (pts_us - s_in.pts0_us);
+        if ((!audio || !frames) &&
+            (due < now + D - LIVE_JITTER_US || due > now + D + LIVE_JITTER_US))
             re = true;                   /* the sender fell behind or ran on */
     }
     if (re) {
@@ -764,14 +790,56 @@ int64_t whm_media_live_stamp(uint32_t pts)
             d0 = s_in.last_due + 1000;
         s_in.anch = true;
         s_in.due0 = d0;
-        s_in.pts0 = pts;
+        s_in.pts0_us = pts_us;
+        s_in.have_v = s_in.have_a = false;
         due = d0;
         LOCK(); s_st.reanchors++; UNLOCK();
     }
-    s_in.last_pts = pts;
+    *last = pts_us;
+    *have = true;
+    if (!audio) s_in.last_v_up = up;
     s_in.last_up = up;
-    s_in.last_due = due;
+    if (re || due > s_in.last_due) s_in.last_due = due;
     return due;
+}
+
+int64_t whm_media_live_stamp(uint32_t pts)
+{
+    return lane_stamp((int64_t)pts * 1000LL, false);
+}
+
+int64_t whm_media_live_stamp_audio(int64_t pts_us)
+{
+    return lane_stamp(pts_us, true);
+}
+
+/* (rc4) may this panel play the lane's sound from `from` now? 0, or the
+   WHM_LV_E_* a frame from it would meet here: the lane's sender rules,
+   without taking the lane - a muted sender stays muted (and its sound
+   keeps the mute fresh, as its frames do), and while another sender
+   holds the lane its rule decides (the lower name, as for frames) */
+int whm_media_live_audio_gate(const char *from)
+{
+    const bool local = !strncmp(from, whm_sync_node_name(), 16);
+    int64_t up = esp_timer_get_time();
+    int rc = 0;
+    LOCK();
+    if (s_mute[0] && !strncmp(s_mute, from, 16) &&
+        up - s_mute_up < WHM_LIVE_IDLE_MS * 1000LL) {
+        s_mute_up = up;
+        rc = WHM_LV_E_MUTED;
+    } else if (local && s_mute[0] && strncmp(s_mute, from, 16) &&
+               up - s_mute_up < WHM_LIVE_IDLE_MS * 1000LL) {
+        strlcpy(s_other, s_mute, sizeof(s_other));
+        rc = WHM_LV_E_OTHER;
+    } else if (s_from[0] && strncmp(s_from, from, 16) &&
+               up - s_last_up < WHM_LIVE_IDLE_MS * 1000LL &&
+               strcasecmp(from, s_from) > 0) {
+        if (local) strlcpy(s_other, s_from, sizeof(s_other));
+        rc = local ? WHM_LV_E_OTHER : WHM_LV_E_SENDER;
+    }
+    UNLOCK();
+    return rc;
 }
 
 /* UI task: the frame due ON grid line tf, if there is one. A frame whose
@@ -1159,7 +1227,15 @@ static void status_print(void)
                (unsigned long)s.fan_frags, to, (unsigned long)s.fan_nomem,
                (long)s.fan_margin_ms, (long)s.fan_margin_min_ms,
                (unsigned long)s.fan_late);
+        /* (rc4) where the last one's time went */
+        printf("         the last's time: seals %.1f ms, sendto %.1f ms (the slowest "
+               "%.1f, the slowest ever %.1f), pauses %.1f ms, the sound's "
+               "datagrams between %.1f ms\n",
+               s.fan_split.seal_us / 1000.0, s.fan_split.send_us / 1000.0,
+               s.fan_split.send_max_us / 1000.0, s.fan_send_max_us / 1000.0,
+               s.fan_split.nap_us / 1000.0, s.fan_split.aud_us / 1000.0);
     }
+    whm_la_status_print();               /* (rc4) the cast's sound */
     printf("upload: PUT /media/<f> with the write token ('http token')\n");
 }
 

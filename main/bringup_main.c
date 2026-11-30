@@ -40,6 +40,8 @@
 #include "wifi_tsf.h"
 #include "console.h"
 #include "mp3_player.h"
+#include "whm_live_audio.h"
+#include "whm_color.h"
 #include "fire.h"
 #include "sync.h"
 #include "crypto_id.h"
@@ -179,6 +181,13 @@ void app_main(void)
                                       of boot here) */
     whm_storage_start_watcher();   /* hot-swap: mounts on insert, no reboot */
     whm_id_init();
+    whm_la_init();                      /* (0.76.0-rc4) the live sound's slots */
+    /* (rc4) the dither's table, built here once: rc3 built it on the first
+       frame, on the display task between that frame's line and its flip
+       (256 x 256 steps of double arithmetic, which this core does in
+       software) - the likely 51.9 ms 'worst' decode in every 'media
+       status' of rc3's bench, and a first frame late on every panel */
+    (void)whm_color_levels();
     whm_sync_init();
     whm_http_start();                   /* fleet link resumes its role */
     whm_fire_init();                    /* (0.76.0) the fire: its source polls */

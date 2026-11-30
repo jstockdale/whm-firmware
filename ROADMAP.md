@@ -1,13 +1,16 @@
 # WHM roadmap
 
-Status: 0.76.0-rc3 on the fire-0760 branch - 0.75.0-rc1 (on
+Status: 0.76.0-rc4 on the fire-0760 branch - 0.75.0-rc1 (on
 walker-0742-wip; main holds 0.74.1) and the fire. rc2: the fire drawn
 cheaper to the same pixels and 10 ms ahead, `fire time`; the live lane's
 panic on the first casts fixed (it is in 0.75.0-rc1 too, since 0.74.1);
 the /live page rebuilt - Start/Stop, the crop and zoom. rc3: the casts at
 their frame rate on every panel - JPEG frames (quality 90, 4:4:4) the
 panels decode, the fan-out on a task of its own; video dithered below the
-panels' 7-bit step; type-15 layout 4. 0.75.0 is 0.74.2's
+panels' 7-bit step; type-15 layout 4. rc4: the cast's sound on every
+panel's speaker in step with the frames, and in the browser (Opus,
+type 20); the replies without Nagle's stall (rc3's 6 fps); the page's
+cast in a worker; SSH back (the decoder's tables in PSRAM). 0.75.0 is 0.74.2's
 rc1-rc13 and the work after the rc13 bench (the owner, 2026-11-29: "Lets
 cut 0.75.0 on this next release cycle"); it is cut once 0.75.0-rc1
 benches clean. 0.76.0 is the fire (below); it waits on that bench too.
@@ -82,7 +85,21 @@ the walker; OTA, SSH, reboots).
   (a panic, fixed); 2 fps, the other panels losing the feed. 0.76.0-rc3:
   JPEG frames at quality 90 decoded on the panels, the fan-out on its own
   task (the host model on the bench's air: 15 fps on three panels, every
-  frame), the dither. Bench verdict pending: BENCH-PROTOCOL T15 (step 11).
+  frame), the dither. 0.76.0-rc3 on the bench (2026-11-30): every JPEG
+  frame shown on One and reaching the peers with 190+ ms to spare, but
+  ~6 fps taken of 15 - each reply held by Nagle for the client's delayed
+  ACK. 0.76.0-rc4: TCP_NODELAY on the stream lanes; the sound (Opus,
+  `POST /stream/audio`, type 20; every panel plays each sample at its
+  due on the music's sync engine, the page in step through a delay for
+  this device's output latency); `media status` splits a fan-out's time
+  (rc3: ~6 ms a datagram, the cause unknown). Bench verdict pending:
+  BENCH-PROTOCOL T15 (steps 11, 12).
+- HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
+  fleet certificate authority the owner installs once, each panel's
+  certificate from it, `https://one.local/live` - a secure context, so
+  screen share, camera and sound work on the panel's own page without
+  `whmcast.py --serve`. esp_https_server; mbedTLS's buffers in PSRAM.
+  Not built.
 - THE PANELS' COLOUR, further (proposed, not built): the driver at 8 bits
   (`CONFIG_HUB75_BIT_DEPTH` 8: 256 steps instead of 128 - one more bit
   plane, a lower refresh or a faster clock, to be measured on the bench);

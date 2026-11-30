@@ -49,12 +49,90 @@ def jpeg_decode(b, w, h):
         return None
 
 
+def opus_samples(p):
+    """(0.76.0-rc4) one Opus packet's length in samples at 48 kHz, or -1 if
+    its framing is invalid - RFC 6716 3.1-3.2, written from the RFC, apart
+    from the firmware's check (main/whm_la_pkt.c) and libopus's parser"""
+    if not p:
+        return -1
+    toc = p[0]
+    cfg = toc >> 3
+    if cfg >= 16:                              # CELT: 2.5 / 5 / 10 / 20 ms
+        fs = (120, 240, 480, 960)[cfg & 3]
+    elif cfg >= 12:                            # hybrid: 10 / 20 ms
+        fs = (480, 960)[cfg & 1]
+    else:                                      # SILK: 10 / 20 / 40 / 60 ms
+        fs = (480, 960, 1920, 2880)[cfg & 3]
+    n, i, code = len(p) - 1, 1, toc & 3
+
+    def flen(i, n):
+        if n < 1:
+            return None, 0
+        if p[i] < 252:
+            return p[i], 1
+        if n < 2:
+            return None, 0
+        return p[i] + 4 * p[i + 1], 2
+
+    if code == 0:
+        count, last = 1, n
+    elif code == 1:
+        if n % 2:
+            return -1
+        count, last = 2, n // 2
+    elif code == 2:
+        s, b = flen(i, n)
+        if s is None or s > n - b:
+            return -1
+        count, last = 2, n - b - s
+    else:
+        if n < 1:
+            return -1
+        ch = p[i]
+        i, n = i + 1, n - 1
+        count = ch & 0x3F
+        if count == 0 or fs * count > 5760:
+            return -1
+        if ch & 0x40:
+            while True:
+                if n <= 0:
+                    return -1
+                q = p[i]
+                i, n = i + 1, n - 1
+                n -= 254 if q == 255 else q
+                if q != 255:
+                    break
+        if n < 0:
+            return -1
+        if ch & 0x80:
+            last = n
+            for _ in range(count - 1):
+                s, b = flen(i, n)
+                if s is None:
+                    return -1
+                n -= b
+                if s > n:
+                    return -1
+                i += b
+                last -= b + s
+            if last < 0:
+                return -1
+        else:
+            if n % count:
+                return -1
+            last = n // count
+    return fs * count if last <= 1275 else -1
+
+
 class FakePanel:
     def __init__(self, page=b"", port=0, walk_page=b""):
         self.page = page
         self.walk_page = walk_page  # (rc7) the firmware's /walk page
         self.walks = []             # (rc7) (verb, token ok) per /walk/<verb>
         self.frames = []            # (w, h, pts, ok, enc, bytes)
+        self.sound = []             # (rc4) (sid, s, pts_us, n, skip, [packets], t)
+        self.sound_bad = 0          # (rc4) bundles refused (not n 20 ms packets)
+        self.no_sound = False       # (rc4) answer /stream/audio as an older firmware: 404
         self.last = None            # (rc2) the last good frame: (w, h, RGB bytes)
         self.last_body = None       # (rc3) and as it came: (enc, bytes)
         self.late = False           # (rc3) reply as a panel whose fan-out is late
@@ -70,6 +148,7 @@ class FakePanel:
 
         class H(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True  # (rc4) as the panels' stream lanes now
 
             def log_message(self, *a):
                 pass
@@ -134,6 +213,28 @@ class FakePanel:
                 u = urllib.parse.urlparse(self.path)
                 q = dict(urllib.parse.parse_qsl(u.query))
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if u.path == "/stream/audio" and not fp.no_sound:       # (rc4) the sound
+                    if not self.tok_ok():
+                        return self.reply(401, "token required - run 'http token' on the panel")
+                    try:
+                        sid, s0, pts, n = (int(q[k]) for k in ("sid", "s", "pts", "n"))
+                        skip = int(q.get("skip", "0"))
+                    except (KeyError, ValueError):
+                        return self.reply(400, "sid, s, pts, n")
+                    pk, i = [], 0
+                    while i + 2 <= len(body) and len(pk) < 10:
+                        ln = body[i] | body[i + 1] << 8
+                        pk.append(body[i + 2:i + 2 + ln])
+                        i += 2 + ln
+                    if i != len(body) or len(pk) != n or any(len(x) < 1 or len(x) > 1275 or
+                                                             opus_samples(x) != 960 for x in pk):
+                        with fp.lock:
+                            fp.sound_bad += 1
+                        return self.reply(400, "the body is not n Opus packets of 20 ms at 48 kHz")
+                    import time
+                    with fp.lock:
+                        fp.sound.append((sid, s0, pts, n, skip, pk, time.time()))
+                    return self.reply(200, "ok sound %d packets, due +400 ms; here: playing; sent on" % n)
                 if u.path != "/stream/frame":
                     return self.reply(404, "no")
                 if not self.tok_ok():
@@ -188,7 +289,8 @@ class FakePanel:
 
     def stats(self):
         with self.lock:
-            return {"frames": len(self.frames), "ok": sum(1 for f in self.frames if f[3])}
+            return {"frames": len(self.frames), "ok": sum(1 for f in self.frames if f[3]),
+                    "sound": len(self.sound), "sound_bad": self.sound_bad}
 
     def close(self):
         self.srv.shutdown()

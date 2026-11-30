@@ -162,6 +162,7 @@ static int H_decode(mp3dec_t *dec, const uint8_t *mp3, int n,
 static int16_t *s_pcm;
 static int16_t *s_pcm2;
 static void bf_preempt(void) {}            /* Mode B: not in this harness */
+static void la_preempt(void) {}            /* (rc4) Mode L: tools/modea/live_harness.c */
 #include "play_extract.inc"
 #undef printf
 

@@ -86,7 +86,8 @@ FW_SOURCES = ["bringup_main", "console", "sync", "http_svc", "ui", "whm_media", 
               "sensors_test", "audio_test", "mp3_player", "monocypher", "gfx5x7", "tz_table", "whm_defer",
               "whm_nap", "settings", "crypto_id", "timesync", "wifi_tsf",
               "fire_core", "fire",                       # (0.76.0) the fire
-              "whm_jpeg", "whm_color"]                   # (0.76.0-rc3) video
+              "whm_jpeg", "whm_color",                   # (0.76.0-rc3) video
+              "whm_la_pkt"]                              # (0.76.0-rc4) the live sound
 IDF_SOURCES = ["esp_http_server/src/httpd_main", "esp_http_server/src/httpd_parse",
                "esp_http_server/src/httpd_sess", "esp_http_server/src/httpd_txrx",
                "esp_http_server/src/httpd_uri", "esp_http_server/src/util/ctrl_sock",
@@ -255,7 +256,8 @@ def build(jobs=None, quiet=False):
            "-I" + os.path.join(comp, "esp_http_server", "src", "util"), "-I" + os.path.join(comp, "http_parser"),
            "-I" + os.path.join(comp, "json", "cJSON"), "-I" + os.path.join(b, "cfg"),
            "-I" + os.path.join(REPO, "main"), "-I" + os.path.join(REPO, "components", "whssh", "include"),
-           "-I" + os.path.join(REPO, "components", "whpad", "include")]
+           "-I" + os.path.join(REPO, "components", "whpad", "include"),
+           "-I" + os.path.join(REPO, "components", "opus", "include")]   # (rc4) opus.h
     vdef = '-DWHM_VERSION_STR="%s"' % ver
     stamp = hashlib.sha256(json.dumps([CFLAGS, RT_FLAGS, inc, vdef, FW_RENAMES, MALLOC_RENAMES]).encode()).hexdigest()[:16]
     stamp_f = os.path.join(b, "obj", "flags.stamp")
@@ -267,6 +269,16 @@ def build(jobs=None, quiet=False):
     for s in IDF_SOURCES:
         units.append((os.path.join(comp, s + ".c"), os.path.join(b, "obj", "idf", os.path.basename(s) + ".o"),
                       CFLAGS + ["-w", "-I" + os.path.join(b, "cfg_ip4")] + inc, dict(IDF_RENAMES, **MALLOC_RENAMES)))
+    # (0.76.0-rc4) libopus, the decoder, as the panel builds it (components/opus)
+    oc = os.path.join(REPO, "components", "opus")
+    cm = open(os.path.join(oc, "CMakeLists.txt")).read()
+    for s in re.findall(r'"([^"]+\.c)"', cm[cm.index("SRCS"):cm.index("INCLUDE_DIRS")]):
+        units.append((os.path.join(oc, s), os.path.join(b, "obj", "opus", s.replace("/", "_")[:-2] + ".o"),
+                      CFLAGS + ["-w", "-DOPUS_BUILD", "-DFIXED_POINT", "-DDISABLE_FLOAT_API",
+                                "-DNONTHREADSAFE_PSEUDOSTACK", "-DENABLE_HARDENING", "-DCUSTOM_SUPPORT",
+                                '-DPACKAGE_VERSION="1.5.2"'] +
+                      ["-I" + os.path.join(oc, d) for d in ("include", "whm", "celt", "silk", "src")],
+                      dict(MALLOC_RENAMES)))
     for s in sorted(os.listdir(os.path.join(HERE, "rt"))):
         if s.endswith(".c"):
             units.append((os.path.join(HERE, "rt", s), os.path.join(b, "obj", "rt", s[:-2] + ".o"),

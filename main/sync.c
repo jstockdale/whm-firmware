@@ -24,6 +24,7 @@
 #include "whm_nap.h"
 #include "crypto_id.h"
 #include "whm_media.h"
+#include "whm_live_audio.h"
 #include "monocypher.h"
 #include "nvs.h"
 #include "esp_random.h"
@@ -339,6 +340,29 @@ _Static_assert(sizeof(whm_frame_t) == 52, "frame wire layout 4");
 #define T15_LVER 4
 #define T15_F_ENC 0x01                     /* flags: the coding's bit */
 static uint32_t s_t15_rx, s_t15_door, s_t15_tx, s_t15_txfail;
+/* type-20 LIVE SOUND, layout 1 (0.76.0-rc4; docs/MEDIA.md, SEAL.md). One
+   datagram is whole Opus packets of the cast's sound - 48 kHz stereo,
+   20 ms each (whm_live_audio.h) - as npk x (u16 length, packet), plen
+   bytes in all (<= WHM_LIVE_FRAG_PAY), then the 16 B seal. idx: the
+   stream's sample index of the first packet's first sample; due: that
+   sample's TSF on the lane's clock (the ingest's stamp: the frames' own
+   anchor); the next packets follow every 20 ms. sid: the cast's stream
+   (the sender's random number per start); skip: the encoder's pre-skip.
+   The door is exact (whm_la_bundle_ok) - every packet's framing too. */
+typedef struct __attribute__((packed)) {
+    uint8_t  magic[4], ver, type;          /* "WHML", 2, 20 */
+    uint8_t  lver;                         /* T20_LVER */
+    uint8_t  npk;                          /* packets here */
+    char     from[16];                     /* the ingest panel's name */
+    uint32_t sid;
+    uint16_t skip;
+    uint16_t plen;
+    int64_t  idx;
+    int64_t  due;
+} whm_aud_t;
+_Static_assert(sizeof(whm_aud_t) == 48, "sound wire layout 1");
+#define T20_LVER 1
+static uint32_t s_t20_rx, s_t20_door, s_t20_tx, s_t20_txfail, s_t20_qdrop;
 static void upeer_note(const char *name, uint32_t ip, bool ver,
                        uint16_t owd_q);
 static bool ann_tag(const uint8_t *p, int n, uint32_t ip, uint8_t tag[16]);
@@ -1478,13 +1502,133 @@ static bool tx_frag(const void *b, int n, uint32_t ip, uint32_t *waits)
     return false;
 }
 
+/* (rc4) one sound datagram to every fresh peer (broadcast when none) */
+static void live_audio_send(const uint8_t *b, int n)
+{
+    uint32_t ip[PEER_MAX], w = 0;
+    int np = upeer_ips(ip, PEER_MAX), nd = np;
+    if (!nd) { ip[0] = htonl(INADDR_BROADCAST); nd = 1; }
+    for (int d = 0; d < nd; d++) {
+        if (tx_frag(b, n, ip[d], &w)) s_t20_tx++;
+        else s_t20_txfail++;
+    }
+}
+
+/* (rc4) THE SOUND'S QUEUE: sealed type-20 datagrams from httpd (the one
+   producer) to the live sender (the one consumer), under s_lvq_mux. The
+   consumer keeps its slot counted until it is out, so the producer never
+   writes a slot being sent; a full queue (16: ~1.3 s of sound) refuses
+   the new bundle - the old ones are nearer their due. */
+#define LAQ_N   16
+#define LAQ_MAX ((int)sizeof(whm_aud_t) + WHM_LIVE_FRAG_PAY + 16)
+typedef struct { uint16_t n; uint8_t b[LAQ_MAX]; } laq_t;
+static laq_t *s_laq;                       /* LAQ_N, PSRAM, once */
+static uint8_t s_laq_t, s_laq_n;           /* under s_lvq_mux */
+static portMUX_TYPE s_lvq_mux;             /* (defined with the queue) */
+static TaskHandle_t s_lvq_task;
+static void live_audio_send(const uint8_t *b, int n);
+
+/* the sender (or httpd with no sender task): every queued datagram out */
+static uint32_t live_audio_flush(void)
+{
+    int64_t t0 = esp_timer_get_time();
+    bool any = false;
+    for (;;) {
+        portENTER_CRITICAL(&s_lvq_mux);
+        int k = s_laq_n ? s_laq_t : -1;
+        portEXIT_CRITICAL(&s_lvq_mux);
+        if (k < 0) break;
+        any = true;
+        live_audio_send(s_laq[k].b, s_laq[k].n);
+        portENTER_CRITICAL(&s_lvq_mux);
+        s_laq_t = (uint8_t)((s_laq_t + 1) % LAQ_N);
+        s_laq_n--;
+        portEXIT_CRITICAL(&s_lvq_mux);
+    }
+    return any ? (uint32_t)(esp_timer_get_time() - t0) : 0;
+}
+
+int whm_sync_live_audio_put(uint32_t sid, int64_t idx, int64_t due,
+                            uint16_t skip, const uint8_t *b, int len, int npk)
+{
+    if (s_sock < 0 || !b || len <= 0 || npk < 1) return 0;
+    if (!s_laq) {                          /* once; kept (a cast's PSRAM) */
+        s_laq = heap_caps_malloc(LAQ_N * sizeof(laq_t), MALLOC_CAP_SPIRAM);
+        if (!s_laq) return -1;
+    }
+    int off = 0, k = 0, queued = 0;
+    while (k < npk) {
+        /* as many whole packets as fit one datagram */
+        int k0 = k, o0 = off, pl = 0;
+        while (k < npk) {
+            int l = 2 + (b[off] | b[off + 1] << 8);
+            if (pl + l > WHM_LIVE_FRAG_PAY && k > k0) break;
+            pl += l;
+            off += l;
+            k++;
+        }
+        portENTER_CRITICAL(&s_lvq_mux);
+        int slot = s_laq_n < LAQ_N ? (s_laq_t + s_laq_n) % LAQ_N : -1;
+        portEXIT_CRITICAL(&s_lvq_mux);
+        if (slot < 0) {                    /* full: this bundle's rest */
+            s_t20_qdrop += (uint32_t)(npk - k0);
+            return queued ? queued : -1;
+        }
+        laq_t *q = &s_laq[slot];
+        whm_aud_t *h = (whm_aud_t *)q->b;
+        memset(h, 0, sizeof(*h));
+        memcpy(h->magic, "WHML", 4);
+        h->ver = 2;
+        h->type = 20;
+        h->lver = T20_LVER;
+        h->npk = (uint8_t)(k - k0);
+        my_name(h->from, sizeof(h->from));
+        h->sid = sid;
+        h->skip = skip;
+        h->plen = (uint16_t)pl;
+        h->idx = idx + (int64_t)k0 * WHM_LA_PKT_SAMPLES;
+        h->due = due + (int64_t)k0 * WHM_LA_PKT_SAMPLES * 1000000LL /
+                       WHM_LA_RATE;
+        memcpy(q->b + sizeof(*h), b + o0, (size_t)pl);
+        q->n = (uint16_t)seal_tx(q->b, (int)sizeof(*h) + pl);
+        if (!s_lvq_task) {                 /* no sender task: out now */
+            live_audio_send(q->b, q->n);
+            queued++;
+            continue;
+        }
+        portENTER_CRITICAL(&s_lvq_mux);
+        s_laq_n++;                         /* published: the sender's now */
+        portEXIT_CRITICAL(&s_lvq_mux);
+        queued++;
+    }
+    if (s_lvq_task && queued) xTaskNotifyGive(s_lvq_task);
+    return queued;
+}
+
+void whm_sync_t20_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
+                        uint32_t *txfail, uint32_t *qdrop)
+{
+    if (rx) *rx = s_t20_rx;
+    if (door) *door = s_t20_door;
+    if (tx) *tx = s_t20_tx;
+    if (txfail) *txfail = s_t20_txfail;
+    if (qdrop) *qdrop = s_t20_qdrop;
+}
+
 /* the fan-out itself: one task at a time (the live sender, or - with no
    sender task - the httpd task), so its datagram buffer is static */
+/* (rc4) WHERE A FAN-OUT'S TIME GOES. The owner's rc3 bench: ~6.5 ms a
+   datagram (a 2-fragment frame to two peers 22 ms, a 7-fragment one 92 ms,
+   0 waits for a Wi-Fi buffer), at -47..-57 dBm. Nothing in this code
+   accounts for that much, so it is measured: the seal (BLAKE2b over the
+   datagram), the sendto()s (and the slowest one), the pauses. */
 static int frame_fan(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
                      uint32_t pts, int64_t due, const uint8_t *data,
-                     uint32_t len, uint32_t *frags, uint32_t *waits)
+                     uint32_t len, uint32_t *frags, uint32_t *waits,
+                     whm_fan_split_t *sp)
 {
     *frags = 0;
+    memset(sp, 0, sizeof(*sp));
     if (s_sock < 0 || !data || !len || len > WHM_MEDIA_FRAME_MAX ||
         (enc & ~T15_F_ENC))
         return -1;
@@ -1517,15 +1661,29 @@ static int frame_fan(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
         f->frag_i = (uint8_t)i;
         f->plen = pl;
         memcpy(ob + sizeof(*f), data + off, pl);
+        int64_t t = esp_timer_get_time();
         int n = seal_tx(ob, (int)sizeof(*f) + pl);
+        int64_t t2 = esp_timer_get_time();
+        sp->seal_us += (uint32_t)(t2 - t);
         for (int d = 0; d < nd; d++) {
+            t = t2;
             if (tx_frag(ob, n, ip[d], waits)) ok++;
             else bad++;
+            t2 = esp_timer_get_time();
+            uint32_t one = (uint32_t)(t2 - t);
+            sp->send_us += one;
+            if (one > sp->send_max_us) sp->send_max_us = one;
             if (++burst >= LIVE_TX_BURST) {
                 burst = 0;
                 whm_nap_us(LIVE_TX_GAP_US);
+                int64_t t3 = esp_timer_get_time();
+                sp->nap_us += (uint32_t)(t3 - t2);
+                t2 = t3;
             }
         }
+        /* (rc4) the sound between fragments: a bundle waits for at most
+           one fragment, not for a 400 ms RLE frame */
+        sp->aud_us += live_audio_flush();
     }
     *frags = nfr;
     s_t15_tx += (uint32_t)ok;
@@ -1580,15 +1738,16 @@ static void live_out(const lvq_t *q)
     if (!q->tsf_ok || q->due <= t0 + q->tsf_off) {
         whm_media_note_fanout(0, 0, -1, 0, q->tsf_ok
                               ? (int32_t)((q->due - (t0 + q->tsf_off)) / 1000)
-                              : 0);
+                              : 0, NULL);
         return;
     }
     uint32_t frags, waits = 0;
+    whm_fan_split_t sp;
     int np = frame_fan(q->seq, q->enc, q->w, q->h, q->pts, q->due, q->b,
-                       q->len, &frags, &waits);
+                       q->len, &frags, &waits, &sp);
     int64_t t1 = esp_timer_get_time();
     whm_media_note_fanout((uint32_t)(t1 - t0), frags, np, waits,
-                          (int32_t)((q->due - (t1 + q->tsf_off)) / 1000));
+                          (int32_t)((q->due - (t1 + q->tsf_off)) / 1000), &sp);
 }
 
 static void live_tx_task(void *arg)
@@ -1597,6 +1756,7 @@ static void live_tx_task(void *arg)
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         for (;;) {
+            (void)live_audio_flush();      /* (rc4) the sound first */
             portENTER_CRITICAL(&s_lvq_mux);
             int k = s_lvq_n ? s_lvq_t : -1;
             portEXIT_CRITICAL(&s_lvq_mux);
@@ -1988,6 +2148,8 @@ static void recv_task(void *arg)
                                                      copies into it */
     _Static_assert(sizeof(whm_frame_t) + WHM_LIVE_FRAG_PAY + 16 <= 1536,
                    "grow rbuf");
+    _Static_assert(sizeof(whm_aud_t) + WHM_LIVE_FRAG_PAY + 16 <= 1536,
+                   "grow rbuf");                  /* (rc4) the sound */
     _Static_assert(sizeof(whm_cmd_t) <= 256, "grow rbuf");
     _Static_assert(sizeof(whm_play_t) <= 256, "grow rbuf");
     for (;;) {
@@ -2482,6 +2644,47 @@ static void recv_task(void *arg)
                                 (uint8_t)(fr.flags & T15_F_ENC), fr.frag_i,
                                 fr.frag_n, fr.w, fr.h, fr.total, fr.due,
                                 rbuf + sizeof(fr), fr.plen);
+            continue;
+        }
+        if (rbuf[5] == 20) {
+            /* (rc4) LIVE SOUND, layout 1: the door is exact - header +
+               plen, or that + the seal; 1..10 packets, each a whole Opus
+               packet of 20 ms (whm_la_bundle_ok: framing, lengths, the
+               bytes add up). Sealed or nothing once keyed (seal_rx). */
+            whm_aud_t ah = { 0 };
+            int base = -1;
+            if (n >= (int)sizeof(ah)) {
+                memcpy(&ah, rbuf, sizeof(ah));
+                base = (int)sizeof(ah) + ah.plen;
+            }
+            if (base < 0 || ah.lver != T20_LVER ||
+                ah.plen > WHM_LIVE_FRAG_PAY || (n != base && n != base + 16) ||
+                ah.npk < 1 || ah.npk > WHM_LA_POST_MAX ||
+                ah.skip > WHM_LA_SKIP_MAX || ah.idx < 0) {
+                s_t20_door++;
+                static int64_t warn20;
+                int64_t nw = esp_timer_get_time();
+                if (nw - warn20 > 10000000LL) {
+                    warn20 = nw;
+                    whm_ltsf("fleet: DROP type-20 %dB, layout %u (this "
+                             "firmware's: %u) - mixed firmware? flash all "
+                             "units\n", n, n > 6 ? rbuf[6] : 0,
+                             (unsigned)T20_LVER);
+                }
+                continue;
+            }
+            if (!seal_rx(rbuf, n, base, "sound")) { s_t20_door++; continue; }
+            if (!whm_la_bundle_ok(rbuf + sizeof(ah), ah.plen, ah.npk)) {
+                s_t20_door++;
+                continue;
+            }
+            ah.from[15] = 0;
+            char me20[17] = "";
+            my_name(me20, sizeof(me20));
+            if (strncmp(ah.from, me20, 16) == 0) continue;   /* own echo */
+            s_t20_rx++;
+            whm_la_rx(ah.from, ah.sid, ah.idx, ah.due, ah.skip,
+                      rbuf + sizeof(ah), ah.plen, ah.npk);
             continue;
         }
         if (rbuf[5] == 17 && (n == 12 || n == 12 + 16)) {

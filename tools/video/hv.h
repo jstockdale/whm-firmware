@@ -78,6 +78,11 @@ extern hv_fw_t hv_fw;
 extern int64_t hv_send_us;
 hv_req_t *hv_httpd_wait(int u);           /* the httpd task blocks here */
 void      hv_httpd_done(hv_req_t *r);
+void      hv_nodelay(int u, int fd);         /* (rc4) TCP_NODELAY set on fd */
+/* (rc4) a bundle handed to panel u's player (its whm_la_rx), with the
+   lane gate's verdict there */
+void      hv_la_note(int u, const char *from, uint32_t sid, int64_t idx, int64_t due,
+                     uint16_t skip, const uint8_t *b, int len, int npk, int gate);
 void      hv_resp_append(hv_req_t *r, const void *b, size_t n);
 typedef void (*hv_dispatch_fn)(hv_req_t *r);
 void      hv_register_dispatch(int u, hv_dispatch_fn fn);

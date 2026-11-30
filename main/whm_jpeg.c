@@ -9,6 +9,20 @@
 
 #include <string.h>
 
+/* THE TABLES IN PSRAM (0.76.0-rc4). rc3 kept them in internal RAM - 8 KB
+   of BSS, with whm_color.c's 4 KB: the panels' free internal heap fell
+   ~13 KB from rc2 (the members 47 -> 34 KB, One 37-41 -> 28 KB, the
+   update logs), and an SSH handshake failed in wolfSSH's ECC step
+   (WS_ECC_E, -1033: One's log; the cast test's ssh to Two was closed too).
+   They are read through the cache like the frame itself, which is in
+   PSRAM too. On a computer (the tests) plain BSS. */
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#define WHM_JPEG_PSRAM EXT_RAM_BSS_ATTR
+#else
+#define WHM_JPEG_PSRAM
+#endif
+
 /* ---- the stream's tables -------------------------------------------- */
 typedef struct {
     uint8_t vals[256];
@@ -445,7 +459,7 @@ static void ycc(int y, int cb, int cr, uint8_t *o)
 }
 
 /* ---- the decode ------------------------------------------------------ */
-static tab_t s_t;                 /* the UI task's (whm_jpeg.h) */
+WHM_JPEG_PSRAM static tab_t s_t;  /* the UI task's (whm_jpeg.h); PSRAM */
 
 int whm_jpeg_crop(const uint8_t *p, uint32_t len, uint16_t w, uint16_t h,
                   int32_t x0, uint8_t *dst)

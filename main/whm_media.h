@@ -103,6 +103,11 @@ int  whm_media_live_frag(const char *from, uint32_t seq, uint8_t enc,
    (re-anchoring after idle or a pts discontinuity; 0 = no TSF); local()
    posts this panel's own copy. */
 int64_t whm_media_live_stamp(uint32_t pts_ms);
+/* (0.76.0-rc4) the sound's bundles: the same anchor, pts in us (whm_media.c
+   ONE LANE, ONE CLOCK); and whether this panel takes the sound of `from`
+   now - 0, or the WHM_LV_E_* its frames would meet (any task) */
+int64_t whm_media_live_stamp_audio(int64_t pts_us);
+int  whm_media_live_audio_gate(const char *from);
 int  whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
                           int64_t due, const uint8_t *data, uint32_t len);
 bool whm_media_live_ready(void);           /* ring allocated (asks if not) */
@@ -125,8 +130,13 @@ uint32_t whm_media_frame_max(uint8_t enc, uint16_t w, uint16_t h);
    frags 0: not sent - its due had passed while it waited (margin <= 0) */
 void whm_media_note_upload(uint8_t enc, uint32_t bytes, uint32_t us,
                            uint32_t wait_us);
+/* (rc4) where one fan-out's time went: the seals, the sendto()s (and the
+   slowest one), the pauses between bursts - us */
+typedef struct { uint32_t seal_us, send_us, send_max_us, nap_us,
+                 aud_us; } whm_fan_split_t;   /* aud: the sound's, sent between */
 void whm_media_note_fanout(uint32_t us, uint32_t frags, int32_t peers,
-                           uint32_t nomem_waits, int32_t margin_ms);
+                           uint32_t nomem_waits, int32_t margin_ms,
+                           const whm_fan_split_t *split);
 
 /* ---- diagnostics ------------------------------------------------------ */
 typedef struct {
@@ -153,6 +163,8 @@ typedef struct {
     int32_t  fan_peers;                              /* as note_fanout */
     int32_t  fan_margin_ms, fan_margin_min_ms;       /* due - now, sent */
     uint32_t fan_late;                               /* not sent: late */
+    whm_fan_split_t fan_split;                       /* (rc4) the last's */
+    uint32_t fan_send_max_us;                        /* (rc4) slowest ever */
 } whm_media_stats_t;
 void whm_media_stats(whm_media_stats_t *o);
 

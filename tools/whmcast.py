@@ -21,7 +21,9 @@ message on any refusal (HTTP 4xx). (0.76.0-rc3) Frames go as JPEG, 4:4:4,
 --quality 90 by default (Pillow's libjpeg-turbo: the same bytes the /live
 page writes), a few KB each; --codec rle sends them lossless (~4 B a pixel
 of video - the fan-out to the other panels then takes ~10 x as long, and
-they may miss frames: whmcast says so when the panel reports it). Uploads ask the panel first (GET
+they may miss frames: whmcast says so when the panel reports it). (0.76.0-rc4)
+A --file's sound goes too - Opus, 20 ms packets, beside the frames on their
+clock (--sound off to leave it). Uploads ask the panel first (GET
 /upload), so a refusal never costs the transfer. Exit 0 ok, 1 the panel
 refused or the link failed, 2 bad arguments or a missing dependency.
 """
@@ -140,12 +142,111 @@ def jpeg(raw, w, h, quality):
     return b.getvalue()
 
 
-def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90):
+def ogg_opus(path, kbps):
+    """(0.76.0-rc4) the file's sound as the panels take it: Opus, 48 kHz
+    stereo, 20 ms packets (ffmpeg's libopus, as the page's encoder), read
+    from an Ogg stream. Yields the pre-skip (OpusHead) first, then each
+    packet; nothing if the file has no sound or ffmpeg cannot encode it."""
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "2", "-ar", "48000",
+                          "-c:a", "libopus", "-b:a", "%dk" % kbps, "-frame_duration", "20",
+                          "-application", "audio", "-f", "ogg", "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    cur, idx = b"", 0
+    try:
+        while True:
+            hd = p.stdout.read(27)
+            if len(hd) < 27 or hd[:4] != b"OggS":
+                break
+            seg = p.stdout.read(hd[26])
+            body = p.stdout.read(sum(seg))
+            o = 0
+            for n in seg:
+                cur += body[o:o + n]
+                o += n
+                if n < 255:                    # a packet ends
+                    if idx == 0:
+                        if cur[:8] != b"OpusHead" or len(cur) < 19:
+                            return
+                        yield cur[10] | cur[11] << 8
+                    elif idx > 1:              # not OpusTags
+                        yield cur
+                    idx += 1
+                    cur = b""
+    finally:
+        p.stdout.close()
+        p.kill()
+        p.wait()
+
+
+class Sound(threading.Thread):
+    """(0.76.0-rc4) the file's sound beside the frames: bundles of five 20 ms
+    packets, each POSTed when its last sample is due on the cast's clock (as
+    the page sends them), pts on the frames' clock - packet j at j * 20 ms -
+    on a connection of its own."""
+
+    def __init__(self, host, tok, path, kbps, t0):
+        super().__init__(daemon=True)
+        self.p, self.tok, self.t0 = Panel(host), tok, t0
+        self.src = ogg_opus(path, kbps)
+        self.sid = int.from_bytes(os.urandom(4), "little")
+        self.stop_ = threading.Event()
+        self.ok = self.late = self.bad = self.sent = 0
+        self.last = ""
+        self.skip = None
+
+    def run(self):
+        try:
+            self.skip = next(self.src)
+        except StopIteration:
+            self.last = "the file has no sound (or this ffmpeg has no libopus)"
+            return
+        j = 0
+        while not self.stop_.is_set():
+            pk = []
+            for x in self.src:
+                pk.append(x)
+                if len(pk) == 5:
+                    break
+            if not pk:
+                return
+            at = self.t0 + (j + len(pk)) * 0.020         # its last sample's time
+            wait = at - time.monotonic()
+            if wait > 0 and self.stop_.wait(wait):
+                return
+            body = b"".join(bytes([len(x) & 255, len(x) >> 8]) + x for x in pk)
+            st, txt = self.p.req("POST", "/stream/audio?sid=%d&s=%d&pts=%d&n=%d&skip=%d" % (
+                self.sid, j * 960, j * 20000, len(pk), self.skip), body=body, headers=auth(self.tok))
+            self.sent += 1
+            if st == 200:
+                self.ok += 1
+            else:
+                self.bad += 1
+                self.late += "late" in txt
+                self.last = "HTTP %s %s" % (st or "-", txt)
+                if st in (400, 401, 404, 413):
+                    if st == 404:
+                        self.last = "this panel's firmware takes no sound (0.76.0-rc4 and later do)"
+                    print("whmcast: the sound is refused (%s) - the frames go on without it" % self.last)
+                    return
+            j += len(pk)
+
+    def summary(self):
+        if self.skip is None and not self.sent:
+            return "; sound: none (%s)" % self.last if self.last else ""
+        return "; sound: %d bundles, %d taken, %d refused (%d late)%s" % (
+            self.sent, self.ok, self.bad, self.late, " - " + self.last if self.last else "")
+
+
+def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None):
     tok = tokens.get(host)
     if not tok:
         return 1
     p = Panel(host)
     t0 = time.monotonic()
+    snd = None
+    if sound:                                  # (path, kbps): the file's sound
+        snd = Sound(host, tok, sound[0], sound[1], t0)
+        snd.start()
     k = sent = ok = skipped = streak = 0
     last = ""
     late_said = -1e9
@@ -191,15 +292,22 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90):
             print("whmcast: %s REFUSED frame %d: HTTP %d %s" % (host, k - 1, st, txt))
             if st == 401:
                 print("         " + TOKEN_HELP)
+            if snd:
+                snd.stop_.set()
             return 1
         streak += 1
         print("whmcast: frame %d not taken (%s) - %s" % (k - 1, "HTTP %d" % st if st else "no reply", txt))
         if streak >= 10:
             print("whmcast: giving up - 10 frames in a row failed")
+            if snd:
+                snd.stop_.set()
             return 1
-    print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s%s" %
+    if snd:
+        snd.stop_.set()
+        snd.join(2)
+    print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s%s%s" %
           (sent, ok, skipped, ", %.1f KB a frame" % (nbytes / ok / 1024) if ok else "",
-           "; last: " + last if last else ""))
+           "; last: " + last if last else "", snd.summary() if snd else ""))
     return 0 if ok else 1
 
 
@@ -230,6 +338,11 @@ def serve(host, port, tokens):
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # (0.76.0-rc4) THE REPLY STALL, here too: a reply is the headers'
+        # write and then the body's, and with Nagle the body waited for the
+        # page's delayed ACK (40 ms and more a frame - the panel's own
+        # server had the same; http_svc.c stream_nodelay)
+        disable_nagle_algorithm = True
 
         def log_message(self, *a):
             pass
@@ -262,8 +375,8 @@ def serve(host, port, tokens):
                     org is not None and org not in ["http://" + h for h in mine]):
                 return self.reply(403, "text/plain",
                                   "whmcast --serve takes frames only from its own page")
-            if u.path != "/stream/frame":
-                return self.reply(404, "text/plain", "only /stream/frame here")
+            if u.path not in ("/stream/frame", "/stream/audio"):   # (rc4) the sound
+                return self.reply(404, "text/plain", "only /stream/frame and /stream/audio here")
             hd = auth(tok)                   # the page's own token wins
             if self.headers.get("Authorization"):
                 hd = {"Authorization": self.headers["Authorization"]}
@@ -273,7 +386,7 @@ def serve(host, port, tokens):
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
     print("whmcast: serving %s's cast page - open http://localhost:%d/live" % (host, port))
-    print("         (frames go to http://%s/stream/frame with the token; Ctrl-C ends)" % host)
+    print("         (frames and sound go to http://%s/stream/ with the token; Ctrl-C ends)" % host)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -338,6 +451,11 @@ def main():
     ap.add_argument("--codec", choices=("jpeg", "rle"), default="jpeg",
                     help="live frames: jpeg (default; needs Pillow) or rle (lossless, ~10 x larger)")
     ap.add_argument("--quality", type=int, default=90, help="JPEG quality 1..100 (default 90)")
+    ap.add_argument("--sound", choices=("on", "off"), default="on",
+                    help="(--file) the file's sound to the panels, Opus (default on; needs ffmpeg "
+                         "with libopus and a 0.76.0-rc4+ fleet)")
+    ap.add_argument("--sound-kbps", type=int, choices=(128, 160), default=128,
+                    help="the sound's Opus bitrate (default 128)")
     a = ap.parse_args()
     if not 1 <= a.quality <= 100:
         ap.error("--quality must be 1..100")
@@ -368,8 +486,17 @@ def main():
             ap.error("no such file: %s" % a.file)
         if not shutil.which("ffmpeg"):
             sys.exit("whmcast: --file needs ffmpeg on PATH (apt install ffmpeg / brew install ffmpeg)")
+        snd = None
+        if a.sound == "on":
+            enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
+                                 text=True).stdout
+            if "libopus" in enc:
+                snd = (a.file, a.sound_kbps)
+            else:
+                print("whmcast: this ffmpeg has no libopus - casting without the sound "
+                      "(a full ffmpeg build has it)")
         sys.exit(cast(hosts[0], frames_raw(a.file, w, h, fps), w, h, fps, tokens, a.codec,
-                      a.quality))
+                      a.quality, snd))
     sys.exit(cast(hosts[0], screen_frames(w, h), w, h, fps, tokens, a.codec, a.quality))
 
 

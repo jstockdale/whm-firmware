@@ -18,7 +18,14 @@ the slider sets the quality, 'lossless' sends RLE, the choice survives a
 reload, and a late fan-out is reported. The write token (0.74.2): without it the
 page shows the 401 and where to get one; '#t=<token>' in the URL fills the
 field, leaves the address bar and survives a reload (localStorage); the
---serve forwarder adds its own.
+--serve forwarder adds its own. (0.76.0-rc4) The cast runs in a worker;
+the sound: on plain http the page says it needs --serve and disables it;
+via --serve a file's sound goes to the panel as Opus - 20 ms packets in
+bundles, one stream, every sample counted, pts on the frames' clock, the
+encoder's pre-skip said - and decoded (components/opus, as a panel decodes
+it) it is the file's 440 Hz tone at its level; the page plays it here
+delayed to meet the panels; 'on the panels' off stops it; a panel whose
+firmware has no /stream/audio (404) turns it off, saying why.
 usage (repo root): python3 tools/video/browser_test.py [srcdir] [tools_dir]
 Exit 0 = pass; 1 = a check failed; 2 = a dependency is missing."""
 import os
@@ -114,6 +121,51 @@ split = os.path.join(tmp, "split.png")            # (rc2) red | blue, 400 x 200
 subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=200x200", "-f", "lavfi",
                 "-i", "color=c=blue:s=200x200", "-filter_complex", "hstack,format=rgb24",
                 "-frames:v", "1", "-y", split], check=True)
+# (rc4) the sound's clip - a 440 Hz tone at 0.3 - and the panels' decoder
+clipa = os.path.join(tmp, "clipa.webm")
+subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f", "lavfi",
+                "-i", "sine=f=440:sample_rate=48000", "-af", "volume=0.6,aformat=channel_layouts=stereo",
+                "-t", "6", "-c:v", "libvpx", "-c:a", "libopus", "-b:a", "192k", "-y", clipa], check=True)
+ROOT = os.path.abspath(os.path.join(SRC, ".."))
+dec = os.path.join(tmp, "opusdec")
+
+
+def build_dec():
+    """components/opus as a panel builds it, with tools/audio/opus_test.c"""
+    cm = open(os.path.join(ROOT, "components", "opus", "CMakeLists.txt")).read()
+    srcs = re.findall(r'"([^"]+\.c)"', cm[cm.index("SRCS"):cm.index("INCLUDE_DIRS")])
+    o = os.path.join(ROOT, "components", "opus")
+    cmd = ["cc", "-O2", "-w", "-DOPUS_BUILD", "-DFIXED_POINT", "-DDISABLE_FLOAT_API",
+           "-DNONTHREADSAFE_PSEUDOSTACK", "-DENABLE_HARDENING", "-DCUSTOM_SUPPORT",
+           '-DPACKAGE_VERSION="1.5.2"'] + ["-I" + os.path.join(o, d) for d in
+                                          ("include", "whm", "celt", "silk", "src")] + \
+          ["-I" + SRC, "-o", dec, os.path.join(ROOT, "tools", "audio", "opus_test.c"),
+           os.path.join(SRC, "whm_la_pkt.c")] + [os.path.join(o, x) for x in srcs] + ["-lm"]
+    return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+
+
+def tone(pcm):
+    """(the strongest of 220/440/880/1000 Hz by Goertzel, the RMS) of s16 stereo"""
+    import array
+    import math
+    a = array.array("h")
+    a.frombytes(pcm[:len(pcm) // 4 * 4])
+    x = a[0::2][48000 // 2:]                     # the left, past the first half second
+    if len(x) < 4800:
+        return 0, 0
+    best, bp = 0, -1
+    for f in (220, 440, 880, 1000):
+        w = 2 * math.cos(2 * math.pi * f / 48000)
+        s1 = s2 = 0.0
+        for v in x[:48000]:
+            s1, s2 = v + w * s1 - s2, s1
+        p_ = s1 * s1 + s2 * s2 - w * s1 * s2
+        if p_ > bp:
+            best, bp = f, p_
+    return best, math.sqrt(sum(v * v for v in x) / len(x))
+
+
+have_dec = build_dec()
 srv = None
 try:
     args = ["--host-resolver-rules=MAP one.local 127.0.0.1", "--use-fake-device-for-media-stream",
@@ -133,6 +185,10 @@ try:
         check(not sec and "secure context" in msg and "--serve" in msg and dis == [True, True],
               "plain http: the page says screen share/camera need a secure context, points at "
               "'whmcast.py --serve', and disables both buttons")
+        snd = txt(pg, "#sn")
+        sdis = pg.evaluate("['sp','sh','sbr'].map(i=>document.getElementById(i).disabled)")
+        check("secure page" in snd and "--serve" in snd and sdis == [True, True, True],
+              "(rc4) plain http: the sound is off, and the page says it needs --serve (%r)" % snd[:70])
         # (rc2) a source is picked first and previewed; Start sends
         n0 = fp.stats()["frames"]
         pg.set_input_files("#bf", clip)
@@ -418,8 +474,86 @@ try:
             check(new >= 10 and n1["ok"] == n1["frames"] and st.startswith("casting:"),
                   "%s reaches the encoder and, forwarded, the panel: %d frames, all valid (%r)" %
                   (what, new, st[:50]))
+            print("    %s: %s" % (what, st[st.find("[here"):]))
             pg.click("#go")                 # (rc2) Stop casting
             time.sleep(0.3)
+        # (rc4) THE SOUND: a file's tone, to the panel and here
+        with fp.lock:
+            fp.sound.clear()
+        pg.set_input_files("#bf", clipa)
+        pg.wait_for_selector("#go:enabled", timeout=5000)
+        time.sleep(0.5)
+        on = pg.evaluate("['sp','sh'].map(i=>document.getElementById(i).checked)")
+        check(on == [True, True], "(rc4) via --serve the sound is on by default: to the panels, and here (%s)" % on)
+        n0 = fp.stats()["frames"]
+        pg.click("#go")
+        time.sleep(4.0)
+        dl = pg.evaluate("dly?dly.delayTime.value:-1")
+        sn_ = txt(pg, "#sn")
+        pg.click("#go")
+        time.sleep(0.5)
+        with fp.lock:
+            snd = list(fp.sound)
+            frs = list(fp.frames)
+        fpts = [f[2] for f in frs[n0:] if f[3]]
+        sids = {x[0] for x in snd}
+        cont = all(snd[i + 1][1] == snd[i][1] + 960 * snd[i][3] for i in range(len(snd) - 1))
+        steps = [(snd[i + 1][2] - snd[i][2]) / 1000.0 - 20.0 * snd[i][3] for i in range(len(snd) - 1)]
+        jit = max((abs(x) for x in steps), default=99)
+        skips = {x[4] for x in snd}
+        print("    the sound: %d bundles, %d packets, sids %s, skip %s, pts step error <= %.1f ms; frames' "
+              "pts %s..%s, sound's %s..%s ms; here: %s" % (
+                  len(snd), sum(x[3] for x in snd), [hex(i) for i in sids], skips, jit,
+                  fpts[:1], fpts[-1:], snd[0][2] // 1000 if snd else "-", snd[-1][2] // 1000 if snd else "-", sn_))
+        check(len(snd) >= 25 and len(sids) == 1 and cont and skips == {312} and fp.stats()["sound_bad"] == 0,
+              "(rc4) the file's sound reaches the panel: %d bundles of 20 ms Opus packets, one stream, every "
+              "sample counted, the encoder's pre-skip (312) said" % len(snd))
+        check(snd and fpts and jit <= 25 and abs(snd[-1][2] / 1000.0 - fpts[-1]) < 600,
+              "(rc4) its pts run on the frames' clock: each bundle 20 ms a packet after the last (within "
+              "%.1f ms), the newest within 0.6 s of the newest frame's" % jit)
+        if have_dec and snd:
+            raw = os.path.join(tmp, "snd.pk")
+            with open(raw, "wb") as f:
+                for x in snd:
+                    for pk in x[5]:
+                        f.write(bytes([len(pk) & 255, len(pk) >> 8]) + pk)
+            r = subprocess.run([dec, "raw", raw, raw + ".s16", "312"], capture_output=True, text=True)
+            fq, rms = tone(open(raw + ".s16", "rb").read()) if r.returncode == 0 else (0, 0)
+            ref = subprocess.run(["ffmpeg", "-v", "error", "-i", clipa, "-f", "s16le", "-ac", "2", "-ar", "48000",
+                                  "-"], capture_output=True).stdout    # the file's own sound, its level
+            want = tone(ref)[1]
+            check(r.returncode == 0 and fq == 440 and abs(rms - want) < 0.25 * want,
+                  "(rc4) decoded as a panel decodes it, it is the file's tone: %d Hz, RMS %.0f (the file's "
+                  "%.0f) - %s" % (fq, rms, want, r.stdout.strip() or r.stderr.strip()[-80:]))
+        else:
+            check(False, "(rc4) the panels' decoder built here (cc, components/opus)")
+        check(0.30 <= dl <= 0.60 and "delayed" in sn_,
+              "(rc4) here, the sound is delayed to meet the panels': %.0f ms (the panel says due +400 ms) - %r"
+              % (dl * 1000, sn_[:90]))
+        # 'on the panels' off: no more bundles
+        with fp.lock:
+            fp.sound.clear()
+        pg.evaluate("document.getElementById('sp').checked=false;document.getElementById('sp').dispatchEvent(new Event('change'))")
+        pg.click("#go")
+        time.sleep(2.0)
+        nf = fp.stats()["frames"]
+        pg.click("#go")
+        time.sleep(0.3)
+        with fp.lock:
+            ns = len(fp.sound)
+        check(ns == 0 and nf > n0, "(rc4) 'on the panels' off: the frames go (%d), the sound does not (%d)" % (nf - n0, ns))
+        pg.evaluate("document.getElementById('sp').checked=true;document.getElementById('sp').dispatchEvent(new Event('change'))")
+        # a panel without the sound (an older firmware: 404) - the page turns it off and says why
+        fp.no_sound = True
+        pg.click("#go")
+        time.sleep(1.5)
+        off = pg.evaluate("document.getElementById('sp').checked")
+        why = txt(pg, "#sn")
+        pg.click("#go")
+        time.sleep(0.3)
+        fp.no_sound = False
+        check(not off and "firmware takes no sound" in why,
+              "(rc4) a panel without /stream/audio (404): the page stops the sound and says why (%r)" % why[:80])
         check(not errs, "no page errors (%s)" % errs[:2])
         # ---- 3: only its own page may push frames through it (review #14):
         # another site's page (Origin) or a rebound DNS name (Host) gets 403

@@ -96,6 +96,17 @@ void      whm_sync_live_give(int slot, uint32_t seq, uint8_t enc, uint16_t w,
 void      whm_sync_live_drop(int slot);
 void      whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
                              uint32_t *txfail);
+/* (0.76.0-rc4) the lane's SOUND to the other panels: one bundle (npk Opus
+   packets, whm_la_bundle_ok-checked) from httpd, cut into type-20
+   datagrams of whole packets, each with its first packet's sample index
+   and due, sealed, queued for the live sender (which sends them before
+   and between a frame's fragments) - or sent here with no sender task.
+   Returns the datagrams queued, -1 when the queue was full (dropped). */
+int       whm_sync_live_audio_put(uint32_t sid, int64_t idx, int64_t due,
+                                  uint16_t skip, const uint8_t *b, int len,
+                                  int npk);
+void      whm_sync_t20_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
+                             uint32_t *txfail, uint32_t *qdrop);
 
 /* ---- the unicast peer table (0.74.1; trust 0.74.2) --------------------
    Each peer's IPv4 is learned from the source address of its type-1

@@ -435,7 +435,8 @@ static void ingest_print(void)
         k = e ? e + 1 : NULL;
     }
 }
-typedef struct { int posted, ok; double taken_fps; double cov[HV_UNITS]; bool clean; } e2e_res_t;
+typedef struct { int posted, ok; double taken_fps; double cov[HV_UNITS]; bool clean;
+                 uint32_t stalls; } e2e_res_t;   /* (rc4) replies the reply stall held */
 /* cast movie m from One at fps; judge: the verdicts (every frame accepted,
    drawn on its due line everywhere, the coverage loss allows), else only
    the numbers, in r */
@@ -452,8 +453,10 @@ static void e2e_movie(int n, int dtim, double lb, double lu, double fps, int uni
            (big + HV_LIVE_FRAG_PAY - 1) / HV_LIVE_FRAG_PAY,
            g_net.air_us ? ", the bench's air" : "");
     int64_t t0 = g_now;
+    uint32_t st0 = g_delack_n;
     cast_t *c = cast_start(0, m, fps, 0, m->n, 0);
     cast_wait(c);
+    uint32_t stalls = g_delack_n - st0;
     int64_t t_last = g_now;
     sim_run_for(HV_LIVE_DUE_MS * 1000LL + 500000);
     live_rep_t r;
@@ -467,8 +470,12 @@ static void e2e_movie(int n, int dtim, double lb, double lu, double fps, int uni
 #if HV_LVL
     ingest_print();
 #endif
+    if (stalls)                       /* (rc4) sim.c's reply stall */
+        printf("    REPLY STALL: %u of the cast's replies waited %.0f ms for the client's "
+               "delayed ACK (no TCP_NODELAY on its socket)\n", stalls, g_delack_us / 1000.0);
     if (res) {
         memset(res, 0, sizeof(*res));
+        res->stalls = stalls;
         res->posted = r.posted;
         res->ok = c->ok;
         res->taken_fps = c->t_end > t0 ? c->ok / ((c->t_end - t0) / 1e6) : 0;
@@ -592,7 +599,381 @@ static void s_bench_air(void)
               "its line (Two %.0f%%, Three %.0f%%)", k_rows[k].what, b->taken_fps,
               k_rows[k].fps_min, 100 * b->cov[1], 100 * b->cov[2]);
     }
+    /* (rc4) the RLE row: what it takes (~2 fps) reaches the other panels in
+       time - rc4's TCP_NODELAY took away the reply stall that had let the
+       Wi-Fi queue's tail drain before the next frame's fan-out: 95% -> 16%
+       until http_svc.c's rle_air_tail */
+    if (nrow == 3)
+        CHECK(res[0].cov[1] >= 0.9 && res[0].cov[2] >= 0.9, "RLE (lossless): the frames taken "
+              "reach the other panels in time (Two %.0f%%, Three %.0f%%; needs 90%%)",
+              100 * res[0].cov[1], 100 * res[0].cov[2]);
 }
+
+#if HV_LVL
+/* (rc4) THE REPLY STALL (http_svc.c's stream_nodelay): esp_http_server
+   writes a reply in pieces, and without TCP_NODELAY Nagle holds the tail
+   for the client's delayed ACK (sim.c: 40 ms, Linux's floor) - the owner's
+   rc3 bench cast ~6 fps at any frame size. Small JPEG frames at the 30 fps
+   ceiling, two panels, a plain LAN: every frame taken, none of the replies
+   held. rc3's tree: 15 fps taken, every reply held */
+static void s_reply_stall(void)
+{
+    movie_t m;
+    movie_make_scene(&m, 128, 60, 7000, 1, 90);
+    e2e_res_t r;
+    e2e_movie(2, 0, 0, 0, 30, 1, &m, false, &r);
+    printf("  30 fps asked: %.1f fps taken, %u of %d replies held by the stall\n", r.taken_fps,
+           r.stalls, r.ok);
+    CHECK(r.stalls == 0, "no reply waited for the client's delayed ACK (%u did)", r.stalls);
+    CHECK(r.taken_fps >= 29.0 && r.cov[0] >= 1.0 && r.cov[1] >= 1.0 && r.clean,
+          "30 fps asked, %.1f taken (needs 29), every frame on both panels on its line "
+          "(One %.0f%%, Two %.0f%%)", r.taken_fps, 100 * r.cov[0], 100 * r.cov[1]);
+}
+#endif
+
+#if HV_SND
+/* ====================================== (rc4) THE LIVE LANE'S SOUND
+   POST /stream/audio on the ingest, the type-20 fan-out, the door, the
+   gate - each panel's player is a stub that records what it was handed
+   (stubs.c; the player itself: tools/modea/run_live_harness.sh). */
+/* a bundle of npk packets framed as Opus - TOC 0xFC: CELT, 20 ms, stereo,
+   one frame - len bytes each, the bytes from its index */
+static int snd_bundle(uint8_t *b, int64_t idx, int npk, int len)
+{
+    int off = 0;
+    for (int k = 0; k < npk; k++) {
+        b[off] = (uint8_t)len; b[off + 1] = (uint8_t)(len >> 8);
+        b[off + 2] = 0xFC;
+        for (int i = 1; i < len; i++) b[off + 2 + i] = (uint8_t)((idx / 960 + k) * 31 + i * 7);
+        off += 2 + len;
+    }
+    return off;
+}
+static int snd_post(int u, uint32_t ip, uint32_t sid, int64_t s0, int64_t pts_us, int npk,
+                    const uint8_t *b, int len, char *resp, size_t rn)
+{
+    char uri[160];
+    snprintf(uri, sizeof(uri), "/stream/audio?sid=%u&s=%lld&pts=%lld&n=%d&skip=312", sid,
+             (long long)s0, (long long)pts_us, npk);
+    return sim_http(u, METHOD_POST, uri, b, (size_t)len, ip, resp, rn);
+}
+/* the page's sound: bundle j (5 packets, 100 ms) carries pts j * 100 ms on
+   the cast's clock (t0: its first frame's post), and goes 20 ms after its
+   last sample (the encoder) */
+typedef struct {
+    int unit; uint32_t ip, sid; int nb, plen; cast_t *c; int64_t t0;
+    int ok, late, codes[600]; char last[200]; bool done;
+} lasnd_t;
+static void la_snd_task(void *arg)
+{
+    lasnd_t *a = arg;
+    while (a->c && !a->c->post_t[0]) sim_sleep(1000);
+    a->t0 = a->c ? a->c->post_t[0] : g_now;
+    static uint8_t b[5 * 1300];
+    for (int j = 0; j < a->nb; j++) {
+        int64_t at = a->t0 + (int64_t)(j + 1) * 100000 + 20000;
+        if (at > g_now) sim_sleep(at - g_now);
+        int n = snd_bundle(b, (int64_t)j * 4800, 5, a->plen);
+        char r[220];
+        int st = snd_post(a->unit, a->ip, a->sid, (int64_t)j * 4800, (int64_t)j * 100000, 5, b, n,
+                          r, sizeof(r));
+        if (st >= 0 && st < 600) a->codes[st]++;
+        if (st == 200) a->ok++;
+        else { if (strstr(r, "late")) a->late++; snprintf(a->last, sizeof(a->last), "%d %s", st, r); }
+    }
+    a->done = true;
+}
+static lasnd_t *g_wait_lasnd;
+static bool la_snd_done(void) { return g_wait_lasnd->done; }
+/* the sound's due for input time pts_us, from what panel u was handed: the
+   packet holding it, plus the samples into it */
+static bool la_due_at(int u, int64_t pts_us, int64_t *due)
+{
+    int64_t idx = pts_us * 48 / 1000;
+    for (int i = 0; i < g_nla[u]; i++) {
+        la_rec_t *r = &g_la[u][i];
+        if (r->gate == 0 && idx >= r->idx && idx < r->idx + 960) {
+            *due = r->due + (idx - r->idx) * 1000000LL / 48000;
+            return true;
+        }
+    }
+    return false;
+}
+/* a cast of frames with the sound beside it, on air_us (0: plain LAN) */
+static void snd_cast(int enc, int64_t air_us, int fps, int secs, const char *what, int judge)
+{
+    g_net.air_us = air_us;
+    g_net.dtim = 1;
+    boot(3);
+    sim_la_clear();
+    movie_t m;
+    if (enc) movie_make_scene(&m, 192, fps * secs, 7000, 1, 90);
+    else movie_make(&m, 192, fps * secs, 7000, cx_heavy);
+    uint32_t tx0[3], rx0[3], d0[3], f0[3], q0[3];
+    for (int u = 0; u < 3; u++) U[u].hv_sync_t20(&rx0[u], &d0[u], &tx0[u], &f0[u], &q0[u]);
+    int64_t tc0 = g_now;
+    cast_t *c = cast_start(0, &m, fps, 0, m.n, 0);
+    lasnd_t *a = calloc(1, sizeof(*a));
+    a->unit = 0; a->ip = c->client_ip; a->sid = 0xC0FFEE; a->nb = secs * 10 - 1; a->plen = 320;
+    a->c = c;
+    sim_spawn("sound", la_snd_task, a);
+    cast_wait(c);
+    g_wait_lasnd = a;
+    sim_run_until(la_snd_done, 60000000LL);
+    sim_run_for(HV_LIVE_DUE_MS * 1000LL + 400000);
+    int npk = a->ok * 5;
+    printf("  --- %s: %d frames %s at %d fps, %d bundles of sound (5 x 20 ms, %d B packets)\n", what,
+           c->ok, enc ? "JPEG q90" : "RLE", fps, a->nb, a->plen);
+    printf("    the sound: %d taken, %d refused late (last refusal: %s)\n", a->ok, a->late,
+           a->ok == a->nb ? "-" : a->last);
+    int got[3] = { 0, 0, 0 }, same = 0, nsame = 0;
+    int64_t lead_min[3] = { INT64_MAX, INT64_MAX, INT64_MAX }, hop_max = 0;
+    for (int u = 0; u < 3; u++)
+        for (int i = 0; i < g_nla[u]; i++) {
+            la_rec_t *r = &g_la[u][i];
+            if (r->gate || r->sid != a->sid) continue;
+            got[u]++;
+            int64_t lead = r->due - sim_tsf(u) + (g_now - r->t);   /* due - arrival (TSF ~ sim) */
+            if (lead < lead_min[u]) lead_min[u] = lead;
+            if (u) {                                  /* the same packet on One */
+                for (int k = 0; k < g_nla[0]; k++) {
+                    la_rec_t *o = &g_la[0][k];
+                    if (o->idx != r->idx || o->sid != r->sid) continue;
+                    nsame++;
+                    same += o->due == r->due && o->h == r->h;
+                    if (r->t - o->t > hop_max) hop_max = r->t - o->t;
+                    break;
+                }
+            }
+        }
+    uint32_t tx1 = 0, rx1[3], d1[3], f1, q1 = 0, txu, qu;
+    for (int u = 0; u < 3; u++) {
+        U[u].hv_sync_t20(&rx1[u], &d1[u], &txu, &f1, &qu);
+        if (!u) { tx1 = txu; q1 = qu; }
+    }
+    printf("    handed to the players: One %d, Two %d, Three %d packets; the same bytes and due as "
+           "One's: %d of %d; One -> the others: at most %.1f ms\n", got[0], got[1], got[2], same,
+           nsame, hop_max / 1000.0);
+    printf("    due - arrival, the least: One %.0f ms, Two %.0f ms, Three %.0f ms; type-20 on the "
+           "wire: %u sent, %u door drops (Two %u, Three %u), %u not queued\n",
+           lead_min[0] / 1000.0, lead_min[1] / 1000.0, lead_min[2] / 1000.0, tx1 - tx0[0],
+           (d1[1] - d0[1]) + (d1[2] - d0[2]), d1[1] - d0[1], d1[2] - d0[2], q1 - q0[0]);
+    /* the frames and the sound on one clock: the frame with pts P and the
+       sound's sample at P are due at one instant */
+    int nav = 0, avok = 0;
+    int64_t avw = 0;
+    for (int k = 0; k < c->n; k++) {
+        if (c->code[k] != 200 || !c->seq[k]) continue;
+        int64_t fd = 0;
+        for (int i = 0; i < g_nt15; i++) if (g_t15[i].seq == c->seq[k]) { fd = g_t15[i].due; break; }
+        int64_t ad;
+        uint32_t pts = (uint32_t)(k * 1000.0 / fps);
+        if (!fd || !la_due_at(1, (int64_t)pts * 1000, &ad)) continue;
+        nav++;
+        int64_t d = ad > fd ? ad - fd : fd - ad;
+        if (d > avw) avw = d;
+        avok += d <= 1;
+    }
+    printf("    a frame and the sound of its instant: %d of %d due together (the widest gap %lld us)\n",
+           avok, nav, (long long)avw);
+    live_rep_t lr;
+    live_check(c, tc0, g_now, &lr);
+    live_print("the frames, with the sound beside them", &lr);
+    double fps_taken = c->t_end > tc0 ? c->ok / ((c->t_end - tc0) / 1e6) : 0;
+    if (!judge) return;
+    CHECK(a->ok == a->nb && a->late == 0, "%s: every bundle of sound taken (%d of %d)", what, a->ok, a->nb);
+    CHECK(fps_taken >= fps - 0.5 && live_clean(&lr) && lr.shown[1] == lr.posted &&
+          lr.shown[2] == lr.posted, "%s: the frames unharmed - %.1f fps taken of %d, every one on "
+          "every panel on its line (%d, %d of %d)", what, fps_taken, fps, lr.shown[1], lr.shown[2],
+          lr.posted);
+    CHECK(got[0] == npk && got[1] == npk && got[2] == npk && same == nsame && nsame == 2 * npk,
+          "%s: every packet handed to every panel's player, the same bytes and due everywhere",
+          what);
+    CHECK(lead_min[1] >= 150000 && lead_min[2] >= 150000 && hop_max <= 50000,
+          "%s: the sound reaches the other panels at least 150 ms before it is due, at most 50 ms "
+          "after One has it (%.0f / %.0f ms ahead; %.1f ms)", what, lead_min[1] / 1000.0,
+          lead_min[2] / 1000.0, hop_max / 1000.0);
+    CHECK(nav > c->ok / 2 && avok == nav, "%s: a frame and the sound of its instant due at one "
+          "instant (%d of %d)", what, avok, nav);
+    CHECK(d1[1] == d0[1] && d1[2] == d0[2], "%s: no type-20 refused at a door", what);
+}
+static void s_sound(void) { snd_cast(1, 0, 15, 6, "JPEG frames + sound, plain LAN", 1); }
+static void s_sound_air(void)
+{
+    snd_cast(1, HV_BENCH_AIR_US, 15, 6, "JPEG frames + sound, the bench's air", 1);
+}
+/* the refusals at the ingest, the door and the gate */
+static void s_sound_refuse(void)
+{
+    boot(3);
+    sim_run_for(6000000);
+    sim_la_clear();
+    const uint32_t ip = htonl(0xC0A80132u), ip2 = htonl(0xC0A80144u);
+    static uint8_t b[12 * 1300];
+    char r[240];
+    int n = snd_bundle(b, 0, 5, 300);
+    /* sound alone anchors the lane */
+    int st = snd_post(0, ip, 7, 0, 0, 5, b, n, r, sizeof(r));
+    CHECK(st == 200 && strstr(r, "ok sound 5 packets, due +4"), "sound alone: taken, due ~400 ms "
+          "out ('%s')", r);
+    sim_run_for(100000);
+    n = snd_bundle(b, 4800, 5, 300);
+    st = snd_post(0, ip, 7, 4800, 100000, 5, b, n, r, sizeof(r));
+    CHECK(st == 200, "...the next bundle too ('%s')", r);
+    struct { const char *what, *q; int npk, len, auth, want; } c[] = {
+        { "no token",                    "sid=7&s=9600&pts=200000&n=5&skip=312", 5, 300, 0, 401 },
+        { "sid missing",                 "s=9600&pts=200000&n=5&skip=312",       5, 300, 1, 400 },
+        { "s missing",                   "sid=7&pts=200000&n=5&skip=312",        5, 300, 1, 400 },
+        { "pts missing",                 "sid=7&s=9600&n=5&skip=312",            5, 300, 1, 400 },
+        { "n 0",                         "sid=7&s=9600&pts=200000&n=0",          5, 300, 1, 400 },
+        { "n 11",                        "sid=7&s=9600&pts=200000&n=11",        11, 100, 1, 400 },
+        { "skip 2001",                   "sid=7&s=9600&pts=200000&n=5&skip=2001", 5, 300, 1, 400 },
+        { "n says 4, the body holds 5",  "sid=7&s=9600&pts=200000&n=4&skip=312", 5, 300, 1, 400 },
+        { "over the size bound",         "sid=7&s=9600&pts=200000&n=10&skip=312", 10, 1290, 1, 413 },
+    };
+    for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        int bn = snd_bundle(b, 9600, c[k].npk, c[k].len);
+        char uri[200];
+        snprintf(uri, sizeof(uri), "/stream/audio?%s", c[k].q);
+        sim_http_auth(c[k].auth ? "auto" : "");
+        st = sim_http(0, METHOD_POST, uri, b, (size_t)bn, ip, r, sizeof(r));
+        sim_http_auth("auto");
+        CHECK(st == c[k].want, "%-28s -> %d (want %d): '%.70s'", c[k].what, st, c[k].want, r);
+    }
+    /* a 10 ms packet in the bundle: not the lane's */
+    n = snd_bundle(b, 9600, 5, 300);
+    b[2 + 302 * 2] = (uint8_t)((30 << 3) | 4);       /* packet 3: CELT 10 ms */
+    st = snd_post(0, ip, 7, 9600, 200000, 5, b, n, r, sizeof(r));
+    CHECK(st == 400 && strstr(r, "20 ms"), "a 10 ms packet in the bundle -> 400 ('%.60s')", r);
+    /* another client while this one casts */
+    n = snd_bundle(b, 9600, 5, 300);
+    st = snd_post(0, ip2, 9, 9600, 200000, 5, b, n, r, sizeof(r));
+    CHECK(st == 409 && strstr(r, "another client"), "another client meanwhile -> 409 ('%.60s')", r);
+    /* the sound's pts 1.9 s past its last (100 ms): a jump - re-anchored */
+    n = snd_bundle(b, 96000, 5, 300);
+    st = snd_post(0, ip, 7, 96000, 2000000, 5, b, n, r, sizeof(r));
+    CHECK(st == 200 && strstr(r, "due +4"), "a pts 1.9 s ahead re-anchors (a jump), taken, due "
+          "~400 ms out ('%.60s')", r);
+    /* LATE: a frame anchors a fresh lane at pts 1000 ms; while frames come
+       the sound is not held to the window, so a first bundle captured
+       350 ms before that frame is due ~50 ms out - under the 60 ms floor,
+       it would be concealed everywhere: 503 */
+    sim_run_for((HV_LIVE_IDLE_MS + 500) * 1000LL);
+    {
+        movie_t mf;
+        movie_make(&mf, 192, 2, 7300, cx_light);
+        char fu[96];
+        snprintf(fu, sizeof(fu), "/stream/frame?w=192&h=64&pts=1000");
+        st = sim_http(0, METHOD_POST, fu, mf.rle[0], mf.len[0], ip, r, sizeof(r));
+        CHECK(st == 200, "a frame at pts 1000 ms anchors the lane ('%.50s')", r);
+        n = snd_bundle(b, 0, 5, 300);
+        st = snd_post(0, ip, 0x1A7E, 0, 650000, 5, b, n, r, sizeof(r));
+        CHECK(st == 503 && strstr(r, "late") && strstr(r, "under 60 ms"),
+              "sound due under 60 ms out (captured 350 ms before the frame) -> 503 late ('%.80s')", r);
+        n = snd_bundle(b, 4800, 5, 300);
+        st = snd_post(0, ip, 0x1A7E, 4800, 1000000, 5, b, n, r, sizeof(r));
+        CHECK(st == 200 && strstr(r, "due +3"), "...the bundle of the frame's own instant: due with "
+              "it, ~390 ms out ('%.60s')", r);
+    }
+    /* the door on Two: sealed and not, every shape */
+    sim_run_for((HV_LIVE_IDLE_MS + 500) * 1000LL);
+    uint32_t evil = htonl(0xC0A80163u);
+    struct { const char *what; int lver, npk, plen_d, cut, seal, badpkt; } d[] = {
+        { "unsealed (keyed: refused)",          1, 3, 0, 0, 0, 0 },
+        { "layout 2",                           2, 3, 0, 0, 1, 0 },
+        { "npk 0",                              1, 0, 0, 0, 1, 0 },
+        { "npk 11",                             1, 11, 0, 0, 1, 0 },
+        { "plen says 4 B more than it carries", 1, 3, 4, 0, 1, 0 },
+        { "3 B cut off the end",                1, 3, 0, 3, 1, 0 },
+        { "a 10 ms packet inside",              1, 3, 0, 0, 1, 1 },
+        { "bad seal tag",                       1, 3, 0, 0, 2, 0 },
+    };
+    for (unsigned k = 0; k < sizeof(d) / sizeof(d[0]); k++) {
+        uint8_t g[1600];
+        memset(g, 0, 48);
+        memcpy(g, "WHML", 4); g[4] = 2; g[5] = 20; g[6] = (uint8_t)d[k].lver; g[7] = (uint8_t)d[k].npk;
+        strncpy((char *)g + 8, "Mallory", 16);
+        uint32_t sid = 0xBAD; uint16_t skip = 312;
+        int pn = snd_bundle(g + 48, 0, d[k].npk > 0 && d[k].npk <= 3 ? d[k].npk : 3, 200);
+        if (d[k].badpkt) g[48 + 2] = (uint8_t)((30 << 3) | 4);
+        uint16_t plen = (uint16_t)(pn + d[k].plen_d);
+        int64_t idx = 0, due = sim_tsf(1) + 300000;
+        memcpy(g + 24, &sid, 4); memcpy(g + 28, &skip, 2); memcpy(g + 30, &plen, 2);
+        memcpy(g + 32, &idx, 8); memcpy(g + 40, &due, 8);
+        int nn = 48 + pn;
+        if (d[k].seal == 1) nn = U[0].hv_sync_seal(g, nn);
+        if (d[k].seal == 2) { memset(g + nn, 0xA5, 16); nn += 16; }
+        nn -= d[k].cut;
+        uint32_t rx0, d0, t0, f0, q0, rx1, d1;
+        U[1].hv_sync_t20(&rx0, &d0, &t0, &f0, &q0);
+        int la0 = g_nla[1];
+        sim_inject(1, evil, g, nn);
+        sim_run_for(50000);
+        U[1].hv_sync_t20(&rx1, &d1, &t0, &f0, &q0);
+        CHECK(d1 == d0 + 1 && rx1 == rx0 && g_nla[1] == la0, "type-20 %-34s refused at the door", d[k].what);
+    }
+    /* control: the same sealed and whole is handed to Two's player */
+    {
+        uint8_t g[1600];
+        memset(g, 0, 48);
+        memcpy(g, "WHML", 4); g[4] = 2; g[5] = 20; g[6] = 1; g[7] = 3;
+        strncpy((char *)g + 8, "Mallory", 16);
+        uint32_t sid = 0xBAD; uint16_t skip = 312;
+        int pn = snd_bundle(g + 48, 0, 3, 200);
+        uint16_t plen = (uint16_t)pn;
+        int64_t idx = 0, due = sim_tsf(1) + 300000;
+        memcpy(g + 24, &sid, 4); memcpy(g + 28, &skip, 2); memcpy(g + 30, &plen, 2);
+        memcpy(g + 32, &idx, 8); memcpy(g + 40, &due, 8);
+        int nn = U[0].hv_sync_seal(g, 48 + pn);
+        int la0 = g_nla[1];
+        sim_inject(1, evil, g, nn);
+        sim_run_for(50000);
+        CHECK(g_nla[1] == la0 + 3 && g_la[1][la0].gate == 0,
+              "control: the same, sealed and whole, is handed to Two's player (the lane idle: taken)");
+    }
+    /* the gate: One casts; a sealed bundle from another sender (higher
+       name) is refused on Two; 'media stop' on Two refuses One's too */
+    movie_t m;
+    movie_make_scene(&m, 192, 45, 7100, 1, 90);
+    cast_t *cc = cast_start(0, &m, 15, 0, m.n, 0);
+    lasnd_t *a = calloc(1, sizeof(*a));
+    a->unit = 0; a->ip = cc->client_ip; a->sid = 0x51; a->nb = 25; a->plen = 300; a->c = cc;
+    sim_spawn("sound", la_snd_task, a);
+    sim_run_for(1000000);
+    {
+        uint8_t g[1600];
+        memset(g, 0, 48);
+        memcpy(g, "WHML", 4); g[4] = 2; g[5] = 20; g[6] = 1; g[7] = 3;
+        strncpy((char *)g + 8, "Zed", 16);
+        uint32_t sid = 0x2ED; uint16_t skip = 312;
+        int pn = snd_bundle(g + 48, 0, 3, 200);
+        uint16_t plen = (uint16_t)pn;
+        int64_t idx = 0, due = sim_tsf(1) + 300000;
+        memcpy(g + 24, &sid, 4); memcpy(g + 28, &skip, 2); memcpy(g + 30, &plen, 2);
+        memcpy(g + 32, &idx, 8); memcpy(g + 40, &due, 8);
+        int nn = U[0].hv_sync_seal(g, 48 + pn);
+        int la0 = g_nla[1];
+        sim_inject(1, evil, g, nn);
+        sim_run_for(50000);
+        int zed = 0, zgate = 99;
+        for (int i = la0; i < g_nla[1]; i++)
+            if (!strcmp(g_la[1][i].from, "Zed")) { zed++; zgate = g_la[1][i].gate; }
+        CHECK(zed == 3 && zgate == HV_LV_E_SENDER,
+              "while One casts, another sender's sound is refused on Two by the lane's rule "
+              "(%d packets, gate %d)", zed, zgate);
+    }
+    sim_console(1, "media stop");
+    int la1 = g_nla[1];
+    sim_run_for(800000);
+    int muted = 0, taken = 0;
+    for (int i = la1; i < g_nla[1]; i++) { muted += g_la[1][i].gate == HV_LV_E_MUTED; taken += g_la[1][i].gate == 0; }
+    CHECK(muted > 0 && taken == 0, "'media stop' on Two: One's sound refused there too (%d muted, %d taken)",
+          muted, taken);
+    cast_wait(cc);
+    g_wait_lasnd = a;
+    sim_run_until(la_snd_done, 30000000LL);
+}
+#endif
 
 /* ================================================ fps sweep (the ring) */
 static void s_fps(void)
@@ -3869,6 +4250,14 @@ static const scen_t k_scen[] = {
     { "e2e-jpeg-3",  "e2e", s_e2e_jpeg,   "(rc3) JPEG q90 frames, 3 panels, DTIM, 30 fps: every frame, every panel, on its line" },
 #endif
     { "bench-air",   "e2e", s_bench_air,  "(rc3) the owner's 2 fps: RLE vs JPEG q90 at 15 fps on the bench's measured air" },
+#if HV_LVL
+    { "reply-stall", "e2e", s_reply_stall, "(rc4) 30 fps of small JPEG frames: no reply waits for the client's delayed ACK" },
+#endif
+#if HV_SND
+    { "sound",       "e2e", s_sound,      "(rc4) frames + sound: every packet to every panel, due with its frame" },
+    { "sound-air",   "e2e", s_sound_air,  "(rc4) the same on the bench's measured air" },
+    { "sound-refuse","e2e", s_sound_refuse, "(rc4) the sound's refusals: the ingest, the type-20 door, the lane's gate" },
+#endif
     { "fps-sweep",   "e2e", s_fps,        "5..60 fps through the ring (#7, #8)" },
     { "restart",     "e2e", s_restart,    "re-anchor: pts back, idle, +10 s jump, hostile pts (#6, H3)" },
     { "takeover",    "e2e", s_takeover,   "one sender per lane, one client per ingest (#10)" },

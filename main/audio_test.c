@@ -37,7 +37,12 @@ static const char *TAG = "whm_audio";
 
 static i2s_chan_handle_t s_tx = NULL;
 static uint32_t s_dma_frames = 240;       /* IDF default, until i2s_up */
+static uint32_t s_dma_descs = 6;          /* (rc4) likewise */
 uint32_t whm_audio_dma_frames(void) { return s_dma_frames; }
+/* (0.76.0-rc4) the DMA ring, in frames: what a whole-descriptor write
+   leaves queued ahead of the DAC when it returns (MODE L's absolute
+   error, mp3_player.c) */
+uint32_t whm_audio_ring_frames(void) { return s_dma_frames * s_dma_descs; }
 static i2s_chan_handle_t s_rx = NULL;
 static const audio_codec_data_if_t *s_i2s_data = NULL;
 static esp_codec_dev_handle_t s_spk = NULL;
@@ -51,6 +56,7 @@ static esp_err_t i2s_up(void)
     chan_cfg.auto_clear = true;
     s_dma_frames = chan_cfg.dma_frame_num;   /* Mode A writes whole
                                                 descriptors (mp3_player) */
+    s_dma_descs = chan_cfg.dma_desc_num;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, &s_rx), TAG, "i2s chan");
 
     i2s_std_config_t std_cfg = {

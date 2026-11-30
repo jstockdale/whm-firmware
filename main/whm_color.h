@@ -18,7 +18,7 @@
  * same pixels on every line and every panel (no flicker, no drift). It
  * works on the RGB888 the panel then draws through the driver as before,
  * so a simulation that sees the RGB888 sees exactly this.
- * Pure C, a 4 KB table built once. */
+ * Pure C, a 4 KB table built once (in PSRAM on the panel, rc4). */
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

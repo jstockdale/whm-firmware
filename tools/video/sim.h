@@ -57,6 +57,7 @@
     X(void, hv_sync_strict, (int)) \
     X(void, hv_sync_t15, (uint32_t *, uint32_t *, uint32_t *, uint32_t *)) \
     X(int, hv_sync_seal, (uint8_t *, int)) \
+    X(void, hv_sync_t20, (uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *)) \
     X(void, hv_sync_ann_tag, (const uint8_t *, int, uint32_t, uint8_t *)) \
     X(uint32_t, hv_sync_lead_eff, (char *, int)) \
     X(int, hv_ui_mode, (void)) \
@@ -144,6 +145,12 @@ int  sim_console(int u, const char *line);      /* runs it, returns rc */
 int  sim_http(int u, int method, const char *uri, const uint8_t *body,
               size_t len, uint32_t client_ip, char *resp, size_t rn);
 void sim_http_auth(const char *a);   /* "auto" (default), "" none, or literal */
+/* (rc4) THE REPLY STALL: a reply is written in pieces (esp_http_server);
+   on a socket the panel left without TCP_NODELAY, Nagle holds all but the
+   first until the client's delayed ACK - the client has its answer this
+   much later (default 40000: Linux's floor; 0 = not modelled) */
+extern int64_t g_delack_us;
+extern uint32_t g_delack_n;          /* replies that waited for it */
 /* rc6: GET /fw-style - X-WHM-FW-Want sent, the binary body and the answer's
    X-WHM-FW-Len / Retry-After kept, with the sim times it took */
 typedef struct {
@@ -201,4 +208,13 @@ typedef struct { uint32_t seq; int64_t due; uint16_t w, h; uint32_t total; } t15
 extern t15_t *g_t15;
 extern int g_nt15;
 
+/* (rc4) the sound each panel was handed to play (whm_la_rx, the stub of
+   mp3_player.c's MODE L), one record per packet: who it came from, the
+   stream, its sample index and due, the gate's verdict there (0 taken, or
+   the WHM_LV_E_* refusing it), when it arrived, and a hash of its bytes */
+typedef struct { char from[17]; uint32_t sid; int64_t idx, due, t; uint16_t skip;
+                 int gate; uint64_t h; } la_rec_t;
+extern la_rec_t *g_la[HV_UNITS];
+extern int g_nla[HV_UNITS];
+void sim_la_clear(void);
 int  scen_main(int argc, char **argv);

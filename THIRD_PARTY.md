@@ -30,6 +30,7 @@ obligation either way is notice preservation.
 | Component | Upstream | License (SPDX) | GPLv3 now | BSD-3 later |
 |---|---|---|---|---|
 | `components/esp-hub75` (0.3.6, patched: `WHM-PATCH.md`) | github.com/esphome-libs/esp-hub75 - HUB75 LCD_CAM/GDMA panel driver | `MIT` | yes | yes (keep notice) |
+| `components/opus` (libopus 1.5.2, the decoder only, unmodified: `WHM-VENDOR.md`; 0.76.0-rc4) | gitlab.xiph.org/xiph/opus (tag v1.5.2) - the live lane's sound | `BSD-3-Clause` (`COPYING`; the IETF patent licences: `LICENSE_PLEASE_READ.txt`) | yes | yes (keep notice) |
 
 ## Managed components (linked)
 

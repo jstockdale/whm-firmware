@@ -44,6 +44,15 @@ void hv_sync_t15(uint32_t *rx, uint32_t *door, uint32_t *tx, uint32_t *fail)
     *rx = *door = *tx = *fail = 0;      /* a pre-0.74.1 tree counts none */
 #endif
 }
+/* (rc4) the sound's type-20 counters */
+void hv_sync_t20(uint32_t *rx, uint32_t *door, uint32_t *tx, uint32_t *fail, uint32_t *qdrop)
+{
+#if HV_SND
+    *rx = s_t20_rx; *door = s_t20_door; *tx = s_t20_tx; *fail = s_t20_txfail; *qdrop = s_t20_qdrop;
+#else
+    *rx = *door = *tx = *fail = *qdrop = 0;
+#endif
+}
 /* a datagram sealed with this panel's fleet key (the forger's view of a
    keyed member) */
 int hv_sync_seal(uint8_t *buf, int len) { return seal_tx(buf, len); }

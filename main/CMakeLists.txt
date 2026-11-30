@@ -23,6 +23,7 @@ idf_component_register(
         "whm_defer.c"
         "fire_core.c" "fire.c"   # (0.76.0) Naomi Most's fireplace
         "whm_jpeg.c" "whm_color.c"   # (0.76.0-rc3) video: JPEG frames, colour
+        "whm_la_pkt.c"               # (0.76.0-rc4) the live sound's packet check
     INCLUDE_DIRS "."    PRIV_REQUIRES
         bt whlink
         spi_flash esp_wifi esp_netif esp_event nvs_flash esp_timer
@@ -30,6 +31,7 @@ idf_component_register(
         driver sdmmc fatfs vfs esp_hw_support esp_system mdns
         esp_adc esp_psram console esp_codec_dev json mbedtls lwip
  whssh whpad
+        opus                         # (0.76.0-rc4) libopus, the decoder (components/opus)
         esp-hub75 )   # the HUB75 driver, vendored since 0.74.2-rc5
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE WHM_VERSION_STR="${PROJECT_VER}")
