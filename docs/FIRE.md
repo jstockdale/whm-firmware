@@ -3,8 +3,8 @@
 The fire is Naomi Most's fireplace ([github.com/nthmost/fireplace](https://github.com/nthmost/fireplace),
 MIT), ported to the panels. Her furnace turns a BitTorrent swarm into fire. The download is
 the flame and the coals, the peers feeding it are the heat, and the peers it feeds are smoke
-over the coals. Here every live torrent can have a fire of its own, one fire can span the whole strip,
-and the fleet can rotate through them. Every panel draws its part of the same fire, to the
+over the coals. Here every live torrent can have a fire of its own, one fire can span the
+whole strip, and the fleet can rotate through them. Every panel draws its part of the same fire, to the
 pixel, on the fleet clock.
 
 ![one fire across three panels](img/fire-live-one.png)
@@ -50,8 +50,9 @@ Her model, axis by axis (`furnace.js` `draw()`), one cell of her grid = one LED 
 | smoke | the peers it feeds | smoke puffs over the coals whenever peers download from it – during the download or after |
 | sparks, licks | – | sparks off the tips; rare blue, green and violet licks in the flame |
 
-`fire maxrate <MB/s>` sets the rate that reads as a full blaze (hers: 5). A link that runs
-at 40 MB/s saturates at 5. Set it near your link's usual best, for example `fire maxrate 40`.
+`fire maxrate <MB/s>` sets the rate that reads as a full blaze (hers: 5). On a link that
+reaches 40 MB/s, every download above 5 MB/s would be the same full blaze: set it near the
+link's usual best, for example `fire maxrate 40`.
 
 ## The modes
 
