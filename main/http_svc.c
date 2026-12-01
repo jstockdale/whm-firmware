@@ -1225,8 +1225,12 @@ static esp_err_t h_clock(httpd_req_t *req)
     if (t <= 0)
         return send_code(req, "503 Service Unavailable",
                          "no show clock (TSF) on this panel - is it on Wi-Fi?");
-    char b[48];
-    snprintf(b, sizeof(b), "tsf %lld\n", (long long)t);
+    /* (0.76.0-rc10) and what the sender may fill: the ring's slots (a
+       frame holds one from its arrival until the next is shown) and the
+       furthest ahead a due may be - whmcast sets its lead from them */
+    char b[96];
+    snprintf(b, sizeof(b), "tsf %lld\nslots %d\nahead %d\n", (long long)t,
+             WHM_LIVE_SLOTS, WHM_LIVE_AHEAD_MS);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, b);
 }

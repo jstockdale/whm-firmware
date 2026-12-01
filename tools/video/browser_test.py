@@ -857,6 +857,19 @@ try:
             print("    okq %s same %s dec %s stamped-said %s strip-said %s errs %s; st %r; out %r" % (
                 okq, same, dec, "stamped" in st5, "each panel its own strip" in st5,
                 errs5[:2], st5[:120], so5[-600:]))
+        # (0.76.0-rc10) the page's lead: 1000 ms by default (what the
+        # panels' ring holds at the page's 30 fps - rc9's 600 lost every
+        # frame behind the bench's 1.0-1.5 s holds); the frames reach every
+        # panel that far ahead
+        lv = sorted(int(q["_left"]) for f in (one, two, three) for q in fq[f.name] if "_left" in q)
+        lm = lv[len(lv) // 2] if lv else None
+        # (the proxy's own lines are lost with it - killed, its stdout still
+        # buffered - so the lead is judged where it lands, +-30 ms for the
+        # clock whmcast fits to the panels')
+        check(lm is not None and 970 <= lm <= 1030,
+              "(rc10) the page through --serve: its frames reach every panel 1000 ms ahead, the "
+              "frames setting the anchor (the median %s ms; rc9: 600, and ~220 more when the sound "
+              "came first; --lead 600 for a camera)" % lm)
         for f in (one, two, three):
             f.strip, f.clock = None, False
             f.close()

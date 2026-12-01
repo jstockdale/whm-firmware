@@ -103,6 +103,7 @@ static esp_err_t wh_task_start_(const char *name, void (*fn)(void *),
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include <wolfssl/wolfcrypt/memory.h>
+#include <wolfssl/wolfcrypt/wc_port.h>   /* (rc10) wolfCrypt_Init, first */
 #include <wolfssh/ssh.h>
 #include <wolfssl/wolfcrypt/ecc.h>
 #include <wolfssl/wolfcrypt/random.h>
@@ -216,6 +217,7 @@ static volatile bool    s_enabled; /* runtime gate */
 static unsigned char    s_hostkey[SSH_HOSTKEY_MAX];
 static word32           s_hostkey_len;
 static const char      *s_hostkey_src = "none";
+static bool             s_alloc_arena;  /* (rc10) wolfSSL's allocators are ours */
 
 /* ---- tiny base64 decoder (for authorized_keys blobs) ---- */
 static int b64_val(char c)
@@ -1154,10 +1156,33 @@ static void *wh_wolf_realloc(void *p, size_t n)
 void wh_ssh_start(void)
 {
     /* Reserve the crypto arena, then redirect wolfSSL's heap onto it before anything
-     * allocates (wolfSSH_Init pulls in wolfCrypt). */
+     * allocates.
+     * (0.76.0-rc10) wolfCrypt_Init FIRST, then ours. WOLFSSL_TRACK_MEMORY (the top
+     * CMakeLists: on FreeRTOS the switch that sends XMALLOC through the allocators at
+     * all) makes wolfCrypt_Init's first call install wolfSSL's memory tracker AS the
+     * allocators (InitMemoryTracker: TrackMalloc -> pvPortMalloc, internal RAM for
+     * small blocks). Until rc10 that call came after ours - wolfSSH_Init makes it - and
+     * replaced them: every handshake's big numbers and buffers in internal RAM, never
+     * the arena ('least' in the arena line stayed at its size). On the bench: One's
+     * internal RAM at 1 KB on rc8 (its refusals "failed to calculate mp_mod()": an
+     * allocation failing in the hardware maths), 43 -> 10 KB on all three panels after
+     * one ssh each on rc9. Now the tracker goes in first and ours replace it; wolfSSH_Init's
+     * own wolfCrypt_Init is a no-op past the first (its count). Nothing allocates in
+     * between: wolfCrypt_Init's rest makes mutexes only on this build. */
     wolf_arena_init();
+    if (wolfCrypt_Init() != 0) { ESP_LOGE(TAG, "wolfCrypt_Init failed"); return; }
     wolfSSL_SetAllocators(wh_wolf_malloc, wh_wolf_free, wh_wolf_realloc);
     if (wolfSSH_Init() != WS_SUCCESS) { ESP_LOGE(TAG, "wolfSSH_Init failed"); return; }
+    {                                     /* (rc10) and say whether they stayed ours */
+        wolfSSL_Malloc_cb m = NULL;
+        wolfSSL_Free_cb f = NULL;
+        wolfSSL_Realloc_cb r = NULL;
+        s_alloc_arena = wolfSSL_GetAllocators(&m, &f, &r) == 0 && m == wh_wolf_malloc &&
+                        f == wh_wolf_free && r == wh_wolf_realloc;
+        if (!s_alloc_arena)
+            ESP_LOGE(TAG, "wolfSSL's allocators are not the crypto arena's - "
+                          "a handshake would take internal RAM");
+    }
     s_ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL);
     if (!s_ctx) { ESP_LOGE(TAG, "CTX_new failed"); return; }
 
@@ -1280,6 +1305,8 @@ void wh_ssh_cmd(wh_out_fn out, void *ctx, char **av, int n)
             snprintf(b, sizeof b, "         crypto arena: %lu B free (largest %lu), least %lu\n",
                      (unsigned long)fr, (unsigned long)big, (unsigned long)mn);
             out(ctx, b);
+            out(ctx, s_alloc_arena ? "         wolfSSL allocates there (rc10)\n"
+                                   : "         wolfSSL does NOT allocate there - internal RAM\n");
         }
     }
     snprintf(b, sizeof b, "         host key: %s\n", s_hostkey_src);

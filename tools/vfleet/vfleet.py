@@ -1773,6 +1773,12 @@ def cmd_cast(a):
                       "strips: tools/whm_watch.py, beside it, saw every panel draw them, no second cut, "
                       "every panel answering, its RAM said (%s)" % ", ".join(
                           "%s %s" % (k, v.get("drew")) for k, v in wjs.items()))
+            if mode == "strips":                 # (rc10) the panels say their ring; the lead fits it
+                lw = min(1300, 1300, (34 - 4) * 1000 // a.fps)
+                check("lead %d ms, the sound's 1300 - the panels' ring 34 frames, 1500 ms ahead" % lw
+                      in out and "1500 ms ahead (rc9's" not in out,
+                      "strips: (rc10) every panel said its ring (34 frames, 1500 ms ahead) and "
+                      "whmcast's lead fits it: %d ms at %d fps" % (lw, a.fps))
             if mode in ("direct", "strips"):     # (rc9) stamped by whmcast
                 check("stamped: whmcast keeps the clock" in out and "sent to One" in out and
                       (("each its own strip (One 0, Two 1, Three 2)" in out) == (mode == "strips")),

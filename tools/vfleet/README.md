@@ -21,7 +21,8 @@ the HUB75 glass, the SD card, the sensors, the speaker).
                                                   # --whole, then relayed; rc9: stamped by
                                                   # whmcast, strips and whole, whm_watch.py
                                                   # beside the first; then --clock ingest,
-                                                  # rc8's way; then relayed)
+                                                  # rc8's way; then relayed; rc10: every panel
+                                                  # says its ring, whmcast's lead fits it)
     python3 tools/vfleet/vfleet.py cover          # the coverage of the runs so far
     python3 tools/vfleet/vfleet.py reset          # forget the panels
 

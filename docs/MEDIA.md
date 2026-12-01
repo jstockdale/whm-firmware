@@ -1,12 +1,12 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc9)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc10)
 
 What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
 `main/whm_color.c`, the type-15 and type-20 code in `main/sync.c`,
 `main/http_svc.c` and (rc4, the sound) `main/whm_la_pkt.c` and MODE L in
-`main/mp3_player.c` do in 0.76.0-rc9 (and `tools/whmcast.py`: `--serve`'s
+`main/mp3_player.c` do in 0.76.0-rc10 (and `tools/whmcast.py`: `--serve`'s
 conversion of sound a browser cannot decode, rc5; the direct lane, rc7;
 the strips and the hardening, rc8; the sender's clock, the adaptive
-quality and `tools/whm_watch.py`, rc9), and
+quality and `tools/whm_watch.py`, rc9; the cushion and the holds, rc10), and
 what the host harnesses
 (`tools/video/`, `tools/modea/live_harness.c`, `tools/audio/`) check. Where
 something has only been checked on the host, it says so.
@@ -497,7 +497,8 @@ the lead before the due:
   ahead than the sound's slots reach is refused: 503 `too far ahead: this
   sound is due in +N ms - at most 1500`.
 - `--lead MS`, 200..1000: default 800, the page's through `--serve` 600 (a
-  camera feels the lead). The ring holds a 1 s lead at 30 fps (34 slots,
+  camera feels the lead). (rc10: as far as the ring holds – "The cushion
+  and the holds" below.) The ring holds a 1 s lead at 30 fps (34 slots,
   in PSRAM); the sound's slots are 96 packets (1.92 s, asserted at build to
   reach past the 1.5 s a bundle may come ahead).
 - `--clock ingest` is rc8's way (One stamps). With a panel before rc9 in
@@ -544,6 +545,7 @@ least, 35 by default):
 - up 3 after a second of frames that took under half the interval and
   reached the panel with over 60% of the lead left.
 
+(rc10: a hold is not a slow link, and the cap comes from a fit – below.)
 Each panel also has a byte cap: what its link carried in 60% of a frame's
 interval (its bytes a millisecond, smoothed), at least 1200 B. A strip
 coded over the cap is coded once more, 25 lower (no lower than `--qmin`):
@@ -592,6 +594,84 @@ anything is printed, so a closed pipe loses nothing).
     export WHM_TOKEN=<the token>
     python3 tools/whm_watch.py --hosts 192.168.1.20,192.168.1.21,192.168.1.22 \
       --names One,Two,Three --csv watch.csv | tee -i watch.txt
+
+### The cushion and the holds (0.76.0-rc10)
+
+The owner, on rc9's probe: "implement rc10 and fix our bugs. we would like
+to maximize performance and quality both". What the probe showed
+(`whm-probe-rc9-003556`, three panels on rc9, 20 fps, 20 s clips with a
+tone):
+
+- rc9's design held: internal RAM 42–43 KB at its least on every panel
+  through every cast (rc8: 1 KB), no allocation failed, nothing re-anchored,
+  no sound restarted. The motion clip: 400 of 400 frames on every panel.
+- The other eight runs: 34–153 of 400 frames a panel; the rest passed
+  their due waiting. Every ~1.5 s every panel's replies were held 1.0–1.5 s
+  (now and then 2–5 s): requests to all three panels went together and the
+  replies came back within 20 ms of each other. The computer's TCP round
+  trip stayed 10–20 ms (each panel acknowledged at once), the panels timed
+  their uploads at 100 ms at worst (since boot), and `whm_watch.py` – another program –
+  was held at the same moments, before any cast too. A hold common to
+  everything between the computer and the panels: its Wi-Fi or the access
+  point, not the cast. Not found yet; the rc10 probe pings beside every
+  run to say whether the network itself holds.
+- rc9's 800 ms lead lost every frame behind a hold, and the adaptive
+  quality took each hold – and every frame queued behind it – for a slow
+  link: 35 in every run but one, 98–150 frames a panel coded again
+  smaller.
+
+rc10 cannot remove a hold it does not cause; it rides it out, and keeps
+the picture's quality through it.
+
+**The cushion.** A panel's `GET /stream/clock` also says its ring and the
+furthest ahead a due may be:
+
+    tsf 1234567890123
+    slots 34
+    ahead 1500
+
+whmcast sends a file's frames as far ahead as the ring holds at the fps:
+a frame keeps a slot from its arrival until the next is shown, so a lead
+L at f fps fills L × f of them, and 4 are kept spare (the frame shown, the
+next, a late one, a partial); no due past the ahead limit less 200 ms; at
+most 1300 ms. That is 1300 ms at 10–20 fps, 1200 at 25, 1000 at 30. The
+sound goes its own 1300 ms ahead (its slots reach 1.5 s). The page
+through `--serve`: 1000 ms (the ring at its 30 fps) – a film rides out a
+1 s hold; a camera or screen share feels it: `--lead 600`. A panel that
+does not say its ring (rc9) is taken as rc9's (34 slots, 1500 ms), and
+whmcast says which:
+
+    whmcast: the cast goes stamped: whmcast keeps the clock (...; lead 1300 ms, the sound's
+    1300 - the panels' ring 34 frames, 1500 ms ahead, quality adapting per panel 35..90) ...
+
+On the tools test, every panel held 1 s at once, twice, at 10 fps: rc10
+takes all 30 frames on every panel; rc9 26 of 30.
+
+**A hold is not a slow link.** An upload over 300 ms and over 6 × the
+panel's usual (the median of its last 32) is a hold: it moves nothing –
+not the quality, the cap or the average – and neither do the frames that
+waited behind it (coded before it ended). A link that is always slow
+becomes the usual and is adapted to as before. The figures count the
+holds: `quality 90..90 (mean 90), 2 held replies ridden out`.
+
+**The byte cap from the link.** rc9 divided a frame's bytes by its whole
+upload, latency and all: a 1.6 KB strip in 21 ms read as a slow link,
+and small frames that would have gone in time were coded again smaller.
+rc10 fits the uploads that were not held: upload ms = latency + bytes ÷
+bandwidth (on rc9's bench ~15–20 ms, then ~4 ms a KB), and the cap is what
+goes in 80% of a frame's interval after the latency (at 20 fps, 15 ms +
+4 ms a KB: 6.25 KB). While the sizes vary too little to fit (under 15%),
+there is no cap: the late and slow signals decide.
+
+**The page's anchor from its frames.** Found testing the cushion: `--serve`
+anchored the page's timeline on whichever came first, a frame or a sound
+bundle. A bundle comes when its tenth packet is captured and coded – its
+pts (its first packet's) ~200 ms and more old – so an anchor it set put
+every frame ~220 ms further ahead than the lead (the page test: 1224 ms of
+1000; at 30 fps 37 frames of the ring's 34 slots; on rc9 859 ms of 600),
+under the 300 ms that re-anchors, slewing back at 0.5 ms a second. Now an
+anchor the sound sets is provisional, and the first frame sets it again
+when it is over 30 ms off (the sound's line moves once, at the start).
 
 ### The frames
 

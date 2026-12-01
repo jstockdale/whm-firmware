@@ -17,6 +17,7 @@ usage (repo root): python3 tools/video/tools_test.py [tools_dir]
 Exit 0 = all pass; 1 = a check failed; 2 = a dependency is missing."""
 import os
 import re
+import collections
 import shutil
 import subprocess
 import sys
@@ -690,6 +691,73 @@ try:
     check(rc == 0 and len(rows) > 60 and rows[0].startswith("t,panel,kind,k,pts_ms,seq,quality") and
           names == {"One", "Two", "Three"},
           "(rc9) --log: a CSV row for every frame and bundle to every panel (%d rows)" % len(rows))
+    # ---- (0.76.0-rc10) THE CUSHION AND THE HOLDS. rc9's bench: every
+    # panel's replies held 1.0-1.5 s at a time, all panels at once; rc9's
+    # 800 ms lead lost every frame behind a hold, and its adaptive quality
+    # took each hold for a slow link. The lead now fits the panels' ring
+    # (slots and ahead from GET /stream/clock, rc10; rc9's 34 and 1500
+    # when it does not say), the sound goes its own lead ahead, and a hold
+    # moves no quality
+    def leads(f, kind):
+        v = sorted(int(q["_left"]) for k, q in f.queries if k == kind and "_left" in q)
+        return v[len(v) // 2] if v else None
+    for f in (one, two, three):
+        f.ring = (34, 1500)
+    rc, out = direct_cast("--size", "192x64")
+    lf = [leads(f, "frame") for f in (one, two, three)]
+    ls = [leads(f, "sound") for f in (one, two, three)]
+    check(rc == 0 and "lead 1300 ms, the sound's 1300" in out and
+          all(x is not None and 1200 <= x <= 1310 for x in lf + ls),
+          "(rc10) the lead fits the panels' ring: 1300 ms at 10 fps, and the frames and the sound "
+          "reach every panel that far ahead (frames %s ms, sound %s ms, the median)" % (lf, ls))
+    rc, out = direct_cast("--size", "192x64", "--fps", "30")
+    check(rc == 0 and "lead 1000 ms, the sound's 1300" in out,
+          "(rc10) ...at 30 fps 1000 ms (30 of the ring's 34 slots), the sound still 1300")
+    two.ring = (20, 1500)
+    rc, out = direct_cast("--size", "192x64", "--fps", "20")
+    two.ring = (34, 1500)
+    check(rc == 0 and "lead 800 ms, the sound's 1300" in out,
+          "(rc10) ...a panel whose ring is smaller (20 slots) sets the fleet's: 800 ms at 20 fps")
+    for f in (one, two, three):
+        f.ring = None
+    rc, out = direct_cast("--size", "192x64", "--fps", "20")
+    check(rc == 0 and "lead 1300 ms, the sound's 1300" in out,
+          "(rc10) ...an rc9 panel (it does not say its ring): rc9's 34 slots, 1300 ms at 20 fps")
+    # every panel held 1 s at once, twice: the lead rides it out, the
+    # quality stays where it was
+    for f in (one, two, three):
+        f.ring, f.stall = (34, 1500), {5: 1.0, 15: 1.0}
+    rc, out = direct_cast("--size", "192x64")
+    for f in (one, two, three):
+        f.stall = {}
+    m = re.search(r"done - (\d+) sent, (\d+) accepted", out)
+    got = {f.name: len([q for k, q in f.queries if k == "frame"]) for f in (one, two, three)}
+    qs = re.findall(r"whmcast:   (\w+): .*?quality (\d+)\.\.(\d+)", out)
+    hl = re.findall(r"(\d+) held replies ridden out", out)
+    check(rc == 0 and m and all(v == int(m.group(1)) for v in got.values()) and
+          "past due before they went" not in out and len(qs) == 3 and
+          all(int(lo) == 90 for _, lo, _ in qs) and len(hl) == 3,
+          "(rc10) every panel held 1 s at once, twice: every frame reached every panel (%s of %s), "
+          "none past due, the quality stays (%s), the holds counted as holds (%s)" % (
+              got, m.group(1) if m else "?", ", ".join("%s %s..%s" % x for x in qs), hl))
+    # the byte cap: from the link (latency + bytes / bandwidth), not the
+    # whole upload; none while the sizes do not vary
+    sys.path.insert(0, TOOLS)
+    import whmcast as wc                    # noqa: E402
+    mb = wc.Member.__new__(wc.Member)
+    c1 = l1 = b1 = None
+    mb.cap = "-"
+    if hasattr(mb, "fit_link"):             # (a whmcast before rc10 has none: FAIL)
+        mb.fit = collections.deque(((b, 15.0 + b / 250.0) for b in range(1000, 7001, 250)),
+                                   maxlen=48)
+        mb.cap = mb.lat_ms = mb.bw = None
+        mb.fit_link(50.0)
+        c1, l1, b1 = mb.cap, mb.lat_ms, mb.bw
+        mb.fit = collections.deque(((3000, 27.0 + (i % 3)) for i in range(20)), maxlen=48)
+        mb.fit_link(50.0)
+    check(c1 and 6000 <= c1 <= 6500 and l1 is not None and 14 <= l1 <= 16 and mb.cap is None,
+          "(rc10) the byte cap from the link: 15 ms + 4 ms a KB at 20 fps - %s B (latency %.1f ms, "
+          "%.0f B a ms); sizes that do not vary: no cap (%s)" % (c1, l1 or -1, b1 or -1, mb.cap))
     for f in (one, two, three):
         f.clock, f.strip = False, None
     for f in (one, two, three):

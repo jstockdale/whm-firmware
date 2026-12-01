@@ -108,6 +108,17 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc9 (0.76.0-rc10): the cushion and the holds. `whmcast.py`
+sends a file's frames as far ahead as the panels' ring holds - 1300 ms
+at 10-20 fps, 1000 at 30 - and the sound 1300 ms ahead; the page through
+`--serve` 1000 ms (`--lead 600` for a camera or screen share). A held
+reply is no longer taken for a slow link: the quality stays where the
+link puts it. New on the panels: `GET /stream/clock` also says the ring
+(`slots`, `ahead`); ssh's crypto takes its memory from its PSRAM arena,
+not internal RAM (each ssh had taken a panel's internal RAM from 43 KB to
+10 KB; on rc8 One's to 1 KB). Flash every panel; take rc10's whmcast from
+the source tarball. No setting changes.
+
 From 0.76.0-rc8 (0.76.0-rc9): the sender keeps the clock. `whmcast.py`
 (and the page through `--serve`) stamps every frame's due itself on the
 panels' shared Wi-Fi clock and sends every panel, One too, its own strip

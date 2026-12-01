@@ -173,7 +173,27 @@ bool whm_ui_egg_line(const char *l) { (void)l; return false; }
 void whssh_log_set_active(bool on) { (void)on; }
 bool whssh_log_take(char *out, size_t cap) { (void)out; (void)cap; return false; }
 unsigned whssh_log_dropped_take(void) { return 0; }
-int wolfSSL_SetAllocators(wolfSSL_Malloc_cb m, wolfSSL_Free_cb f, wolfSSL_Realloc_cb r) { (void)m; (void)f; (void)r; return 0; }
+/* (0.76.0-rc10) the allocators as wolfSSL keeps them: the last set wins. The
+   real wolfCrypt_Init's first call (WOLFSSL_TRACK_MEMORY, InitMemoryTracker)
+   installs the memory tracker's - pvPortMalloc, internal RAM - over whatever
+   was set before it; later calls only count. wolfSSH_Init calls it. */
+static wolfSSL_Malloc_cb g_al_m;
+static wolfSSL_Free_cb g_al_f;
+static wolfSSL_Realloc_cb g_al_r;
+static int g_wc_inits;
+static void *track_malloc(size_t n) { return malloc(n); }
+static void track_free(void *p) { free(p); }
+static void *track_realloc(void *p, size_t n) { return realloc(p, n); }
+int wolfSSL_SetAllocators(wolfSSL_Malloc_cb m, wolfSSL_Free_cb f, wolfSSL_Realloc_cb r)
+{ g_al_m = m; g_al_f = f; g_al_r = r; return 0; }
+int wolfSSL_GetAllocators(wolfSSL_Malloc_cb *m, wolfSSL_Free_cb *f, wolfSSL_Realloc_cb *r)
+{ *m = g_al_m; *f = g_al_f; *r = g_al_r; return 0; }
+int wolfCrypt_Init(void)
+{
+    if (g_wc_inits++ == 0)
+        wolfSSL_SetAllocators(track_malloc, track_free, track_realloc);
+    return 0;
+}
 int wc_InitRng(WC_RNG *r) { (void)r; return -1; }
 int wc_FreeRng(WC_RNG *r) { (void)r; return 0; }
 int wc_ecc_init(ecc_key *k) { (void)k; return -1; }
@@ -210,7 +230,7 @@ static WS_CallbackUserAuth g_auth_cb;
 static unsigned char g_offer[64];      /* the key the next client offers */
 static unsigned g_offer_n;
 static int g_auth_rc[16], g_nauth;
-int wolfSSH_Init(void) { return WS_SUCCESS; }
+int wolfSSH_Init(void) { return wolfCrypt_Init() == 0 ? WS_SUCCESS : -1; }   /* as ssh.c's */
 WOLFSSH_CTX *wolfSSH_CTX_new(byte side, void *heap) { (void)side; (void)heap; static struct t_wolfssh_ctx c; return &c; }
 void wolfSSH_CTX_free(WOLFSSH_CTX *c) { (void)c; }
 int wolfSSH_CTX_SetWindowPacketSize(WOLFSSH_CTX *c, word32 w, word32 p) { (void)c; (void)w; (void)p; return WS_SUCCESS; }
@@ -346,7 +366,21 @@ static void races(void)
     /* 1. THE BOOT RACE: the listener starts (stage 2) before /sdcard mounts
           (stage 4); the card - with the owner's key on it - mounts while it
           waits; then he connects */
-    nv_reset(); sd_wipe(); boot();
+    nv_reset(); sd_wipe(); g_wc_inits = 0; boot();
+    /* 0. (0.76.0-rc10) THE CRYPTO ARENA REALLY USED: after wh_ssh_start the
+          allocators wolfSSL uses are the arena's, not the memory tracker's
+          that wolfCrypt_Init's first call installs (until rc10 it came after
+          ours, inside wolfSSH_Init, and replaced them); 'ssh' says so */
+    CHECK(g_al_m && g_al_m != track_malloc && g_al_f != track_free && g_al_r != track_realloc &&
+          g_wc_inits >= 1, "(rc10) wolfSSL allocates in the crypto arena after wh_ssh_start: the "
+          "memory tracker that wolfCrypt_Init installs is replaced, not the arena's allocators");
+    {
+        char *av[] = { "ssh" };
+        g_out[0] = 0;
+        wh_ssh_cmd(con_out, NULL, av, 1);
+        CHECK(strstr(g_out, "wolfSSL allocates there") != NULL,
+              "(rc10) 'ssh' says wolfSSL allocates in the crypto arena");
+    }
     CHECK(!strstr(g_log, "no client can authenticate") && strstr(g_log, "no authorized_keys yet"),
           "at boot, the card not mounted yet: says the keys are read as each client connects, "
           "not that no client can authenticate");

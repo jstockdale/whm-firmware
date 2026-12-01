@@ -137,7 +137,17 @@ the walker; OTA, SSH, reboots).
   reasons in media status; tools/whm_watch.py; TCP_INFO and a per-frame
   CSV in whmcast; ssh's key exchange in software math. On the harness:
   a 1 s stall of One's uploads costs Two and Three nothing (160 of 160,
-  every packet of sound); 30 fps 240 of 240. Next, proposed: the seal's
+  every packet of sound); 30 fps 240 of 240. rc9's probe: rc9's design
+  held (internal RAM 42-43 KB, nothing re-anchored), but every panel's
+  replies were held 1.0-1.5 s every ~1.5 s, all at once, the watcher's
+  too, before any cast - the network between this computer and the
+  panels; and each ssh took internal RAM to 10 KB (wolfCrypt_Init's memory
+  tracker had replaced the crypto arena's allocators since the port).
+  0.76.0-rc10: the lead as far as the panels' ring holds (1300 ms at
+  10-20 fps, the sound 1300, the page 1000), a held reply not taken for a
+  slow link, the byte cap from a fit, the page anchored on its frames, the
+  arena's allocators after the tracker. Open: what holds the replies (the
+  probe pings beside every run). Next, proposed: the seal's
   cost (~5.8 ms a 1400 B datagram, keyed BLAKE2b, measured by txbench) -
   a protocol change of its own; the panels' Wi-Fi RX buffers (4 static,
   reduced for RAM in September; 8 by default) if the probe shows uploads

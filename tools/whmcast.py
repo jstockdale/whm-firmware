@@ -45,7 +45,12 @@ ahead (800 ms; the page's through --serve 600), so a panel's stall costs
 only its own frames; --clock ingest is rc8's way. Each panel's JPEG
 quality follows its link (--adapt on|off, --qmin; --quality the most).
 --log CSV: a row for every frame and bundle to every panel, with TCP's
-round trip. Watch the panels as it casts: tools/whm_watch.py.
+round trip. Watch the panels as it casts: tools/whm_watch.py. (0.76.0-rc10)
+The lead is as far as the panels' ring holds at the fps (what GET
+/stream/clock says; 1300 ms at 10-20 fps, 1000 at 30), the sound 1300 ms
+ahead, the page's 1000 (--lead 600 for a camera); a reply the network held
+is not taken for a slow link; the byte cap comes from a fit of latency and
+bandwidth.
 Uploads ask the panel first (GET
 /upload), so a refusal never costs the transfer. Exit 0 ok, 1 the panel
 refused or the link failed, 2 bad arguments or a missing dependency.
@@ -234,9 +239,18 @@ VIA_OK = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 DUE_LEFT = re.compile(r"\bdue ([+-]*\d+) ms")
 WHOLE = False                     # (rc8) --whole: every panel the whole frame
 DUE_MARGIN = 0.03                 # (rc8) s: sent later than its due less this, it is no use
-LEAD_MS = 800                     # (rc9) --lead: how far ahead of its due a frame goes
-PAGE_LEAD_MS = 600                # (rc9) the page's through --serve (a camera feels it)
-LEAD_MAX_MS = 1000                # whm_media.h WHM_LIVE_LEAD_MAX_MS
+LEAD_MS = 0                       # (rc9) --lead: how far ahead of its due a frame goes;
+                                  # (rc10) 0: as far as the panels' ring holds at the fps,
+                                  # up to LEAD_CAP_MS (Fleet.fit_lead)
+LEAD_CAP_MS = 1300                # (rc10) a file's frames: never further ahead than this
+PAGE_LEAD_MS = 1000               # (rc9) the page's through --serve: 600; (rc10) 1000, what
+                                  # the ring holds at the page's 30 fps - a film rides out a
+                                  # 1 s hold; a camera or screen share feels it: --lead 600
+LEAD_MAX_MS = 1400                # (rc10) --lead's most (the panels refuse past AHEAD_MS)
+SOUND_LEAD_MS = 1300              # (rc10) a file's sound: this far ahead (the slots reach 1.5 s)
+RING_SLOTS = 34                   # (rc10) a panel's ring when it does not say (rc9's
+AHEAD_MS = 1500                   #   WHM_LIVE_SLOTS, WHM_LIVE_AHEAD_MS); rc10's GET
+                                  #   /stream/clock says both
 CLOCK = "sender"                  # (rc9) --clock: sender (stamped here) or ingest (rc8)
 ADAPT = True                      # (rc9) --adapt: each panel's JPEG quality follows its link
 QMIN = 35                         # (rc9) --qmin: the least quality adapting goes to
@@ -387,8 +401,13 @@ class Member:
         # (rc9) the adaptive quality: where it is, its range, what it did
         self.qmax = self.qual = qmax
         self.qlo, self.qhi, self.qsum, self.qn, self.good = qmax, qmax, 0, 0, 0
-        self.bpms, self.cap, self.shrunk = 0.0, None, 0
+        self.cap, self.shrunk = None, 0
         self.up_avg, self.seq_step = 0.0, 0     # uploads smoothed; the first seq coded after a step
+        # (rc10) the link as uploads that were not held show it, and the holds
+        self.fit = collections.deque(maxlen=48)   # (bytes, ms) of frames not held
+        self.fast = collections.deque(maxlen=32)  # their upload ms (the usual)
+        self.lat_ms, self.bw = None, None          # the fit: ms + bytes / (bytes a ms)
+        self.holds, self.hold_seq = 0, -1
         self.tcp = {k: {"retrans": 0, "rtt": [], "rwnd_ms": 0.0} for k in self.q}
         self.th = [threading.Thread(target=self.run, args=(k,), daemon=True) for k in self.q]
         for t in self.th:
@@ -406,6 +425,8 @@ class Member:
             q.append((path, body, deadline, meta))
             self.cv.notify_all()
 
+    HOLD_MS = 300                 # (rc10) an upload over this and 6 x the usual: a hold
+
     def adapt(self, upload_ms, left_ms, nbytes, dropped=False, seq=None):
         """(rc9) ADAPTIVE QUALITY, this panel's own: its strip's JPEG quality
         down 10 when its link falls behind - a frame reached it with under
@@ -416,22 +437,45 @@ class Member:
         of the lead left. One step a frame coded after the last step: the
         frames already queued behind a stall were coded before it, and the
         stall's backlog costs one step, not one a frame (seq: the frame's
-        seq, from its meta). Its byte cap: what the link carried in 60% of
-        an interval (the bytes a ms it managed, smoothed); a frame coded
-        over it is coded again lower (code_for, page_fit). The content
-        decides the rest: a busy or noisy picture codes larger at a quality
-        than a calm one, and the cap catches it on the frame it happens."""
+        seq, from its meta). The content decides the rest: a busy or noisy
+        picture codes larger at a quality than a calm one, and the byte cap
+        catches it on the frame it happens (code_for, page_fit).
+        (0.76.0-rc10) A HOLD is not a slow link. On rc9's bench every
+        panel's replies were held 1.0-1.5 s at a time, all panels at once -
+        the network, not the size: the bytes went at once, the panels timed
+        their uploads at 14 ms at worst. rc9 took each hold, and every frame
+        queued behind it, for a slow link: the quality fell to 35 in every
+        run but one and 98-150 frames a panel were coded again smaller. Now
+        an upload over HOLD_MS and 6 x this panel's usual is a hold: it
+        moves nothing - not the quality, not the cap, not the average - and
+        neither do the frames that waited behind it (coded before it ended:
+        seq <= hold_seq). THE BYTE CAP from the link as the other uploads
+        show it - a fit of upload ms = latency + bytes / bandwidth (the
+        bytes went in ~4 ms a KB on the bench, after ~15-20 ms however
+        small): the bytes that go in 80% of a frame's interval after the
+        latency. rc9's cap divided the bytes by the whole upload, latency
+        and all, and cut small strips that would have gone in time. While
+        the sizes vary too little to fit, no cap: the late and slow signals
+        decide."""
         fl = self.fleet
         if not (ADAPT and fl and fl.adapt_on):
             return
         iv = 1000.0 / max(1.0, fl.fps)
         lead = fl.lead_ms
-        if upload_ms and upload_ms > 0 and nbytes:
-            r = nbytes / upload_ms
-            self.bpms = r if not self.bpms else 0.8 * self.bpms + 0.2 * r
-            self.cap = max(1200, int(self.bpms * 0.6 * iv))
+        if upload_ms is not None and upload_ms > 0:
+            med = sorted(self.fast)[len(self.fast) // 2] if len(self.fast) >= 5 else 0.0
+            self.fast.append(upload_ms)           # the usual, holds and all: a link always
+            if upload_ms > max(self.HOLD_MS, 6.0 * med):   # this slow becomes the usual
+                self.holds += 1                   # (rc10) held: it says nothing of the link,
+                self.hold_seq = fl.seq            # nor do the frames coded before it ended
+                return
+        if seq is not None and seq <= self.hold_seq:
+            return                                # it waited behind a hold
         if upload_ms and upload_ms > 0:
             self.up_avg = upload_ms if not self.up_avg else 0.8 * self.up_avg + 0.2 * upload_ms
+            if nbytes:
+                self.fit.append((nbytes, upload_ms))
+                self.fit_link(iv)
         slow = upload_ms is not None and upload_ms > 0.9 * iv and self.up_avg > 0.9 * iv
         bad = dropped or slow or (left_ms is not None and left_ms < 0.4 * lead)
         if bad:
@@ -446,6 +490,33 @@ class Member:
                 self.qual = min(self.qmax, self.qual + 3)
                 self.good = 0
         self.qlo, self.qhi = min(self.qlo, self.qual), max(self.qhi, self.qual)
+
+    def fit_link(self, iv):
+        """(rc10) the link from the uploads not held: a least-squares line of
+        upload ms against bytes - its intercept the latency, its slope the
+        ms a byte (1 / the bandwidth) - and from it the byte cap: what goes
+        in 80% of a frame's interval after the latency (at least 1200 B).
+        The sizes must vary (by 15% and more) for a slope to mean anything:
+        until they do, or while the line does not rise, no cap"""
+        s = list(self.fit)
+        if len(s) < 8:
+            return
+        n = float(len(s))
+        mx = sum(b for b, _ in s) / n
+        my = sum(m for _, m in s) / n
+        vx = sum((b - mx) ** 2 for b, _ in s) / n
+        if vx < (0.15 * mx) ** 2:
+            self.cap, self.lat_ms, self.bw = None, None, None
+            return
+        cov = sum((b - mx) * (m - my) for b, m in s) / n
+        if cov <= 0:
+            self.cap, self.lat_ms, self.bw = None, None, None
+            return
+        slope = cov / vx                          # ms a byte
+        self.bw = max(20.0, 1.0 / slope)          # bytes a ms (no less than 20 KB/s)
+        self.lat_ms = max(0.0, my - slope * mx)
+        budget = 0.8 * iv - self.lat_ms
+        self.cap = max(1200, int(self.bw * budget)) if budget > 0 else 1200
 
     def note_q(self, q):
         self.qsum += q
@@ -559,9 +630,11 @@ class Member:
             out += "; a bundle's %.0f ms (p95 %.0f, worst %.0f)" % (
                 self._pct(sup, 0.5), self._pct(sup, 0.95), max(sup))
         if self.qn:
-            out += "; quality %d..%d (mean %.0f)%s" % (
+            out += "; quality %d..%d (mean %.0f)%s%s" % (
                 self.qlo, self.qhi, self.qsum / self.qn,
-                ", %d frames coded again under the cap" % self.shrunk if self.shrunk else "")
+                ", %d frames coded again under the cap" % self.shrunk if self.shrunk else "",
+                ", %d held replies ridden out (rc10: not taken for a slow link)" % self.holds
+                if self.holds else "")
         if rtt:
             out += "; TCP: %d retransmitted, round trip %.0f ms (p95 %.0f)%s" % (
                 tf["retrans"] + ts["retrans"], self._pct(rtt, 0.5), self._pct(rtt, 0.95),
@@ -620,7 +693,10 @@ class Fleet:
         self.lk = threading.Lock()
         # (rc9) stamped by this computer
         self.stamped, self.clock, self.all = False, None, []
-        self.fps, self.qmax, self.lead_ms = fps, quality, LEAD_MS
+        self.fps, self.qmax, self.lead_ms = fps, quality, LEAD_MS or LEAD_CAP_MS
+        self.slots, self.ahead_ms = RING_SLOTS, AHEAD_MS    # (rc10) the panels' least
+        self.ring_said = 0                                  # how many panels said theirs
+        self.sound_lead_ms = SOUND_LEAD_MS
         self.adapt_on = ADAPT
         self.anchor, self.seq = None, int.from_bytes(os.urandom(3), "little") + 1
         self.page = {"pts_v": None, "pts_a": None, "t": 0.0, "slew": 0.0, "n": 0}
@@ -676,8 +752,16 @@ class Fleet:
         # (rc9) STAMPED: every panel answers GET /stream/clock (rc9 and later)
         if CLOCK == "sender":
             addrs = [self.host] + [a for _, a in peers]
-            ok = all(Panel(a, timeout=3).req("GET", "/stream/clock",
-                                             headers=auth(self.tok))[0] == 200 for a in addrs)
+            ok = True
+            for a in addrs:                      # (rc10) and what each panel's ring holds
+                st, txt = Panel(a, timeout=3).req("GET", "/stream/clock", headers=auth(self.tok))
+                ok &= st == 200
+                ms = re.search(r"^slots (\d+)$", txt or "", re.M)
+                ma = re.search(r"^ahead (\d+)$", txt or "", re.M)
+                if st == 200 and ms and ma:
+                    self.slots = min(self.slots, int(ms.group(1)))
+                    self.ahead_ms = min(self.ahead_ms, int(ma.group(1)))
+                    self.ring_said += 1
             if not ok:
                 self.why_clock = "a panel before 0.76.0-rc9 (no /stream/clock): %s stamps" % self.me
                 return
@@ -688,11 +772,30 @@ class Fleet:
             self.clock, self.stamped = clk, True
             self.ingest = Member(self.me, addr_of(self.host), self.tok, self, self.strip, self.qmax)
             self.all = [self.ingest] + self.members
+            self.lead_ms = self.fit_lead(self.fps, LEAD_MS)
+            self.sound_lead_ms = max(200, min(SOUND_LEAD_MS, self.ahead_ms - 200))
+
+    def fit_lead(self, fps, want_ms):
+        """(0.76.0-rc10) the frames' lead: want_ms (--lead), or by default
+        as far ahead as the panels hold - their ring keeps a frame from its
+        arrival until the next is shown, so a lead L at fps f fills L x f of
+        its slots, and 4 are kept spare (the frame shown, the next, a late
+        one, a partial); no due past the panels' ahead limit, less 200 ms
+        for the clock - and no further than LEAD_CAP_MS. On rc9's bench the
+        replies were held 1.0-1.5 s at a time and rc9's 800 ms lead lost
+        every frame behind a hold: at 20 fps this is 1300 ms, at 30 1000."""
+        cap = min(LEAD_CAP_MS if not want_ms else LEAD_MAX_MS, self.ahead_ms - 200,
+                  int((self.slots - 4) * 1000 / max(1.0, float(fps))))
+        return max(200, min(want_ms, cap) if want_ms else cap)
 
     def say(self):
         if self.stamped:
-            return "stamped: whmcast keeps the clock (%s; lead %d ms%s) and sends to %s%s" % (
-                self.clock.say(), self.lead_ms, ", quality adapting per panel %d..%d" % (
+            return "stamped: whmcast keeps the clock (%s; lead %d ms, the sound's %d - the " \
+                "panels' ring %d frames, %d ms ahead%s%s) and sends to %s%s" % (
+                self.clock.say(), self.lead_ms, self.sound_lead_ms, self.slots, self.ahead_ms,
+                "" if self.ring_said == len(self.all) else " (rc9's: %d of %d panels said)" % (
+                    self.ring_said, len(self.all)),
+                ", quality adapting per panel %d..%d" % (
                     QMIN, self.qmax) if self.adapt_on else "",
                 ", ".join(m.name for m in self.all),
                 "; each its own strip (%s)" % ", ".join(
@@ -791,7 +894,16 @@ class Fleet:
         a seek); between, the anchor slews at most 0.5 ms a second towards
         the lead (the page's clock against the TSF - parts per million; the
         panels' sound servo takes that), a re-anchor only if the page's
-        capture falls 300 ms off it (it stalled, or ran on)"""
+        capture falls 300 ms off it (it stalled, or ran on).
+        (0.76.0-rc10) THE FRAMES SET IT. A bundle is posted when its 10th
+        packet is captured and coded - its pts (its first packet's) is ~200
+        ms and more old when it comes - so an anchor set by the sound sat
+        that late, and every frame after it went the lead and ~220 ms ahead
+        (the page test: 1224 ms of a 1000 ms lead; at 30 fps 37 frames of
+        the ring's 34 slots). It slewed back at 0.5 ms a second, under the
+        300 ms that re-anchors. Now an anchor the sound sets is provisional:
+        the first frame sets it again if it is over 30 ms off (the sound's
+        line moves once, at the start; the panels' sound arms on it)."""
         g = self.page
         now = self.clock.now()
         t = time.monotonic()
@@ -801,8 +913,8 @@ class Fleet:
             (last is not None and (pts_us < last or pts_us - last > 1000000))
         if not re_ and not audio:
             obs = self.anchor + pts_us - now          # the lead this frame has
-            if abs(obs - lead) > 300000:
-                re_ = True
+            if abs(obs - lead) > (30000 if g.get("prov") else 300000):
+                re_ = True                            # (rc10) the sound's anchor: provisional
             elif g["t"]:
                 step = max(-500.0, min(500.0, (lead - obs) * 0.05)) * min(1.0, t - g["t"])
                 self.anchor += int(step)
@@ -810,6 +922,10 @@ class Fleet:
             self.anchor = now + lead - pts_us
             g["pts_v"] = g["pts_a"] = None
             g["n"] += 1
+        if not audio:
+            g["prov"] = False                         # a frame has set it, or found it right
+        elif re_:
+            g["prov"] = True                          # the sound set it: until a frame comes
         if audio:
             g["pts_a"] = pts_us
         else:
@@ -949,7 +1065,7 @@ def cast_stamped(p, fleet, frames, w, h, fps, tok, codec, quality, snd_src, host
     if snd:
         snd.stop_.set()
         snd.join(2)
-    fleet.close(wait=fleet.lead_ms / 1000.0 + 1.5)
+    fleet.close(wait=max(fleet.lead_ms, fleet.sound_lead_ms) / 1000.0 + 1.5)
     ok = fleet.ingest.n["frame"]["ok"] if fleet.all else 0
     print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s%s%s" % (
         sent, ok, skipped, ", %.1f KB a frame (every panel's copy)" % (nbytes / sent / 1024)
@@ -1089,7 +1205,7 @@ class Sound(threading.Thread):
         no datagram to fill any more), each due at the anchor plus its pts,
         sent to every panel a full lead before its first sample is due"""
         fl = self.fleet
-        clk, lead, j = fl.clock, fl.lead_ms * 1000, 0
+        clk, lead, j = fl.clock, fl.sound_lead_ms * 1000, 0   # (rc10) its own lead
         while not self.stop_.is_set():
             pk = []
             while len(pk) < 10:
@@ -1484,7 +1600,9 @@ def serve(host, port, tokens, direct=True):
                             print(fleet[0].figures())
                 t = hd.get("Authorization", "")[7:].strip() or tok
                 fleet[0] = Fleet(host, t, direct, 10, 100)
-                fleet[0].lead_ms = PAGE_LEAD_MS       # (rc9) a camera feels the lead
+                # (rc9) a camera feels the lead; (rc10) at most what the
+                # panels' ring holds at the page's 30 fps
+                fleet[0].lead_ms = fleet[0].fit_lead(30, PAGE_LEAD_MS)
                 print("whmcast: the page's cast goes %s" % fleet[0].say())
             fleet[1] = now
             return fleet[0]
@@ -1867,8 +1985,9 @@ def main():
                          "clock - the default with a 0.76.0-rc9 fleet) or ingest (--host, rc8's way)")
     ap.add_argument("--lead", type=int, default=0, metavar="MS",
                     help="(rc9) stamped: how long before its due a frame is sent, 200..%d ms "
-                         "(default %d; the page's through --serve %d)" % (LEAD_MAX_MS, LEAD_MS,
-                                                                         PAGE_LEAD_MS))
+                         "(rc10: by default as far as the panels' ring holds at the fps, at most "
+                         "%d - 1300 at 20 fps, 1000 at 30; the page's through --serve %d); never "
+                         "more than the ring holds" % (LEAD_MAX_MS, LEAD_CAP_MS, PAGE_LEAD_MS))
     ap.add_argument("--adapt", choices=("on", "off"), default="on",
                     help="(rc9) stamped: each panel's JPEG quality follows its link (default on; "
                          "--quality is the most it goes to)")

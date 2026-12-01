@@ -95,8 +95,9 @@ Why the unit's set-up fails now and then is not known; rc3 met the same
 rc9 builds every component with `NO_WOLFSSL_ESP32_CRYPT_RSA_PRI`: wolfSSL's
 big-number multiplications, modular multiplications and exponentiations
 (RSA and ECC) run in its software math (fastmath, with
-`WOLFSSL_SMALL_STACK`: the temporaries in the crypto arena, not on the
-task's stack), as on every other platform. SHA and AES keep the hardware.
+`WOLFSSL_SMALL_STACK`: the temporaries on the heap, not on the task's
+stack - in rc9 that heap was internal RAM, not the arena: see rc10 below),
+as on every other platform. SHA and AES keep the hardware.
 The two error strings are no longer in the binary (a gate checks). The
 cost is the key exchange's arithmetic in software: an estimate of some
 hundreds of ms a handshake, not yet measured on a panel – the virtual
@@ -114,9 +115,42 @@ what it held then:
 (Illustrative.) The arena is 128 KB; `least` is its least free since boot,
 so a leak across sessions shows as it falling.
 
+## The crypto arena, really used (0.76.0-rc10)
+rc9's probe on the bench: ssh answered on One and Two (the key exchange in
+software works), and right after, every panel's internal RAM least-ever
+read 10 KB, where it had been 41–43 KB through every cast; the arena line
+said `least 130200` – its size, never drawn from. rc8's One had been at 1
+KB, and its refusals' `failed to calculate mp_mod()` was the hardware
+maths failing an allocation.
+
+The cause: `WOLFSSL_TRACK_MEMORY` (below – the switch that sends wolfSSL's
+`XMALLOC` through the allocators at all on FreeRTOS) also makes
+`wolfCrypt_Init()`'s first call run `InitMemoryTracker()`, which calls
+`wolfSSL_SetAllocators(TrackMalloc, …)`. `wolfSSH_Init()` makes that call,
+and `wh_ssh_start()` made it after setting the arena's allocators: the
+tracker replaced them, and `TrackMalloc` is `pvPortMalloc` – internal RAM
+for small blocks. Every handshake's big numbers and buffers have been in
+internal RAM since the port.
+
+rc10: `wolfCrypt_Init()` first (the tracker goes in), then the arena's
+allocators, then `wolfSSH_Init()` (its `wolfCrypt_Init()` is a no-op past
+the first, by its count). Nothing allocates in between on this build
+(`wolfCrypt_Init`'s rest makes mutexes only; the debug options that would
+log are off). `wolfSSL_GetAllocators()` confirms they stayed, and `ssh`
+says so:
+
+             crypto arena: 120832 B free (largest 118784), least 64512
+             wolfSSL allocates there (rc10)
+
+The sshkeys host test models the tracker (a stand-in `wolfCrypt_Init`
+whose first call installs other allocators) and fails on rc9's
+`wh_ssh.c`.
+
 ## PSRAM placement (the watch's law, applied)
 - wolfSSL/wolfSSH crypto arena: 128 KiB private multi_heap in PSRAM,
-  mutex-guarded, ALL wolf allocation routed via wolfSSL_SetAllocators;
+  mutex-guarded, ALL wolf allocation routed via wolfSSL_SetAllocators
+  (only from 0.76.0-rc10: before it, wolfCrypt_Init's memory tracker
+  replaced them - "The crypto arena, really used");
   fallback chain arena -> general PSRAM -> internal. Condition B
   (WOLFSSL_TRACK_MEMORY) is set GLOBALLY in the top CMakeLists so the
   managed components honor the allocators - without it the arena is

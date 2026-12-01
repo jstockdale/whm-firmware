@@ -141,6 +141,7 @@ class FakePanel:
         self.strip = None           # (rc8) the columns it shows: 64 x strip (None: rc7)
         self.clock = False          # (rc9) GET /stream/clock: the shared TSF (False: rc8)
         self.delay = 0.0            # (rc9) seconds every frame upload takes (a slow link)
+        self.ring = None            # (rc10) (slots, ahead ms) GET /stream/clock says (None: rc9)
         self.peers = []
         self.queries = []           # ("frame"|"sound", {query})
         self.old = False
@@ -218,7 +219,8 @@ class FakePanel:
                 if u.path == "/stream/clock" and fp.clock:          # (rc9) the TSF
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
-                    return self.reply(200, "tsf %d\n" % fake_tsf())
+                    return self.reply(200, "tsf %d\n%s" % (fake_tsf(), "slots %d\nahead %d\n" %
+                                                           fp.ring if fp.ring else ""))
                 if u.path == "/stream/peers" and not fp.old:      # (rc7)
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
@@ -259,6 +261,8 @@ class FakePanel:
                             fp.sound_bad += 1
                         return self.reply(400, "the body is not n Opus packets of 20 ms at 48 kHz")
                     import time
+                    if fp.clock and q.get("due"):                       # (rc10) its lead here
+                        q["_left"] = (int(q["due"]) - fake_tsf()) // 1000
                     with fp.lock:
                         fp.sound.append((sid, s0, pts, n, skip, pk, time.time()))
                         fp.queries.append(("sound", q))
@@ -283,6 +287,8 @@ class FakePanel:
                     dec = jpeg_decode if enc == "jpeg" else rle_decode if enc == "rle" else None
                     px = dec(body, w, h) if dec and 1 <= w <= 512 and 1 <= h <= 64 else None
                     ok = px is not None
+                    if fp.clock and q.get("due"):                       # (rc10) its lead here
+                        q["_left"] = (int(q["due"]) - fake_tsf()) // 1000
                     fp.frames.append((w, h, int(q.get("pts", -1)), ok, enc, len(body)))
                     fp.queries.append(("frame", q))
                     if ok:

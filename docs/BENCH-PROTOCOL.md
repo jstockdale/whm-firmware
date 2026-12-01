@@ -503,6 +503,26 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        stamped: ...`; the watcher's summary: no panel cut for more than a
        second at a time, `re-arms` 0 or a few, `allocations failed 0`,
        internal RAM least above 8 KB.
+17. (0.76.0-rc10) The cushion and the holds. Three panels on rc10 and
+    rc10's whmcast and watcher (`whm_rc10_update.sh`); Three's key on its
+    card (`fleet @Three ssh addkey sd ssh-ed25519 <base64>` from One).
+    `whm_probe_rc10.sh` (~7 min) first says this computer's link (Wi-Fi,
+    power save) and pings the router and every panel 10 s with nothing
+    casting, then 16's matrix, busy at rc9's 800 ms lead beside rc10's,
+    each run pinged beside.
+    a. The network. PASS: no ping over 300 ms with nothing casting. If
+       the router's pings hold too, the hold is this computer's link; if
+       only the panels', the access point's side - record both.
+    b. Every run: whmcast says `lead 1300 ms, the sound's 1300 - the
+       panels' ring 34 frames, 1500 ms ahead`; in the table every panel's
+       drew/sent within a few frames and `held` small. Where the replies
+       were held, the run still keeps its quality (no fall to 35 from
+       holds alone) and the busy run at rc10's lead draws more than at 800.
+    c. ssh: PASS: every panel `answers` (Three with its key), and `heap=`
+       in One's `status brief` the same before and after (rc9: 43 -> 10
+       KB); One's `ssh` says `wolfSSL allocates there (rc10)`.
+    d. The page through `--serve` (1000 ms) with the watcher beside: no
+       cut over a second while the pings show no hold.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after
@@ -515,7 +535,8 @@ panel's `media status` after each cast of 14c, and the relayed row;
 (rc8) whmcast's figures and every panel's status after each cast of
 15c, and One's `ssh` status at the end; (rc9) the probe's folder (the
 table, every `watch-*` and `cast-*` file, `ssh-*.txt`) and the
-watcher's summary from 16d.
+watcher's summary from 16d; (rc10) the probe's folder with its `ping-*`
+files, and One's `status brief` before and after the ssh step.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the
