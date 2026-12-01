@@ -758,39 +758,38 @@ come:
     worst 9), due left as the panel took them 1297 ms (its lines' least 1262), the way there
     3 ms at most; quality 90..90 (mean 90); TCP: 0 retransmitted, round trip 0 ms (p95 0)
 
-- **What waits, waits in whmcast.** No record is begun while more than
-  4 KB is unsent in the socket (a panel's window is 11.5 KB: under 16 KB
-  is ever on its way), so a frame's due is still watched while it waits,
-  and one whose due passes is dropped, not sent. The mark is whmcast's own
-  (it asks the kernel what is unsent); the socket's send buffer is made
-  large and is never what a record waits on – with the kernel's own mark
-  (`TCP_NOTSENT_LOWAT`) a record begun under it waited there for its second
-  half, and was written whole after its due.
-- **The way there.** Two measures. The kernel's: the bytes this connection
-  has out and unsent, at the rate they have been leaving – known before a
-  record is written, and held against every record. The panel's: its lines
-  say how much of the due was left as it took the frames, whmcast knows how
-  far ahead each was written, the difference is the way there (a quarter
-  more; it fades 1–1.5 s after the last line) – held only against a record
-  that had to wait for the socket. A frame that cannot be there by its due
-  is dropped here rather than sent late.
-- **A stall is not a slow link.** A stall (a packet the air lost, a radio
-  away) acknowledges nothing for its length and then everything; a slow
-  link acknowledges all the time, slowly. Nothing acknowledged for 300 ms
-  while bytes are out is a stall: counted ("long waits ridden out"), and
-  it moves nothing – not the quality, not the way there (the frames that
-  sat it out arrive with little left: measured from them the way there
-  *is* the stall), not what the panel's lines say of those frames. Three
-  stalls begun within 3 s are the link's own way, and count as a slow
-  link's waits. rc11 as first written measured the way there off the
-  frames behind a stall and held it against an empty socket: after a 1.2 s
-  stall the stream had ridden out (every frame behind it in time), it
-  dropped the next 1.5 s of frames and took the quality from 90 to 35 (the
-  review of 2026-12-01, F1; `tools_test.py`, "a stall is not a slow link").
-- **The quality** follows how long a frame waited to go (over 90% of the
-  frame interval, and staying there), a frame dropped here, a frame the
-  panel took with under 40% of the lead left or found late: down 10; up 3
-  after a second of frames that went at once.
+- **What waits, waits in whmcast - and goes while its due can be met.**
+  No record is begun while more than 4 KB is unsent in the socket (a
+  panel's window is 11.5 KB: under 16 KB is ever on its way). It waits
+  there, in order, until the socket takes it or its due passes - less only
+  the connection's own round trip, 0.1 s at most. The mark is whmcast's
+  own (it asks the kernel what is unsent); the socket's send buffer is
+  made large and is never what a record waits on.
+- **Nothing is dropped on a guess** (after rc11; the owner's rc11 probe).
+  rc11 dropped a record that "would not be there by its due" - by the
+  kernel's figures (the bytes out at the rate they had been leaving) and
+  by the way there the panel's lines showed. On the owner's network both
+  said "never" for as long as a stall lasted and a second after it: of
+  One's 148 frames dropped in a 400-frame cast none had run out of time,
+  104 were dropped within 0.4 s of being queued. The lead is there to ride
+  a stall out; what does arrive late the panel drops, as it always has.
+  The way there is still measured and said (whmcast's line), not acted on.
+- **A stall is not a slow link, however often it comes.** A stall (a
+  packet the air lost, a radio away) acknowledges nothing for its length
+  and then everything. Nothing acknowledged for 300 ms while bytes are out
+  is a stall - the connection's, found at every look at the socket,
+  counted once ("long waits ridden out") - and the frames coded before it
+  ended move nothing: not the quality, not what the panel's lines say of
+  them.
+- **A hiccup is not a slow link either.** A slow link is one whose queue
+  never empties: the quality goes down 10 when, over the last second
+  (eight frames at least), even the frame that waited least waited over
+  90% of the frame interval - or a frame's due passed here, or the panel
+  took one with under 40% of the lead left, or found one late; up 3 after
+  a second in which half the frames went at once and none was lost. rc11
+  took every wait over 90% of the interval (45 ms at 20 fps) for a slow
+  link: on a link with round trips of 100-500 ms the quality went to 35
+  within a second and stayed.
 - **A refusal.** A panel that has no stream (404) gets a request a frame;
   400, 401 and 409 end the cast as a refused request does; 503 is tried
   again, and after eight in a row (2 s and more) that panel gets requests.

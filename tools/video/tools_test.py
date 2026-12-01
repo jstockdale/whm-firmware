@@ -823,48 +823,38 @@ try:
           "frame to every panel (%s of %s, none past due); a request a frame (--transport request, "
           "rc10's way) loses those behind each hold (%s of %s)" % (
               got_s, m.group(1) if m else "?", got_r, m2.group(1) if m2 else "?"))
-    # a slow link (Two takes its stream's bytes at a rate: fake_panel.rate).
-    # 36 KB/s: the cast at quality 90 is 45 (the frames 28, the sound 17) -
-    # Two's quality comes down until it fits, and nothing is late
-    def slow_cast(rate):
-        reset_push()
-        two.rate = rate
-        rc, out = direct_cast("--size", "192x64", "--qmin", "40")
-        two.rate = 0
-        qs = dict((n, (int(lo), int(hi))) for n, lo, hi in
-                  re.findall(r"whmcast:   (\w+): .*?quality (\d+)\.\.(\d+)", out))
-        lt = [int(q["_left"]) for k, q in two.queries if k == "frame" and "_left" in q]
-        n3 = len([q for k, q in three.queries if k == "frame"])
-        m = re.search(r"done - (\d+) sent", out)
-        return rc, out, qs, lt, n3, int(m.group(1)) if m else -1
-    rc, out, qs, lt, n3, sent = slow_cast(36000)
-    check(rc == 0 and qs.get("Two", (90, 90))[0] <= 80 and qs.get("Three") == (90, 90) and
-          n3 == sent and len(lt) >= sent - 3 and sum(1 for x in lt if x < 0) <= 2,
-          "(rc11) a stream over a slow link (Two takes 36 KB a second; the cast at quality 90 is "
-          "45): Two's quality comes down until its frames fit (%s) and they reach it in time (%d "
-          "of %d, %d late, the least due left %s ms); Three unharmed (%d frames, quality %s)" % (
-              "%d..%d" % qs.get("Two", (0, 0)), len(lt), sent, sum(1 for x in lt if x < 0),
-              min(lt) if lt else "?", n3, "%d..%d" % qs.get("Three", (0, 0))))
-    # 24 KB/s: slower than the cast at any quality (the sound alone is 17).
-    # What cannot be there by its due is dropped in whmcast, where the due is
-    # watched - and some get through late while the way there is still being
-    # learned from the panel's lines (2-10 of 17-20 over the runs: counted
-    # and said, not bounded - the panel shows none of them). This link takes
-    # its bytes at the READER, where no sender sees the backlog, and its
-    # acknowledgements come in bursts that read as stalls; a real slow
-    # link's backlog is in this computer's own socket, where the kernel's
-    # figures (s_drain) say it at once - which only a real link can show
-    rc, out, qs, lt, n3, sent = slow_cast(24000)
-    late = sum(1 for x in lt if x < 0)
-    check(rc == 0 and qs.get("Two", (90, 90))[0] <= 70 and qs.get("Three") == (90, 90) and
-          n3 == sent and lt and min(lt) > -1300 and len(lt) <= sent - 5 and
-          re.search(r"Two \d+ frames, .*?past due before they went", out) is not None,
-          "(rc11) ...and over one too slow for the cast at any quality (24 KB a second; the sound "
-          "alone is 17): what cannot be there by its due is dropped here once the way there is "
-          "known - from the panel's lines, a way's length behind (%d of %d went, the rest "
-          "dropped here; %d of those that went reached it late, the least due left %s ms); "
-          "quality %s; Three unharmed (%d frames)" % (
-              len(lt), sent, late, min(lt) if lt else "?", "%d..%d" % qs.get("Two", (0, 0)), n3))
+    # (a link slower than the cast: the virtual fleet's cast shapes Two's own
+    # link - tools/vfleet. A fake that READS slowly is no slow link: its
+    # backlog is the reader's, its acknowledgements come in bursts)
+    # A HICCUP IS NOT A SLOW LINK EITHER (the owner's rc11 probe): at 20 fps
+    # Two takes nothing for 280 ms before every eighth frame - a retry
+    # burst, a round trip of a few hundred ms; under the 300 ms of a stall.
+    # Each time five frames queue and the queue empties again: no frame is
+    # lost, and the quality stays where it was. rc11 took the waits (over
+    # 90% of the frame interval, their average too) for a slow link and
+    # went down a step each time it could (this cast: 80..90; on the
+    # owner's network 35 within a second, and there it stayed)
+    reset_push()
+    two.read_hold = dict((k, 0.28) for k in range(6, 56, 8))
+    for f in (one, two, three):
+        with f.lock:
+            f.frames.clear(); f.sound.clear(); f.queries.clear()
+    rc, out = run("whmcast.py", "--host", oh, "--file", clipa, "--fps", "20", "--token", TOK,
+                  "--size", "192x64")
+    two.read_hold = {}
+    qs = dict((n, (int(lo), int(hi))) for n, lo, hi in
+              re.findall(r"whmcast:   (\w+): .*?quality (\d+)\.\.(\d+)", out))
+    lt = [int(q["_left"]) for k, q in two.queries if k == "frame" and "_left" in q]
+    m = re.search(r"done - (\d+) sent", out)
+    sent = int(m.group(1)) if m else -1
+    wt = re.search(r"Two: streamed - .*?a frame waited \d+ ms to go \(p95 (\d+), worst (\d+)\)", out)
+    check(rc == 0 and len(lt) == sent and lt and min(lt) > 800 and qs.get("Two") == (90, 90) and
+          wt and int(wt.group(2)) >= 100 and not re.search(r"Two \d+ frames, \d+ (late|past)", out),
+          "(rc11b) a hiccup is not a slow link: at 20 fps Two takes nothing for 280 ms before "
+          "every eighth frame - the frames queue (the longest wait %s ms) and the queue empties: "
+          "every frame reaches it (%d of %d, the least due left %s ms), none dropped here, the "
+          "quality %s" % (wt.group(2) if wt else "?", len(lt), sent, min(lt) if lt else "?",
+                          "%d..%d" % qs.get("Two", (0, 0))))
     # A STALL IS NOT A SLOW LINK (the review of 2026-12-01, F1): Two takes
     # nothing for 1.2 s, once - the stream rides it out (the frames behind
     # it arrive with less left, all in time), and every frame AFTER it goes
@@ -882,7 +872,7 @@ try:
     sent = int(m.group(1)) if m else -1
     check(rc == 0 and len(lt) >= sent - 1 and sum(1 for x in lt if x < 0) == 0 and
           qs.get("Two") == (90, 90) and lt and min(lt) < 400 and lt[-1] > 1200 and
-          "long waits ridden out" in out,
+          "long waits ridden out" in out and not re.search(r"Two \d+ frames, \d+ (late|past)", out),
           "(rc11) a stall is not a slow link: Two takes nothing for 1.2 s - the frames behind it "
           "arrive with less left (the least %s ms), none late, and those after it go as before "
           "(%d of %d reached it, the last with %s ms left; quality %s, the stall counted and "

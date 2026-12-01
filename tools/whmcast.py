@@ -481,10 +481,9 @@ class Member:
         self.s_n = collections.Counter()          # written, streams, stalls, refused opens
         self.s_lag = []                           # ms from put() to written, the last 4096
         self.s_left_least, self.s_late_seen = None, 0
-        self.drain_max = 0.0              # (rc11) ms: the most the connection held ahead of a record
         self.s_ack = [None, 0, 0.0]       # the socket, its bytes acknowledged, when that last moved
         self.stalls = collections.deque(maxlen=8)  # when each stall began (s_poll)
-        self.lag_avg = 0.0
+        self.lags = collections.deque()   # (when, the frame's wait or None, dropped): the last second
         # (rc11) THE WAY THERE: how long a frame takes from its last byte here to
         # the panel's taking it - the lead it was written with less the due left
         # the panel says it took it with
@@ -882,17 +881,6 @@ class Member:
             self.fleet.fail(back)
         return False
 
-    def s_guard(self):
-        """(rc11) seconds a record needs to get there, as the panel's lines
-        last showed (a quarter more); known for a second after a line, then
-        fading over half a second - with nothing written nothing is on its
-        way, and the next record is the measure again. What the socket and
-        the panel's window hold is ahead of every record written: a frame
-        that cannot be there by its due is dropped here, not sent late"""
-        age = time.monotonic() - self.transit_t
-        tr = self.transit_ms * (1.0 if age < 1.0 else max(0.0, 1.0 - (age - 1.0) / 0.5))
-        return 1.25 * tr / 1000.0
-
     def s_poll(self, sk):
         """the socket's TCP_INFO - and (rc11) STALL OR SLOW LINK: how long
         nothing was acknowledged while bytes were out. A stall (the air
@@ -917,62 +905,48 @@ class Member:
             # burst once it is over, their own waits acknowledged at once
             # (the first full gate run: such a stall was never counted, and
             # the frames' long waits took the quality down twice). While it
-            # lasts, the frames coded so far are its own (hold_seq) - unless
-            # it is the third to begin within 3 s: then that is how this
-            # link goes, and smaller frames are what gets through it
+            # lasts, the frames coded so far are its own (hold_seq) -
+            # however often it comes: rc11 took the third stall in 3 s for
+            # "how this link goes" and a slow link's wait; on the owner's
+            # network they come that often, and the quality sat at 35
             if not self.stalls or self.stalls[-1] != a[2]:
                 self.stalls.append(a[2])
                 self.holds += 1
-            if sum(1 for t in self.stalls if t > now - 3.0) < 3 and self.fleet:
+            if self.fleet:
                 self.hold_seq = max(self.hold_seq, self.fleet.seq)
         return ti
 
-    @staticmethod
-    def s_drain(ti):
-        """(rc11) seconds until what this connection already carries is
-        there: the bytes sent and not acknowledged and those not sent yet,
-        at the rate the kernel has seen the far end take them (TCP_INFO's
-        delivery rate). The panel's lines say the same a way's length
-        later (s_guard): on a link slower than the cast this is known at
-        once, before the first frame that cannot make it is written."""
-        rate, ahead = ti.get("rate", 0), ti.get("unacked", 0) + ti.get("notsent", 0)
-        return min(5.0, ahead / float(rate)) if rate > 0 and ahead > 0 else 0.0
-
     def s_write(self, rec, deadline, guard=True):
         """the record into the socket, whole or not at all: "sent", "past
-        due" (it waited for the socket until its due passed, or what is
-        already on its way will not be there before it - guard: not
-        started), "stalled" (nothing moved for PUSH_STALL_S: the connection
-        is dropped, a new one next) or "broke" """
+        due" (its due passed while it waited for the socket: not started),
+        "stalled" (nothing moved for PUSH_STALL_S: the connection is
+        dropped, a new one next) or "broke".
+
+        NOTHING IS DROPPED ON A GUESS (the owner's rc11 probe, 2026-12-01).
+        rc11 dropped a record that "would not be there by its due": by the
+        kernel's figures (the bytes out at the rate they had been leaving)
+        and by the way there the panel's lines showed. On his network -
+        this computer's own Wi-Fi leg: 59% of its frames sent again, 2.7%
+        lost for good, a stall of 0.3-1.6 s every second or two - both
+        guesses said "never" for as long as a stall lasted and a second
+        after it: of One's 148 frames dropped in a 400-frame cast NONE had
+        run out of time, 104 were dropped within 0.4 s of being queued,
+        some at once, with a second of their lead left - frames a stall
+        over a moment later would have let through in time. The lead is
+        there to ride a stall out: a record waits here, in order, while
+        its due can still be met - less only the connection's own round
+        trip (at most 0.1 s) - and what does arrive late the panel drops,
+        as it always has. guard=False: the end record, its due as given"""
         sk = self.sock
         if sk is None:
             return "broke"
-        # what the socket has not sent yet: wait for it here, the due watched
-        waited = False                    # this record had to wait for the socket
-        while True:
+        while True:                       # what the socket has not sent yet: waited for here
             ti = self.s_poll(sk)
-            if not ti:
-                break
-            # will it be there by its due? What the kernel still holds of
-            # this connection, at the rate it leaves (s_drain) - and, only
-            # for a record that had to wait for the socket, the way there the
-            # panel's lines showed (s_guard). Never the lines' alone: the frames that sat
-            # out a stall arrive with little left, the way there measured
-            # from them IS the stall, and guarding an empty socket with it
-            # dropped every frame for 1.5 s after a 1.2 s stall the stream
-            # itself had ridden out - and stepped the quality down for each
-            # (the review of 2026-12-01, F1)
-            backed = ti.get("notsent", 0) > PUSH_LOWAT
-            waited = waited or backed
-            drain = self.s_drain(ti)
-            self.drain_max = max(self.drain_max, drain * 1000.0)
-            if guard and time.monotonic() + (max(self.s_guard(), drain) if waited else drain) \
-                    > deadline:
+            rtt = min(0.1, ti["rtt_ms"] / 1000.0) if ti and guard else 0.0
+            if time.monotonic() + rtt > deadline:
                 return "past due"
-            if not backed:
+            if not ti or ti.get("notsent", 0) <= PUSH_LOWAT:
                 break
-            if not guard and time.monotonic() > deadline:
-                return "past due"
             if self.sock is not sk:
                 return "broke"
             time.sleep(0.002)
@@ -1002,17 +976,26 @@ class Member:
         """(rc11) the adaptive quality for a stream. There is no reply to
         time: the signal is how long a frame waited to go - from put() to
         its last byte in the socket, which takes no record while more than
-        PUSH_LOWAT is unsent, so a link slower than the cast shows as lag -
-        and what the panel says of the frames it took (fb: the least due
-        left since its line before, the frames it found late). Down 10 when
-        a frame went past due here, or the lag is over 90% of the interval
-        and stays there (its average too), or the panel took a frame with
-        under 40% of the lead left, or found one late; up 3 after a second
-        of frames that went at once. One step a frame coded after the last
-        step, as ever; nothing acknowledged for HOLD_MS while bytes are out
-        (s_poll) is a stall, not a slow link: counted, and the frames coded
-        before it ended move nothing. Three stalls begun within 3 s are the
-        link's own way: from the third they count as a slow link's waits."""
+        PUSH_LOWAT is unsent - and what the panel says of the frames it
+        took (fb: the least due left since its line before, the frames it
+        found late).
+
+        A SLOW LINK IS ONE WHOSE QUEUE NEVER EMPTIES (the owner's rc11
+        probe). rc11 called a link slow when a frame's wait and its running
+        average passed 90% of the frame interval - 45 ms at 20 fps. On a
+        link that hiccups (his: round trips of 100-500 ms, a retry burst
+        every second) every hiccup was that, each took 10 off, and the 3
+        back needed a whole second without one: the quality went to 35 in
+        a second and stayed. A hiccup's queue empties again; a slow link's
+        does not. So: down 10 when, over the last second (8 frames at
+        least), even the frame that waited least waited over 90% of the
+        interval - or a frame's due passed here, or the panel took one
+        with under 40% of the lead left or found one late; up 3 after a
+        second in which half the frames went at once and none was lost.
+        One step a frame coded after the last step, as ever. Nothing
+        acknowledged for HOLD_MS while bytes are out (s_poll) is a stall,
+        not a slow link: counted, and the frames coded before it ended
+        move nothing."""
         fl = self.fleet
         if not (ADAPT and fl and fl.adapt_on):
             return
@@ -1020,20 +1003,24 @@ class Member:
         lead = fl.lead_ms
         if seq is not None and seq <= self.hold_seq:      # a stall's own (s_poll)
             return
-        if lag_ms is not None:
-            self.lag_avg = 0.8 * self.lag_avg + 0.2 * lag_ms
-        slow = lag_ms is not None and lag_ms > 0.9 * iv and self.lag_avg > 0.9 * iv
+        now = time.monotonic()
+        w = self.lags
+        w.append((now, lag_ms, dropped))
+        while len(w) > 8 and w[0][0] < now - 1.0:
+            w.popleft()
+        full = len(w) >= 8 and now - w[0][0] >= 0.9       # a second of frames to judge by
+        went = [l for _, l, d in w if l is not None]
+        slow = full and went and min(went) > 0.9 * iv
         short = fb is not None and ((fb[0] is not None and fb[0] < 0.4 * lead) or fb[1] > 0)
         if dropped or slow or short:
-            self.good = 0
             if seq is None or seq >= self.seq_step:
                 self.qual = max(QMIN, self.qual - 10)
                 self.seq_step = fl.seq + 1
-        elif lag_ms is not None:
-            self.good += 1
-            if self.good >= max(5, int(fl.fps)) and lag_ms < 0.5 * iv:
-                self.qual = min(self.qmax, self.qual + 3)
-                self.good = 0
+                w.clear()                                  # the step's effect: judged afresh
+        elif full and not any(d for _, _, d in w) and \
+                2 * sum(1 for l in went if l < 0.5 * iv) >= len(w):
+            self.qual = min(self.qmax, self.qual + 3)
+            w.clear()
         self.qlo, self.qhi = min(self.qlo, self.qual), max(self.qhi, self.qual)
 
     def run_stream(self):
