@@ -560,8 +560,9 @@ try:
             return 200, "ok seq %d, due +400 ms, tsf 1000, rle %d B queued" % (len(posts), len(body))
 
     class StubFleet:
-        def __init__(self, host, tok, want=True):
+        def __init__(self, host, tok, want=True, fps=10, quality=90):
             self.direct, self.strips, self.strip, self.me = True, True, 0, "One"
+            self.stamped = False             # (rc9) the ingest stamps here
             fl_.append(self)
 
         def say(self):
@@ -601,6 +602,96 @@ try:
           "(rc8) a member refusing while a frame's strips are coded: the ingest's strip still goes "
           "with direct=1, the next frames whole and relayed, the cast goes on (%r)" %
           [q.split("?")[1][:60] for q in posts])
+    # ---- (0.76.0-rc9) THE SENDER KEEPS THE CLOCK: every panel answers GET
+    # /stream/clock - whmcast stamps every frame's and bundle's due on it and
+    # sends every panel, One too, its own strip and the sound, via One (One's
+    # own name), the seq its own; nothing goes with direct=1
+    for i, f in enumerate((one, two, three)):
+        f.clock, f.strip = True, i
+    rc, out = direct_cast("--size", "192x64")
+    fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+    sq = {f.name: [q for k, q in f.queries if k == "sound"] for f in (one, two, three)}
+    n1 = len(fq["One"])
+    same_seq = all([q.get("seq") for q in fq["One"]] == [q.get("seq") for q in fq[n]] and
+                   [q.get("due") for q in fq["One"]] == [q.get("due") for q in fq[n]] for n in fq)
+    shape = all(q.get("via") == "One" and "direct" not in q and q.get("x") == str(64 * i) and
+                q.get("w") == "64" for i, n in enumerate(("One", "Two", "Three")) for q in fq[n])
+    # the dues on one anchor: due - pts*1000 the same for every frame and bundle
+    anch = {int(q["due"]) - 1000 * int(q["pts"]) for n in fq for q in fq[n]} | \
+        {int(q["due"]) - int(q["pts"]) for n in sq for q in sq[n]}
+    check(rc == 0 and n1 >= 25 and shape and same_seq and len(anch) == 1 and
+          sq["One"] and sq["Two"] and sq["Three"] and "stamped: whmcast keeps the clock" in out and
+          "each its own strip (One 0, Two 1, Three 2)" in out,
+          "(rc9) stamped: every panel (One too) is sent its strip with whmcast's due, via One, one seq "
+          "for all; the sound to every panel; frames and sound on one anchor (%d frames; anchors %d)" %
+          (n1, len(anch)))
+    m = re.search(r"done - (\d+) sent, (\d+) accepted, (\d+) skipped", out)
+    check(rc == 0 and m and int(m.group(3)) <= 1 and "the fleet's clock to within" in out,
+          "(rc9) ...the clock asked of the panels, the pace kept (%s)" % (m.group(0) if m else out[-200:]))
+    # One stalls 1 s on its 6th frame: Two and Three are sent every frame, the
+    # sender keeps its pace; One drops what passed its due
+    one.stall = {5: 1.0}
+    rc, out = direct_cast("--size", "192x64", "--lead", "400")
+    one.stall = {}
+    fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+    m = re.search(r"done - (\d+) sent, (\d+) accepted, (\d+) skipped", out)
+    sent = int(m.group(1)) if m else -1
+    check(rc == 0 and m and int(m.group(3)) <= 1 and len(fq["Two"]) == sent and
+          len(fq["Three"]) == sent and len(fq["One"]) < sent and "One" in out and
+          "past due before they went" in out,
+          "(rc9) One stalls 1 s: Two and Three are sent all %d frames, the sender keeps its pace; One "
+          "drops what passed its due (%d sent to it)" % (sent, len(fq["One"])))
+    # adaptive quality: Two's link slow (every upload 0.12 s at 10 fps): its
+    # quality falls to --qmin, the others' stay; the figures say so
+    two.delay = 0.12
+    rc, out = direct_cast("--size", "192x64", "--qmin", "40", "--lead", "1000")
+    two.delay = 0.0
+    mt = re.search(r"Two: .*quality (\d+)\.\.(\d+)", out)
+    m3 = re.search(r"Three: .*quality (\d+)\.\.(\d+)", out)
+    sz = {f.name: [r[5] for r in f.frames] for f in (two, three)}
+    late2 = sum(sz["Two"][-10:]) / max(1, len(sz["Two"][-10:]))
+    late3 = sum(sz["Three"][-10:]) / max(1, len(sz["Three"][-10:]))
+    check(rc == 0 and mt and m3 and int(mt.group(1)) == 40 and int(m3.group(1)) >= 80 and
+          late2 < late3,
+          "(rc9) adaptive quality: Two's slow link takes its quality down to --qmin (%s), Three's "
+          "stays (%s); Two's last frames %.0f B, Three's %.0f B" % (
+              "quality %s..%s" % mt.groups() if mt else "?",
+              "quality %s..%s" % m3.groups() if m3 else "?", late2, late3))
+    # ...and one stall is not a slow link: Two stalls 1 s once (lead 400 ms):
+    # the frames queued behind it pass their due - one step down, not one a
+    # frame (they were coded before the step); its uploads otherwise quick
+    two.stall = {5: 1.0}
+    rc, out = direct_cast("--size", "192x64", "--qmin", "40", "--lead", "400")
+    two.stall = {}
+    mt = re.search(r"Two: .*quality (\d+)\.\.(\d+)", out)
+    md = re.search(r"Two \d+ frames(?:, (\d+) late)?(?:, (\d+) past due before they went)?", out)
+    behind = sum(int(x or 0) for x in md.groups()) if md else 0
+    check(rc == 0 and mt and behind >= 3 and int(mt.group(1)) >= 80,
+          "(rc9) one stall is not a slow link: Two stalled 1 s, %d frames late or past due behind "
+          "it, its quality one step down at most (%s)" % (
+              behind, "quality %s..%s" % mt.groups() if mt else "?"))
+    # a panel before rc9 (no clock): rc8's direct lane, One stamps - and said
+    three.clock = False
+    rc, out = direct_cast()
+    oq = [q for k, q in one.queries if k == "frame"]
+    check(rc == 0 and oq and all(q.get("direct") == "1" for q in oq) and
+          "before 0.76.0-rc9 (no /stream/clock)" in out,
+          "(rc9) a panel before rc9: One stamps, as in rc8, and whmcast says why")
+    three.clock = True
+    rc, out = direct_cast("--clock", "ingest")
+    oq = [q for k, q in one.queries if k == "frame"]
+    check(rc == 0 and oq and all(q.get("direct") == "1" for q in oq) and "direct: One stamps" in out,
+          "(rc9) --clock ingest: rc8's way on an rc9 fleet")
+    # --log: a row for every frame and bundle to every panel
+    lg = os.path.join(tmp, "cast.csv")
+    rc, out = direct_cast("--log", lg)
+    rows = open(lg).read().splitlines() if os.path.exists(lg) else []
+    names = {r.split(",")[1] for r in rows[1:] if r.count(",") > 3}
+    check(rc == 0 and len(rows) > 60 and rows[0].startswith("t,panel,kind,k,pts_ms,seq,quality") and
+          names == {"One", "Two", "Three"},
+          "(rc9) --log: a CSV row for every frame and bundle to every panel (%d rows)" % len(rows))
+    for f in (one, two, three):
+        f.clock, f.strip = False, None
     for f in (one, two, three):
         f.close()
 finally:

@@ -275,6 +275,14 @@ void *F(heap_caps_malloc)(size_t n, uint32_t c) { (void)c; return malloc(n); }
 void *F(heap_caps_calloc)(size_t a, size_t b, uint32_t c) { (void)c; return calloc(a, b); }
 void F(heap_caps_free)(void *p) { free(p); }     /* (rc9) the keys task's job */
 size_t F(heap_caps_get_free_size)(uint32_t c) { (void)c; return 4u << 20; }
+/* (0.76.0-rc9) the panel's line in 'media status' */
+size_t F(heap_caps_get_minimum_free_size)(uint32_t c) { (void)c; return 3u << 20; }
+size_t F(heap_caps_get_largest_free_block)(uint32_t c) { (void)c; return 1u << 20; }
+int F(heap_caps_register_failed_alloc_callback)(void (*cb)(size_t, uint32_t, const char *))
+{
+    (void)cb;
+    return 0;                             /* ESP_OK */
+}
 
 /* ---- the panel: HUB75 double buffer (draws hit the back; flip swaps
         indices and copies nothing, as esp-hub75's GdmaDma does) -------- */

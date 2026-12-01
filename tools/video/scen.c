@@ -297,6 +297,15 @@ typedef struct {
     void *ctx;
     int strips;                   /* (rc8) each panel its own strip (x=) */
 } cast_t;
+/* (0.76.0-rc9) A STALL ON ONE PANEL'S UPLOADS: its requests held from
+   `from` to `to` (sim time) - the bench's 0.3-1.3 s stalls of One - in the
+   ingest's own requests (cast_task, la_snd_task) and, stamped, in that
+   panel's member queue */
+static struct { int u; int64_t from, to; } g_stall = { -1, 0, 0 };
+static void stall_wait(int u)
+{
+    if (u == g_stall.u && g_now >= g_stall.from && g_now < g_stall.to) sim_sleep(g_stall.to - g_now);
+}
 static void cast_task(void *arg)
 {
     cast_t *c = arg;
@@ -320,6 +329,7 @@ static void cast_task(void *arg)
         snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s%s", m->W, pts,
                  m->enc ? "&e=jpeg" : "", c->direct ? "&direct=1" : "");
         c->post_t[k] = g_now;
+        stall_wait(c->unit);                  /* (rc9) */
         int st = sim_http(c->unit, METHOD_POST, uri, body, blen, c->client_ip, resp, sizeof(resp));
         c->code[k] = st;
         if (st >= 0 && st < 600) c->codes[st]++;
@@ -755,6 +765,7 @@ static void la_snd_task(void *arg)
         if (at > g_now) sim_sleep(at - g_now);
         int n = snd_bundle(b, (int64_t)j * np * 960, np, a->plen);
         char r[220];
+        stall_wait(a->unit);                  /* (rc9) */
         int st = snd_post_x(a->unit, a->ip, a->sid, (int64_t)j * np * 960, (int64_t)j * np * 20000,
                             np, b, n, a->direct ? "&direct=1" : "", r, sizeof(r));
         if (st >= 0 && st < 600) a->codes[st]++;
@@ -1215,11 +1226,13 @@ static void dl_row(int direct, double fps, int secs, dl_res_t *res)
         }
         res->peers_ok = st == 200 && !strncmp(pr, "me One\nfw ", 10) && has == 2;
         if (!res->peers_ok) printf("    GET /stream/peers on One: %d\n%s\n", st, pr);
-        /* what a member refuses: a via that is no panel it hears, itself,
-           a frame without its seq, direct=1 beside a due */
+        /* what a member refuses: a via that is no panel it hears, a frame
+           without its seq, direct=1 beside a due. (rc9) Its own name it
+           takes: a sender that stamps the dues names the lane after a
+           panel, and that panel takes its own frames that way too */
         static const struct { const char *q; int code; const char *say; } k_bad[] = {
             { "&due=%lld&via=Zed&seq=7", 409, "via names no panel" },
-            { "&due=%lld&via=Two&seq=7", 409, "via names no panel" },
+            { "&due=%lld&via=Two&seq=7", 200, "direct, via Two" },
             { "&due=%lld&via=One", 400, "takes due" },
             { "&due=%lld&via=One&seq=7&direct=1", 400, "takes due" },
             { "&due=%lld&via=O%%20ne&seq=7", 400, "takes due" } };
@@ -1512,6 +1525,357 @@ static void s_strips(void)
           res[1].skb, res[1].kb);
     CHECK(res[1].http_status, "GET /stream/status: Two's 'media status' over HTTP with the token "
           "(its live, frames, ingest and direct lines), 401 without");
+}
+
+/* ============================ (0.76.0-rc9) THE SENDER KEEPS THE CLOCK
+   whmcast stamps every frame's and bundle's due itself - the anchor (a lead
+   after the first) plus its pts, on the panels' shared TSF (GET
+   /stream/clock) - and sends every panel, One too, its own strip and the
+   sound on a queue of its own: One takes them like the others, its own
+   name as the lane (via=One). Against rc8's direct lane, where every frame
+   first waits for One to stamp it: One's uploads stalled 1 s (the bench's
+   stalls were 0.3-1.3 s), the bench's air and upload, 20 fps of strips and
+   the sound. rc8: the stall stops the cast for every panel (the sender
+   waits on One), its frames are skipped, One re-anchors; rc9: Two and Three
+   draw every frame and play every packet, One loses what passed its due
+   while it stalled, nothing re-anchors. And rc9 at 30 fps, no stall. */
+#define ST_Q 64
+#define ST_MARGIN_US 30000                /* whmcast's DUE_MARGIN */
+typedef struct {
+    int u; cast_t *c; lasnd_t *a;
+    int fq[ST_Q], fh, fn, sq[ST_Q], sh, sn;
+    int f_ok, f_late, f_bad, f_drop, s_ok, s_late, s_bad, s_drop;
+    char last[200];
+    bool f_done, s_done;
+} st_mb_t;
+static st_mb_t g_st[HV_UNITS];
+static int64_t g_st_anchor, g_st_lead;
+static bool g_st_frames_done, g_st_sound_done;
+static void st_push(int *q, int *h, int *n, int *drop, int v)
+{
+    if (*n == ST_Q) { *h = (*h + 1) % ST_Q; (*n)--; (*drop)++; }
+    q[(*h + *n) % ST_Q] = v;
+    (*n)++;
+}
+static int st_pop(int *q, int *h, int *n)
+{
+    int v = q[*h];
+    *h = (*h + 1) % ST_Q;
+    (*n)--;
+    return v;
+}
+static void st_wait_tsf(int64_t tsf)       /* until One's TSF reads tsf */
+{
+    int64_t now = sim_tsf(0);
+    if (tsf > now) sim_sleep(tsf - now);
+}
+static void st_stamp_task(void *arg)        /* cast_stamped(): stamp, queue */
+{
+    cast_t *c = arg;
+    for (int k = 0; k < c->n; k++) {
+        uint32_t pts = (uint32_t)(k * 1000.0 / c->fps);
+        int64_t due = g_st_anchor + (int64_t)pts * 1000;
+        st_wait_tsf(due - g_st_lead);
+        c->post_t[k] = g_now;
+        c->due[k] = due;
+        c->seq[k] = 7000 + (uint32_t)k;
+        c->code[k] = 200;
+        c->ok++;
+        for (int u = 0; u < 3; u++) st_push(g_st[u].fq, &g_st[u].fh, &g_st[u].fn, &g_st[u].f_drop, k);
+    }
+    c->t_end = g_now;
+    c->done = true;
+    g_st_frames_done = true;
+}
+static void st_sound_task(void *arg)        /* Sound.run_stamped() */
+{
+    lasnd_t *a = arg;
+    const int np = a->npk;
+    for (int j = 0; j < a->nb; j++) {
+        int64_t due = g_st_anchor + (int64_t)j * np * 20000;
+        st_wait_tsf(due - g_st_lead);
+        a->due[j] = due;
+        a->ok++;
+        for (int u = 0; u < 3; u++) st_push(g_st[u].sq, &g_st[u].sh, &g_st[u].sn, &g_st[u].s_drop, j);
+    }
+    a->done = true;
+    g_st_sound_done = true;
+}
+static void st_frames_task(void *arg)       /* Member.run("frame"), One too */
+{
+    st_mb_t *b = arg;
+    cast_t *c = b->c;
+    for (;;) {
+        if (!b->fn) {
+            if (g_st_frames_done) break;
+            sim_sleep(200);
+            continue;
+        }
+        int k = st_pop(b->fq, &b->fh, &b->fn);
+        if (sim_tsf(b->u) > c->due[k] - ST_MARGIN_US) { b->f_drop++; continue; }   /* past due */
+        stall_wait(b->u);
+        movie_t *m = c->m;
+        int f = c->first + k;
+        uint32_t pts = (uint32_t)(k * 1000.0 / c->fps);
+        int sw = m->W - 64 * b->u < 64 ? m->W - 64 * b->u : 64;
+        char uri[224], r[200];
+        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s&x=%d&due=%lld&via=One&seq=%u",
+                 sw, pts, m->enc ? "&e=jpeg" : "", 64 * b->u, (long long)c->due[k], c->seq[k]);
+        int st = sim_http(b->u, METHOD_POST, uri, m->srle[(f % m->n) * m->ns + b->u],
+                          m->slen[(f % m->n) * m->ns + b->u], c->client_ip, r, sizeof(r));
+        if (st == 200) b->f_ok++;
+        else {
+            if (st == 503 && !strncmp(r, "late", 4)) b->f_late++;
+            else b->f_bad++;
+            snprintf(b->last, sizeof(b->last), "%d %s", st, r);
+        }
+    }
+    b->f_done = true;
+}
+static void st_sound_task_mb(void *arg)     /* Member.run("sound"), One too */
+{
+    st_mb_t *b = arg;
+    lasnd_t *a = b->a;
+    static uint8_t bb[HV_UNITS][10 * 1300];
+    const int np = a->npk;
+    for (;;) {
+        if (!b->sn) {
+            if (g_st_sound_done) break;
+            sim_sleep(200);
+            continue;
+        }
+        int j = st_pop(b->sq, &b->sh, &b->sn);
+        if (sim_tsf(b->u) > a->due[j] - ST_MARGIN_US) { b->s_drop++; continue; }
+        stall_wait(b->u);
+        int n = snd_bundle(bb[b->u], (int64_t)j * np * 960, np, a->plen);
+        char x[64], r[220];
+        snprintf(x, sizeof(x), "&due=%lld&via=One", (long long)a->due[j]);
+        int st = snd_post_x(b->u, a->ip, a->sid, (int64_t)j * np * 960, (int64_t)j * np * 20000, np,
+                            bb[b->u], n, x, r, sizeof(r));
+        if (st == 200) b->s_ok++;
+        else {
+            if (st == 503 && strstr(r, "late")) b->s_late++;
+            else b->s_bad++;
+            snprintf(b->last, sizeof(b->last), "%d %s", st, r);
+        }
+    }
+    b->s_done = true;
+}
+static bool st_all_done(void)
+{
+    for (int u = 0; u < 3; u++) if (!g_st[u].f_done || !g_st[u].s_done) return false;
+    return g_st_frames_done && g_st_sound_done;
+}
+typedef struct {
+    int posted, shown[HV_UNITS], snd_nb, got[HV_UNITS], reanchors, clean23;
+    int sent_frames, skipped;
+    int clock_ok, ahead_ok, self_ok;
+    int late_kept, jump_kept;            /* (rc9) One's late stamps ridden out, jumps kept */
+    double taken_fps;
+} st_res_t;
+static int st_reanchors(int u)
+{
+    sim_log_clear(u);
+    sim_console(u, "media status");
+    const char *t = strstr(sim_log(u), "re-anchors ");
+    return t ? atoi(t + 11) : -1;
+}
+/* mode 0: rc8's direct lane (One stamps; strips); 1: rc9 stamped (strips) */
+static void st_row(int mode, double fps, int secs, int stall_ms, st_res_t *res)
+{
+    memset(res, 0, sizeof(*res));
+    g_net.air_us = HV_BENCH_AIR_US;
+    g_net.dtim = 1;
+    hv_recv_us = 3000;
+    hv_recv_air_us = 400;
+    boot(3);
+    sim_la_clear();
+    movie_t m;
+    movie_make_scene_g(&m, 192, (int)(fps * secs), 9000, 1, 90, 24);
+    int re0 = st_reanchors(0);
+    g_stall.u = stall_ms ? 0 : -1;
+    g_stall.from = g_now + 3000000;
+    g_stall.to = g_stall.from + (int64_t)stall_ms * 1000;
+    int64_t tc0 = g_now;
+    cast_t *c = cast_make(0, &m, fps, 0, m.n, 0);
+    lasnd_t *a = calloc(1, sizeof(*a));
+    a->unit = 0; a->ip = c->client_ip; a->sid = 0x5A9C; a->plen = 320;
+    a->npk = mode ? 10 : 8;              /* rc9 stamped: 10 a POST (no datagram to fill) */
+    a->nb = secs * 1000 / (a->npk * 20) - 1;
+    a->c = c;
+    a->due = calloc((size_t)a->nb, 8);
+    if (mode == 0) {                     /* rc8: dl_row's machinery, strips */
+        c->direct = a->direct = 1;
+        c->strips = 1;
+        c->on_ok = dl_frame_ok;
+        a->on_ok = dl_sound_ok;
+        g_ndl = 0;
+        for (int u = 1; u < 3; u++) {
+            dl_mb_t *b = &g_dl[g_ndl++];
+            memset(b, 0, sizeof(*b));
+            b->u = u; b->c = c; b->a = a;
+        }
+        sim_spawn("cast", cast_task, c);
+        sim_spawn("sound", la_snd_task, a);
+        for (int i = 0; i < g_ndl; i++) {
+            sim_spawn("to-frames", dl_frames_task, &g_dl[i]);
+            sim_spawn("to-sound", dl_sound_task, &g_dl[i]);
+        }
+        cast_wait(c);
+        g_wait_lasnd = a;
+        sim_run_until(dl_all_done, 60000000LL);
+    } else {                             /* rc9: stamped here, every panel a member */
+        static char ck[128];
+        int64_t t_a = sim_tsf(0);
+        int st = sim_http(0, METHOD_GET, "/stream/clock", NULL, 0, htonl(0xC0A80132u), ck, sizeof(ck));
+        int64_t t_b = sim_tsf(0);
+        const char *t = strstr(ck, "tsf ");
+        int64_t tsf = t ? strtoll(t + 4, NULL, 10) : 0;
+        res->clock_ok = st == 200 && tsf >= t_a && tsf <= t_b;
+        if (!res->clock_ok) printf("    GET /stream/clock on One: %d %s\n", st, ck);
+        g_st_lead = 800000;
+        g_st_anchor = (tsf ? tsf : sim_tsf(0)) + g_st_lead + 20000;
+        g_st_frames_done = g_st_sound_done = false;
+        c->direct = 1;                   /* live_check: the due is c->due[k] */
+        c->strips = 1;
+        for (int u = 0; u < 3; u++) {
+            memset(&g_st[u], 0, sizeof(g_st[u]));
+            g_st[u].u = u; g_st[u].c = c; g_st[u].a = a;
+        }
+        sim_spawn("stamp", st_stamp_task, c);
+        sim_spawn("stamp-sound", st_sound_task, a);
+        for (int u = 0; u < 3; u++) {
+            sim_spawn("mb-frames", st_frames_task, &g_st[u]);
+            sim_spawn("mb-sound", st_sound_task_mb, &g_st[u]);
+        }
+        sim_run_until(st_all_done, 60000000LL);
+    }
+    sim_run_for(1200000LL);
+    res->taken_fps = c->t_end > tc0 ? c->ok / ((c->t_end - tc0) / 1e6) : 0;
+    for (int k = 0; k < c->n; k++) res->skipped += c->code[k] == -9;
+    live_rep_t lr;
+    live_check(c, tc0, g_now, &lr);
+    live_print(mode ? "rc9, stamped by the sender" : "rc8's direct lane, One stamps", &lr);
+    res->posted = lr.posted;
+    for (int u = 0; u < 3; u++) res->shown[u] = lr.ondue[u];
+    res->clean23 = lr.garbage[1] + lr.garbage[2] + lr.regress[1] + lr.regress[2] +
+                   lr.wrongstrip[1] + lr.wrongstrip[2] == 0;
+    res->snd_nb = a->nb * a->npk;
+    for (int u = 0; u < 3; u++)
+        for (int i = 0; i < g_nla[u]; i++)
+            if (!g_la[u][i].gate && g_la[u][i].sid == a->sid) res->got[u]++;
+    res->reanchors = st_reanchors(0) - re0;
+    if (mode) {
+        sim_log_clear(0);
+        sim_console(0, "media status");
+        res->self_ok = strstr(sim_log(0), "of them sent here by the sender") != NULL;
+        /* a bundle further ahead than the sound's slots reach: refused */
+        static uint8_t bb[10 * 1300];
+        int n = snd_bundle(bb, 0, 2, 320);
+        char x[64], r[220];
+        snprintf(x, sizeof(x), "&due=%lld&via=One", (long long)(sim_tsf(1) + 2000000));
+        int st = snd_post_x(1, a->ip, 0x5A9D, 0, 0, 2, bb, n, x, r, sizeof(r));
+        res->ahead_ok = st == 503 && strstr(r, "too far ahead") != NULL;
+        if (!res->ahead_ok) printf("    a bundle 2 s ahead, to Two: %d %s\n", st, r);
+        for (int u = 0; u < 3; u++)
+            printf("    to %s: frames %d taken, %d late, %d refused, %d past due in the queue; sound "
+                   "%d, %d late, %d refused, %d past due%s%s\n", k_names[u], g_st[u].f_ok,
+                   g_st[u].f_late, g_st[u].f_bad, g_st[u].f_drop, g_st[u].s_ok, g_st[u].s_late,
+                   g_st[u].s_bad, g_st[u].s_drop, g_st[u].last[0] ? "; the last refusal: " : "",
+                   g_st[u].last);
+    }
+    printf("    the sound handed to the players: One %d, Two %d, Three %d packets of %d; One "
+           "re-anchored %d time(s); the sender skipped %d frames\n", res->got[0], res->got[1],
+           res->got[2], res->snd_nb, res->reanchors, res->skipped);
+    sim_log_clear(0);                    /* (rc9) why One re-anchored, what it rode out */
+    sim_console(0, "media status");
+    const char *rw = strstr(sim_log(0), "re-anchored: start ");
+    if (rw) {
+        const char *e = strchr(rw, '\n');
+        printf("    One's media status: %.*s\n", e ? (int)(e - rw) : 200, rw);
+        const char *lk = strstr(rw, "late stamps ridden out ");
+        res->late_kept = lk && (!e || lk < e) ? atoi(lk + 23) : 0;
+        const char *jk = strstr(rw, "pts jumps kept ");
+        res->jump_kept = jk && (!e || jk < e) ? atoi(jk + 15) : 0;
+    }
+    g_stall.u = -1;
+}
+static void s_stamped(void)
+{
+    const int secs = 8;
+    static const struct { int mode; double fps; int stall_ms; const char *what; } k_rows[4] = {
+        { 0, 20, 1000, "rc8: One stamps every frame first - One's uploads stall 1 s" },
+        { 1, 20, 1000, "rc9: the sender stamps; One's uploads stall 1 s" },
+        { 1, 30, 0, "rc9 at 30 fps, no stall" },
+        { 0, 20, 300, "rc8's way (One stamps, --clock ingest) - One's uploads stall 300 ms" } };
+    st_res_t res[4];
+    for (int k = 0; k < 4; k++) {
+        int fd[2];
+        if (pipe(fd)) { g_fail = 1; return; }
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            close(fd[0]);
+            g_fail = 0;
+            printf("  --- %s\n", k_rows[k].what);
+            st_res_t r;
+            st_row(k_rows[k].mode, k_rows[k].fps, secs, k_rows[k].stall_ms, &r);
+            if (write(fd[1], &r, sizeof(r)) != (ssize_t)sizeof(r)) g_fail = 1;
+            fflush(stdout);
+            _exit(g_fail ? 1 : 0);
+        }
+        close(fd[1]);
+        if (read(fd[0], &res[k], sizeof(res[k])) != (ssize_t)sizeof(res[k])) g_fail = 1;
+        close(fd[0]);
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+            g_fail = 1;
+            if (WIFSIGNALED(st)) printf("  FAIL  the row died with signal %d\n", WTERMSIG(st));
+        }
+    }
+    printf("  the bench's air and upload; One's uploads stalled 1 s (the last row 300 ms), 3 s in:\n");
+    for (int k = 0; k < 4; k++)
+        printf("    %-4s %2.0f fps: %3d frames stamped; drawn on their line One %3d Two %3d Three %3d; "
+               "sound to the players One %3d Two %3d Three %3d of %d; One re-anchored %d\n",
+               k_rows[k].mode ? "rc9" : "rc8", k_rows[k].fps, res[k].posted, res[k].shown[0],
+               res[k].shown[1], res[k].shown[2], res[k].got[0], res[k].got[1], res[k].got[2],
+               res[k].snd_nb, res[k].reanchors);
+    const st_res_t *a = &res[0], *b = &res[1], *c = &res[2], *d = &res[3];
+    const int asked = 20 * secs;
+    CHECK(b->clock_ok && c->clock_ok, "GET /stream/clock: One's TSF, between the request's two ends");
+    CHECK(b->posted >= asked - 1 && b->shown[1] == b->posted && b->shown[2] == b->posted &&
+          b->clean23, "rc9, One stalled 1 s: the sender kept its pace (%d of %d stamped) and Two and "
+          "Three drew every frame on its line (%d, %d)", b->posted, asked, b->shown[1], b->shown[2]);
+    CHECK(b->got[1] == b->snd_nb && b->got[2] == b->snd_nb, "rc9, One stalled 1 s: every packet of "
+          "sound to Two's and Three's players (%d, %d of %d)", b->got[1], b->got[2], b->snd_nb);
+    CHECK(b->shown[0] >= b->posted - 20 * 2 && b->shown[0] < b->posted && b->self_ok,
+          "rc9: One a member like the others (its own name the lane): it drew all but the frames "
+          "its stall made late (%d of %d)", b->shown[0], b->posted);
+    CHECK(b->reanchors == 0 && c->reanchors == 0, "rc9: nothing re-anchors - the sender's timeline "
+          "is the only one (One: %d, %d)", b->reanchors, c->reanchors);
+    CHECK(b->ahead_ok, "a bundle further ahead than the sound's slots reach is refused (503)");
+    CHECK(c->posted >= 30 * secs - 1 && c->shown[0] == c->posted && c->shown[1] == c->posted &&
+          c->shown[2] == c->posted && c->got[0] == c->snd_nb && c->got[1] == c->snd_nb &&
+          c->got[2] == c->snd_nb, "rc9 at 30 fps: every frame on every panel on its line (%d, %d, "
+          "%d of %d), every packet to every player", c->shown[0], c->shown[1], c->shown[2], c->posted);
+    CHECK(a->shown[1] < b->shown[1] && a->shown[2] < b->shown[2],
+          "the same stall on rc8's direct lane cost Two and Three frames too (%d, %d of rc9's %d): "
+          "every frame waited for One", a->shown[1], a->shown[2], b->shown[1]);
+    /* (rc9) THE INGEST RIDES OUT A STALL: when One stamps (--clock ingest,
+       the page straight to One), a stall's late frame keeps the line (a run
+       of LIVE_LATE_RUN re-anchors, not one) and the frames the sender then
+       skipped (a pts jump on the line) keep it too: One anchors once, at
+       the start. rc8 re-anchored on each - the sound started over on every
+       panel, the picture's line moved */
+    CHECK(a->reanchors == 1 && a->late_kept >= 1 && a->jump_kept >= 1,
+          "One stamping, its uploads stalled 1 s: anchored once, at the start (%d); the late "
+          "frame ridden out (%d), the skipped frames' jump kept (%d)", a->reanchors,
+          a->late_kept, a->jump_kept);
+    CHECK(d->reanchors == 1 && d->late_kept >= 1 && d->shown[1] >= d->posted - 8 &&
+          d->shown[2] >= d->posted - 8, "One stamping, its uploads stalled 300 ms: anchored once "
+          "(%d), %d late stamp(s) ridden out; Two and Three drew %d and %d of %d on the line",
+          d->reanchors, d->late_kept, d->shown[1], d->shown[2], d->posted);
 }
 #endif
 
@@ -4797,6 +5161,7 @@ static const scen_t k_scen[] = {
     { "sound",       "e2e", s_sound,      "(rc4) frames + sound: every packet to every panel, due with its frame" },
     { "sound-air",   "e2e", s_sound_air,  "(rc4) the same on the bench's measured air" },
     { "sound-refuse","e2e", s_sound_refuse, "(rc4) the sound's refusals: the ingest, the type-20 door, the lane's gate" },
+    { "stamped",     "e2e", s_stamped,    "(0.76.0-rc9) the sender keeps the clock: every panel its strip and sound, One a member; One's uploads stalled 1 s" },
     { "strips",      "e2e", s_strips,     "(0.76.0-rc8) the direct lane, each panel its own 64 columns: drawn right, the refusals" },
     { "direct",      "e2e", s_direct,     "(0.76.0-rc7) the direct lane: whmcast sends every frame and bundle to every panel, One only stamps" },
 #endif

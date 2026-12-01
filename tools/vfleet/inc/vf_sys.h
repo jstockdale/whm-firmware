@@ -119,6 +119,9 @@ bool heap_caps_check_integrity_all(bool print_errors);
 bool heap_caps_check_integrity(uint32_t caps, bool print_errors);
 void heap_caps_print_heap_info(uint32_t caps);
 void heap_caps_malloc_extmem_enable(size_t limit);
+/* (0.76.0-rc9) the panels count failed allocations ('media status') */
+typedef void (*esp_alloc_failed_hook_t)(size_t size, uint32_t caps, const char *function_name);
+esp_err_t heap_caps_register_failed_alloc_callback(esp_alloc_failed_hook_t callback);
 
 /* ---- esp_random.h */
 uint32_t esp_random(void);

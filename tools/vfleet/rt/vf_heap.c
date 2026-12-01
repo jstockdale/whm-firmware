@@ -303,6 +303,16 @@ size_t heap_caps_get_minimum_free_size(uint32_t caps)
     return m > 0 ? (size_t)m : 0;
 }
 
+/* (0.76.0-rc9) the panels' failed-allocation counters ('media status'):
+   the virtual heap's failures are its own; the hook is kept, not called */
+static esp_alloc_failed_hook_t s_failed_hook;
+esp_err_t heap_caps_register_failed_alloc_callback(esp_alloc_failed_hook_t cb)
+{
+    s_failed_hook = cb;
+    (void)s_failed_hook;
+    return ESP_OK;
+}
+
 size_t heap_caps_get_largest_free_block(uint32_t caps)
 {
     size_t f = heap_caps_get_free_size(caps & (MALLOC_CAP_SPIRAM | MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)

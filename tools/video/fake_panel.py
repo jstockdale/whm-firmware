@@ -124,6 +124,13 @@ def opus_samples(p):
     return fs * count if last <= 1275 else -1
 
 
+def fake_tsf():
+    """(rc9) the fake panels' shared show clock: one TSF for every fake
+    panel in the process, as every panel on an AP shares the AP's"""
+    import time
+    return 10 ** 12 + int(time.monotonic() * 1e6)
+
+
 class FakePanel:
     def __init__(self, page=b"", port=0, walk_page=b"", name="One"):
         self.page = page
@@ -132,6 +139,8 @@ class FakePanel:
         # panel before rc7 (no /stream/peers, no direct)
         self.name = name
         self.strip = None           # (rc8) the columns it shows: 64 x strip (None: rc7)
+        self.clock = False          # (rc9) GET /stream/clock: the shared TSF (False: rc8)
+        self.delay = 0.0            # (rc9) seconds every frame upload takes (a slow link)
         self.peers = []
         self.queries = []           # ("frame"|"sound", {query})
         self.old = False
@@ -206,6 +215,10 @@ class FakePanel:
                     return self.reply(200, '{"ok":1}', "application/json")
                 if u.path == "/stats":
                     return self.reply(200, json.dumps(fp.stats()), "application/json")
+                if u.path == "/stream/clock" and fp.clock:          # (rc9) the TSF
+                    if not self.tok_ok():
+                        return self.reply(401, "token required - run 'http token' on the panel")
+                    return self.reply(200, "tsf %d\n" % fake_tsf())
                 if u.path == "/stream/peers" and not fp.old:      # (rc7)
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
@@ -250,8 +263,11 @@ class FakePanel:
                         fp.sound.append((sid, s0, pts, n, skip, pk, time.time()))
                         fp.queries.append(("sound", q))
                     if not fp.old and q.get("due"):                       # (rc7) a member
-                        return self.reply(200, "ok sound %d packets, due +390 ms; here: playing; "
-                                          "direct, via %s" % (n, q.get("via", "")))
+                        left = (int(q["due"]) - fake_tsf()) // 1000 if fp.clock else 390
+                        if fp.clock and left < 0:                         # (rc9) as the panel
+                            return self.reply(503, "late: this sound is due in %+d ms" % left)
+                        return self.reply(200, "ok sound %d packets, due %+d ms; here: playing; "
+                                          "direct, via %s" % (n, left, q.get("via", "")))
                     if not fp.old and q.get("direct") == "1":             # (rc7) the ingest
                         return self.reply(200, "ok sound %d packets, due +400 ms; here: playing; "
                                           "tsf %d, direct: nothing sent on" % (n, 10 ** 12 + pts))
@@ -274,17 +290,20 @@ class FakePanel:
                         fp.last_body = (enc, body)
                     code = fp.refuse.get(k)
                     stall = fp.stall.get(k, 0)
-                if stall:
+                if stall or fp.delay:
                     import time
-                    time.sleep(stall)
+                    time.sleep(stall + fp.delay)
                 if code:
                     return self.reply(code[0], code[1])
                 if not ok:
                     return self.reply(400, "the body is not %s of exactly w x h pixels" %
                                       ("a baseline JPEG" if enc == "jpeg" else "RLE"))
                 if not fp.old and q.get("due"):                           # (rc7) a member
-                    return self.reply(200, "ok seq %s, due +390 ms, %s %d B queued; direct, via %s" %
-                                      (q.get("seq"), enc, len(body), q.get("via", "")))
+                    left = (int(q["due"]) - fake_tsf()) // 1000 if fp.clock else 390
+                    if fp.clock and left < 0:                             # (rc9) as the panel
+                        return self.reply(503, "late: due %+d ms here" % left)
+                    return self.reply(200, "ok seq %s, due %+d ms, %s %d B queued; direct, via %s" %
+                                      (q.get("seq"), left, enc, len(body), q.get("via", "")))
                 if not fp.old and q.get("direct") == "1":                 # (rc7) the ingest
                     return self.reply(200, "ok seq %d, due +400 ms, tsf %d, %s %d B queued; direct: "
                                       "nothing sent on" % (k + 1, 10 ** 12 + 1000 * int(q.get("pts", 0)),

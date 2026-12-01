@@ -18,6 +18,7 @@ SRC=main/mp3_player.c
 if [ "$1" = "--src" ]; then SRC=$2; shift 2; fi
 python3 -I tools/modea/extract_live.py "$SRC" > "$OUT/live_extract.inc" || { echo "extract failed"; exit 2; }
 grep -q "WHM_LV_E_MUTED = -6," main/whm_media.h || { echo "whm_media.h's WHM_LV_E_MUTED is not -6: update live_harness.c"; exit 2; }
+grep -q "^#define WHM_LIVE_AHEAD_MS   1500 " main/whm_media.h || { echo "whm_media.h's WHM_LIVE_AHEAD_MS is not 1500: update live_harness.c"; exit 2; }
 cc -O2 -std=gnu11 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
    -I"$OUT" -Imain -o "$OUT/harness" tools/modea/live_harness.c -lm || { echo "harness compile failed"; exit 2; }
 "$OUT/harness" "$@"

@@ -31,6 +31,19 @@ idf_build_set_property(COMPILE_DEFINITIONS "HAVE_ED25519_VERIFY" APPEND)
 idf_build_set_property(COMPILE_DEFINITIONS "HAVE_ED25519_KEY_IMPORT" APPEND)
 idf_build_set_property(COMPILE_DEFINITIONS "HAVE_ED25519_KEY_EXPORT" APPEND)
 idf_build_set_property(COMPILE_DEFINITIONS "WOLFSSL_ED25519_STREAMING_VERIFY" APPEND)
+# (0.76.0-rc8 -> rc9) THE KEY EXCHANGE IN SOFTWARE: One refused every ssh
+# connection after its first ("Connection closed by ... port 22"); rc8's
+# 'ssh' named it - wolfSSL's ESP32 big-number hardware path failing in its
+# own set-up ("wolfssl_esp32_mp: failed to calculate mp_mod()", "calculate
+# r_inv failed", handshake -1033), with 27 KB of internal RAM free and no
+# accept() failing (rc8 logged neither the crypto arena nor failed
+# allocations - rc9 does; why the unit's set-up failed is not known). rc3
+# met the same -1033. The hardware path is wolfSSL's optional speed-up of
+# RSA/ECC big numbers; without it the same operations run in wolfSSL's
+# software math (fastmath), as on every other platform. The handshake's
+# arithmetic is slower (an estimate: some hundreds of ms; not yet measured
+# on a panel); the hashes and AES keep their hardware.
+idf_build_set_property(COMPILE_DEFINITIONS "NO_WOLFSSL_ESP32_CRYPT_RSA_PRI" APPEND)
 project(whm_bringup)
 # the HUB75 driver's pixel loops at -O2 as well (see main/CMakeLists.txt);
 # the driver is vendored since 0.74.2-rc5 (components/esp-hub75/WHM-PATCH.md)

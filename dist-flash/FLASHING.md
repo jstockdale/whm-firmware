@@ -108,6 +108,21 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc8 (0.76.0-rc9): the sender keeps the clock. `whmcast.py`
+(and the page through `--serve`) stamps every frame's due itself on the
+panels' shared Wi-Fi clock and sends every panel, One too, its own strip
+on its own connection, 800 ms ahead (the page 600): a panel that stalls
+loses only its own frames, and nothing restarts the sound. Each panel's
+JPEG quality follows its link (`--adapt off` keeps `--quality`).
+`tools/whm_watch.py` watches every panel during a cast. New on the
+panels: `GET /stream/clock` (the token), the panel's own line in `media
+status` (RAM, failed allocations, RSSI) and why the lane re-anchored;
+One rides out a stall when it stamps (`--clock ingest`, or the page
+served by a panel); ssh's key exchange in software (One's refusals came
+from the ESP32 big-number unit). It needs every panel on rc9 and rc9's
+whmcast (from the source tarball); with a panel on rc8 One stamps as
+before, and whmcast says why. Flash every panel. No setting changes.
+
 From 0.76.0-rc7 (0.76.0-rc8): the cast hardened. `whmcast.py` (and the
 page through `--serve`) sends each panel only its own 64 columns, a
 third of the bytes; the panels decode the sound as one channel and take

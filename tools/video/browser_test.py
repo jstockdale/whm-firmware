@@ -796,8 +796,69 @@ try:
               "(direct=1, x=0), Two and Three theirs (x=64, 128) with One's due - every one a valid "
               "frame of 64 x h; the page says so (%d, %d, %d frames; %r)" % (
                   n1, len(fq["Two"]), len(fq["Three"]), stx[:60]))
+        # (0.76.0-rc9) THE SENDER KEEPS THE CLOCK, for the page too: every
+        # panel answers GET /stream/clock - --serve stamps the page's frames
+        # (and sound) on the fleet's clock and sends every panel, One too,
+        # its strip with the due, via One and one seq; the page is answered
+        # at once (it never waits for a panel)
+        for i, f in enumerate((one, two, three)):
+            f.strip, f.clock = i, True
+            with f.lock:
+                f.frames.clear(); f.sound.clear(); f.queries.clear()
+        port5 = free_port()
+        srv5 = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
+                                 "127.0.0.1:%d" % one.port, "--serve", str(port5), "--token", one.token],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        so5, st5 = "", ""
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port5), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            pg5 = b.new_page()
+            errs5 = []
+            pg5.on("pageerror", lambda e: errs5.append(str(e)))
+            pg5.goto("http://localhost:%d/live" % port5)
+            pg5.set_input_files("#bf", clipa)
+            pg5.wait_for_selector("#go:enabled", timeout=5000)
+            time.sleep(0.5)
+            pg5.click("#go")
+            time.sleep(3.0)
+            st5 = txt(pg5, "#st")
+            pg5.click("#go")
+            time.sleep(1.5)
+            pg5.close()
+        finally:
+            srv5.terminate()
+            try:
+                so5 = srv5.communicate(timeout=10)[0]
+            except subprocess.TimeoutExpired:
+                srv5.kill()
+        fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+        n1 = len(fq["One"])
+        okq = n1 >= 15
+        for i, f in enumerate((one, two, three)):
+            okq &= len(fq[f.name]) >= n1 - 2 and all(
+                q.get("x") == str(64 * i) and q.get("w") == "64" and q.get("via") == "One" and
+                "due" in q and "direct" not in q for q in fq[f.name])
+        dues = {f.name: {q["seq"]: q["due"] for q in fq[f.name]} for f in (one, two, three)}
+        same = all(dues[n].get(sq) == d for n in ("Two", "Three") for sq, d in dues["One"].items()
+                   if sq in dues[n])
+        dec = all(f.stats()["ok"] == f.stats()["frames"] for f in (one, two, three))
+        check(okq and same and dec and "stamped" in st5 and
+              "each panel its own strip" in st5 and not errs5 and "Traceback" not in so5,
+              "(rc9) the page through --serve, stamped: every panel (One too) its strip with whmcast's "
+              "due, via One, one seq and due across the panels; every one a valid frame (%d, %d, %d)"
+              % (n1, len(fq["Two"]), len(fq["Three"])))
+        if not (okq and same and dec and "stamped" in st5 and
+                "each panel its own strip" in st5 and not errs5 and "Traceback" not in so5):
+            print("    okq %s same %s dec %s stamped-said %s strip-said %s errs %s; st %r; out %r" % (
+                okq, same, dec, "stamped" in st5, "each panel its own strip" in st5,
+                errs5[:2], st5[:120], so5[-600:]))
         for f in (one, two, three):
-            f.strip = None
+            f.strip, f.clock = None, False
             f.close()
         b.close()
 except SystemExit:

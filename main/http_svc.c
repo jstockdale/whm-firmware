@@ -1143,7 +1143,13 @@ static bool via_get(const char *q, char out[16])
    would win the lane's tie-break.) */
 static bool via_known(const char *via)
 {
-    if (!strncmp(via, whm_sync_node_name(), 16)) return false;
+    /* (0.76.0-rc9) THE SENDER KEEPS THE CLOCK: a sender that stamps every
+       due itself names the lane after one panel (its first, One) and sends
+       that panel its frames with due, via and seq like every other - via
+       may be this panel's own name now (rc7 refused it: the ingest stamped
+       its own then). It is no invented name: this panel's lane carries it
+       whenever it is the ingest */
+    if (!strncmp(via, whm_sync_node_name(), 16)) return true;
     whm_sync_upeer_t pe[8];
     int n = whm_sync_upeers(pe, 8);
     for (int i = 0; i < n; i++)
@@ -1202,6 +1208,27 @@ static esp_err_t h_status(httpd_req_t *req)
     if (n > DRAIN_BUF - 1) n = DRAIN_BUF - 1;
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_send(req, b, n);
+}
+
+/* (0.76.0-rc9) GET /stream/clock (the token): this panel's show clock now
+   - the Wi-Fi TSF every panel on the AP shares, in us. A sender that stamps
+   the dues itself ("The sender keeps the clock", docs/MEDIA.md) asks for it
+   often and keeps the answers that came back fastest: the TSF at the
+   middle of the request is then known to within half the round trip. As
+   short as the server can make it - the fourteenth handler, its last */
+static esp_err_t h_clock(httpd_req_t *req)
+{
+    stream_nodelay(req);
+    if (!tok_ok(req))
+        return refuse(req, "401 Unauthorized", TOK_REFUSAL);
+    int64_t t = whm_wifi_tsf_now();
+    if (t <= 0)
+        return send_code(req, "503 Service Unavailable",
+                         "no show clock (TSF) on this panel - is it on Wi-Fi?");
+    char b[48];
+    snprintf(b, sizeof(b), "tsf %lld\n", (long long)t);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, b);
 }
 
 /* POST /stream/frame?w=&h=&pts=[&e=jpeg|rle] - one live frame (docs/
@@ -1399,6 +1426,12 @@ static esp_err_t h_frame(httpd_req_t *req)
                      rc == WHM_LV_E_OTHER ? ms.other : ms.sender);
             return send_code(req, "409 Conflict", msg);
         }
+        if (rc == WHM_LV_E_LATE) {           /* (rc9) a stall: the line kept */
+            snprintf(msg, sizeof(msg), "late: due %+d ms - it came after a stall; "
+                     "the line is kept, the next frame is on time",
+                     (int)((due - whm_wifi_tsf_now()) / 1000));
+            return send_code(req, "503 Service Unavailable", msg);
+        }
         snprintf(msg, sizeof(msg), "frame not queued (%s)",
                  rc == WHM_LV_E_FULL ? "ring full - lower the fps" :
                  rc == WHM_LV_E_NORING ? "no ring" : "clock");
@@ -1554,6 +1587,11 @@ static esp_err_t h_audio(httpd_req_t *req)
     /* (rc7) a direct bundle comes after the ingest stamped it: it may
        arrive with less ahead than 60 ms and still be played (the pump only
        needs a packet before its due) - only one already due is refused */
+    if (due > now + WHM_LIVE_AHEAD_MS * 1000LL) {   /* (rc9) the slots' reach */
+        snprintf(msg, sizeof(msg), "too far ahead: this sound is due in %+d ms - "
+                 "at most %d", (int)((due - now) / 1000), WHM_LIVE_AHEAD_MS);
+        return send_code(req, "503 Service Unavailable", msg);
+    }
     if (member ? due < now : due < now + LA_MIN_LEAD_US) {
         snprintf(msg, sizeof(msg), "late: this sound is due in %+d ms - "
                  "under %d ms, it would be concealed on every panel (send "
@@ -2170,7 +2208,7 @@ esp_err_t whm_http_start(void)
     if (s_srv) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    cfg.max_uri_handlers = 13;            /* 11 since rc4; (rc7) 12; (rc8) 13, full */
+    cfg.max_uri_handlers = 14;            /* 11 since rc4; (rc7) 12; (rc8) 13; (rc9) 14, full */
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     /* 6 KB (0.74.2; 4 KB before): h_upload's worst path mounts the card
        under upload_busy -> whm_mp3_scan, and h_media and h_root measured
@@ -2215,6 +2253,9 @@ esp_err_t whm_http_start(void)
     httpd_uri_t u13 = { .uri = "/stream/status", .method = HTTP_GET,
                         .handler = h_status };         /* (rc8) the counters */
     httpd_register_uri_handler(s_srv, &u13);
+    httpd_uri_t u14 = { .uri = "/stream/clock", .method = HTTP_GET,
+                        .handler = h_clock };          /* (rc9) the sender's clock */
+    httpd_register_uri_handler(s_srv, &u14);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }

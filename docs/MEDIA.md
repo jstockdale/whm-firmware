@@ -1,11 +1,12 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc8)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc9)
 
 What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
 `main/whm_color.c`, the type-15 and type-20 code in `main/sync.c`,
 `main/http_svc.c` and (rc4, the sound) `main/whm_la_pkt.c` and MODE L in
-`main/mp3_player.c` do in 0.76.0-rc8 (and `tools/whmcast.py`: `--serve`'s
+`main/mp3_player.c` do in 0.76.0-rc9 (and `tools/whmcast.py`: `--serve`'s
 conversion of sound a browser cannot decode, rc5; the direct lane, rc7;
-the strips and the hardening, rc8), and
+the strips and the hardening, rc8; the sender's clock, the adaptive
+quality and `tools/whm_watch.py`, rc9), and
 what the host harnesses
 (`tools/video/`, `tools/modea/live_harness.c`, `tools/audio/`) check. Where
 something has only been checked on the host, it says so.
@@ -446,6 +447,151 @@ panel's `media status` and its `media sound` line. The bench test reads
 every panel's counters that way, and takes the token from One's USB
 console, so it no longer needs ssh. The server's thirteenth handler, its
 last (`max_uri_handlers` 13).
+
+### The sender keeps the clock (0.76.0-rc9)
+
+The owner, on rc8's bench: "the panels cut out more than i would like";
+"adaptive encoding?"; "a monitoring script or instrumentation run". What
+that bench showed (the rc8 cast test, and `whm_watch.py` beside the page):
+
+- One was the lane's one timestamp. whmcast sent One each frame first;
+  One stamped its due and only then could the others be sent theirs.
+  One's uploads stalled (worst 1.3 s; the others' p95 110–244 ms), and
+  while they did whmcast skipped frames: 124 in a 15 fps cast, 220 at 30.
+  Every panel lost those.
+- One re-anchored the lane 5–11 times a cast (356 since boot): each a late
+  frame after a stall. Every re-anchor started the panels' sound over
+  (3–10 re-arms a cast; through the page about 22 a minute, all three
+  panels at once).
+- One's internal RAM had been down to 1 KB free at its least.
+
+**The clock.** `GET /stream/clock` (the token) answers `tsf <us>`: the
+panel's Wi-Fi TSF, the clock every panel on the access point shares.
+whmcast asks every panel for it in turn – 8 at the start, then about one a
+second – and keeps the answers that came back fastest: the TSF at the
+middle of a request is known to within half its round trip. From those it
+fits its own monotonic clock to the TSF (an offset, and over 10 s and more
+the rate, held to ±500 ppm). The server's fourteenth handler, its last
+(`max_uri_handlers` 14).
+
+**Stamped.** When every panel answers it (rc9 and later), whmcast stamps
+every due itself: the anchor (the clock's now plus the lead) plus the
+frame's pts. It sends every panel – One too – its strip with that due,
+`via=One` and one seq for all, on the panel's own connection and queue,
+the lead before the due:
+
+    whmcast: the cast goes stamped: whmcast keeps the clock (the fleet's clock to within
+    1.2 ms (the best of 8 round trips), +0 ppm; lead 800 ms, quality adapting per panel
+    35..90) and sends to One, Two, Three; each its own strip (One 0, Two 1, Three 2)
+
+(illustrative figures).
+
+- A panel that stalls delays only its own copies; what waits for it past
+  its due is dropped there, as in rc8. whmcast keeps its pace: it skips a
+  frame only when this computer itself fell more than a frame behind.
+- One takes its own name as `via` (rc7 and rc8 refused it, 409: One
+  stamped its own then). Nothing re-anchors: the sender's timeline is the
+  only one.
+- The sound: bundles of 10 packets (200 ms), each due at the anchor plus
+  its pts, sent to every panel a full lead ahead. A bundle due further
+  ahead than the sound's slots reach is refused: 503 `too far ahead: this
+  sound is due in +N ms - at most 1500`.
+- `--lead MS`, 200..1000: default 800, the page's through `--serve` 600 (a
+  camera feels the lead). The ring holds a 1 s lead at 30 fps (34 slots,
+  in PSRAM); the sound's slots are 96 packets (1.92 s, asserted at build to
+  reach past the 1.5 s a bundle may come ahead).
+- `--clock ingest` is rc8's way (One stamps). With a panel before rc9 in
+  the fleet (no `/stream/clock`) One stamps, and whmcast says why.
+- The `--serve` proxy stamps the page's frames and sound the same way and
+  answers the page at once (`ok seq N, due +M ms, stamped by whmcast for
+  One, Two, Three`): the page never waits for a panel. `GET /stream/lane`
+  says `"stamped": true`.
+
+On the video harness (the bench's air and uploads; One's uploads stalled
+1 s, 3 s into an 8 s cast at 20 fps), rc8's way drew 139 of the 160 frames
+on every panel (the sender skipped 20). Stamped, Two and Three drew all 160
+and every packet of sound reached their players; One drew 155 (what its
+stall made late), and nothing re-anchored. At 30 fps without a stall,
+stamped: 240 of 240 on every panel. Not yet measured on the panels:
+`whm_probe_rc9.sh` will say.
+
+**The ingest rides out a stall.** When One stamps (`--clock ingest`, the
+page served by a panel rather than through `--serve`, or a panel before
+rc9 in the fleet), a late frame no longer re-anchors the lane. A run of 8
+late stamps does (a sender truly behind); one late frame keeps the line,
+is late on every panel (dropped, as late frames are), and the frames after
+the stall are on time again. A pts jump of more than 1 s that lands on the
+line – the frames a sender skipped behind a stall, pts kept true – keeps
+it too; a seek lands off the line and re-anchors as before. On the
+harness, One stamping through a 1 s stall of its uploads re-anchored 17
+times on rc8's firmware and drew 122 of 160; rc9 anchors once, at the
+start, and draws 139 (what the sender skipped). Through 300 ms: rc8 3
+times, rc9 once. `media status` says why and what it rode out:
+
+           re-anchored: start 1, pts back 0, pts jump 0, the sender late 0, early 0; late stamps ridden out 1, pts jumps kept 1
+
+**Adaptive quality.** Stamped, each panel's JPEG quality follows its own
+link (`--adapt on`, the default; `--quality` the most, `--qmin` the
+least, 35 by default):
+
+- down 10 when a frame reaches the panel with under 40% of the lead left,
+  passes its due in the queue, or its uploads are slow and stay slow (this
+  one and their average both over 90% of a frame's interval – one stall is
+  not a slow link);
+- one step a frame coded after the last step: the frames queued behind a
+  stall were coded before it, so the stall's backlog costs one step, not
+  one a frame;
+- up 3 after a second of frames that took under half the interval and
+  reached the panel with over 60% of the lead left.
+
+Each panel also has a byte cap: what its link carried in 60% of a frame's
+interval (its bytes a millisecond, smoothed), at least 1200 B. A strip
+coded over the cap is coded once more, 25 lower (no lower than `--qmin`):
+the picture's content decides the size at a quality, and a busy or noisy
+frame is caught on the frame it comes. The `--serve` proxy codes the
+page's frame again for a panel whose quality fell (Pillow), and only when
+that is smaller. `--adapt off` keeps `--quality` for every panel.
+
+**What whmcast measures.** After every request it reads the socket's
+`TCP_INFO` (Linux): the round trip, retransmissions, and how long the
+panel's receive window held the sender back – rc8's question of whether 8
+segments are enough. The figures at the end add each panel's quality and
+TCP:
+
+    whmcast:   Two: a frame's upload 21 ms (p95 30, worst 64), due left as it took it 702 ms
+    (p5 640, least 410); a bundle's 9 ms (p95 14, worst 40); quality 80..90 (mean 88);
+    TCP: 0 retransmitted, round trip 6 ms (p95 14)
+
+(illustrative). `--log CSV` writes a row for every frame and bundle to
+every panel: `t, panel, kind, k, pts_ms, seq, quality, bytes, status,
+upload_ms, due_left_ms, tcp_rtt_ms, tcp_retrans_total, tcp_lost`.
+
+**The panel's line.** `media status` (and so `GET /stream/status`)
+prints the panel itself, and every allocation that failed (counted by
+IDF's failed-allocation hook, internal RAM or PSRAM, with the last one's
+size, caps and caller):
+
+    panel: up 3605 s; internal RAM 27071 B free (least 1024, largest 12800); PSRAM 6123 KB free; RSSI -61
+           allocations failed: 0 internal, 0 PSRAM
+
+(illustrative).
+
+**`tools/whm_watch.py`.** The watcher, now in the repo: every second it
+reads every panel's `GET /stream/status` (the token from `WHM_TOKEN`, never
+on the command line) and prints a line – each panel's frames drawn against
+what the panels were sent a lead earlier, and flags: `CUT` (frames lost,
+with why), `OFF`, `RAM` (internal RAM under 8 KB), `ALLOC-FAILED`,
+`RE-ANCHORED`. A panel that does not answer in time is said as such and
+does not hold the others' line. At the end (Ctrl-C, or `--duration`) a
+summary per panel: sent, drew, lost and why, seconds cut, the sound
+(concealed, late, refused, dry, re-arms), decode and upload worst, the
+answers' times, internal RAM least, RSSI, failed allocations, and the
+re-anchors with why. `--csv`, `--summary` and `--json` write files (before
+anything is printed, so a closed pipe loses nothing).
+
+    export WHM_TOKEN=<the token>
+    python3 tools/whm_watch.py --hosts 192.168.1.20,192.168.1.21,192.168.1.22 \
+      --names One,Two,Three --csv watch.csv | tee -i watch.txt
 
 ### The frames
 

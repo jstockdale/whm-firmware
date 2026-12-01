@@ -80,6 +80,40 @@ EOF and CLOSE the panel waits up to 1.5 s for the client's FIN before
 sending its own, so `ssh <panel> <line>` no longer ends "Connection to
 ... closed by remote host".
 
+## The key exchange in software (0.76.0-rc9)
+rc8's `ssh` status named the refusals on the owner's One: in its log,
+wolfSSL's ESP32 big-number unit failing in its own set-up –
+`wolfssl_esp32_mp: failed to calculate mp_mod()`, then `calculate r_inv
+failed`, then the handshake's -1033 – three refusals, with 27 KB of
+internal RAM free (largest block 12.8 KB) and no `accept()` failing. Two
+answered; Three refused with "Permission denied (publickey)" (the client's
+key most likely is not on Three: `ssh keys` there lists them, `ssh addkey sd
+ssh-ed25519 <base64>` adds it).
+Why the unit's set-up fails now and then is not known; rc3 met the same
+-1033.
+
+rc9 builds every component with `NO_WOLFSSL_ESP32_CRYPT_RSA_PRI`: wolfSSL's
+big-number multiplications, modular multiplications and exponentiations
+(RSA and ECC) run in its software math (fastmath, with
+`WOLFSSL_SMALL_STACK`: the temporaries in the crypto arena, not on the
+task's stack), as on every other platform. SHA and AES keep the hardware.
+The two error strings are no longer in the binary (a gate checks). The
+cost is the key exchange's arithmetic in software: an estimate of some
+hundreds of ms a handshake, not yet measured on a panel – the virtual
+fleet has no ssh, and `whm_probe_rc9.sh` times `ssh -v` on every panel.
+
+`ssh` (status) also says the crypto arena now, and each refusal's line
+what it held then:
+
+    ssh    : enabled on :22  |  idle  |  2 authorized key(s)
+             last refused: handshake failed (-1033) at up 5127 s, 3 in all
+             then: internal RAM 17920 B free (largest 9216), PSRAM 5310 KB
+             and the crypto arena 81920 B free (largest 65536)
+             crypto arena: 120832 B free (largest 118784), least 64512
+
+(Illustrative.) The arena is 128 KB; `least` is its least free since boot,
+so a leak across sessions shows as it falling.
+
 ## PSRAM placement (the watch's law, applied)
 - wolfSSL/wolfSSH crypto arena: 128 KiB private multi_heap in PSRAM,
   mutex-guarded, ALL wolf allocation routed via wolfSSL_SetAllocators;

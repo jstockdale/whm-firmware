@@ -35,13 +35,21 @@ extern "C" {
    (whm_sync_lead_ms(), 333 ms by default). */
 #define WHM_LIVE_DUE_MS     400
 #define WHM_LIVE_MAX_FPS    30    /* the page and whmcast clamp to this */
-/* ring = every frame that can be waiting for its due time, plus the
-   frames being reassembled and the one being drawn */
-#define WHM_LIVE_SLOTS      (WHM_LIVE_DUE_MS * WHM_LIVE_MAX_FPS / 1000 + 4)
+/* (0.76.0-rc9) THE SENDER'S LEAD: a sender that stamps the dues itself
+   (docs/MEDIA.md, "The sender keeps the clock") may send each frame up to
+   this far ahead of its due - room for the upload stalls of the owner's
+   bench (0.3-1.3 s), where the ingest's 400 ms left none */
+#define WHM_LIVE_LEAD_MAX_MS 1000
+/* ring = every frame that can be waiting for its due time (at the longest
+   lead, at the highest rate), plus the frames being reassembled and the one
+   being drawn: (rc9) 34 slots of 128 KB, 4.25 MB of PSRAM while live (rc8:
+   16, from WHM_LIVE_DUE_MS) */
+#define WHM_LIVE_SLOTS      (WHM_LIVE_LEAD_MAX_MS * WHM_LIVE_MAX_FPS / 1000 + 4)
 #define WHM_LIVE_IDLE_MS    3000  /* no frame this long: the lane is idle */
 #define WHM_LIVE_ARM_MS     60000 /* 'media live' waits this long for a sender */
 #define WHM_LIVE_FREE_MS    60000 /* idle this long: the ring's PSRAM is freed */
-#define WHM_LIVE_AHEAD_MS   1000  /* a due further ahead than this is refused */
+#define WHM_LIVE_AHEAD_MS   1500  /* a due further ahead than this is refused
+                                     ((rc9) 1000 until rc8: the lead + its jitter) */
 #define WHM_LIVE_PTS_JUMP_MS 1000 /* a pts step larger than this re-anchors */
 #define WHM_LIVE_FRAG_PAY   1400  /* payload bytes per type-15 datagram */
 #define WHM_LIVE_FRAG_MAX   ((WHM_MEDIA_FRAME_MAX + WHM_LIVE_FRAG_PAY - 1) / \
@@ -180,7 +188,19 @@ typedef struct {
                                                         its sender sent on */
     uint32_t direct_in;                              /* (rc7) frames the sender
                                                         sent here, via an ingest */
+    /* (0.76.0-rc9) why the ingest re-anchored: the first frame or the lane
+       idle, a pts back, a pts jump, the sender late (a run of late stamps),
+       the sender early; and the late stamps it rode out (kept the anchor),
+       and the pts jumps it kept (frames the sender skipped, on the line) */
+    uint32_t re_why[5];
+    uint32_t late_kept;
+    uint32_t jump_kept;
 } whm_media_stats_t;
+#define WHM_RE_START 0
+#define WHM_RE_BACK  1
+#define WHM_RE_JUMP  2
+#define WHM_RE_LATE  3
+#define WHM_RE_EARLY 4
 void whm_media_stats(whm_media_stats_t *o);
 
 #ifdef __cplusplus

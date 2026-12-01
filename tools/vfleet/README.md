@@ -18,7 +18,10 @@ the HUB75 glass, the SD card, the sensors, the speaker).
     sudo python3 tools/vfleet/vfleet.py cast      # (0.76.0-rc7) whmcast casts a clip with its
                                                   # sound, direct then relayed: what each panel took
                                                   # (rc8: first each panel its own strip, then
-                                                  # --whole, then relayed)
+                                                  # --whole, then relayed; rc9: stamped by
+                                                  # whmcast, strips and whole, whm_watch.py
+                                                  # beside the first; then --clock ingest,
+                                                  # rc8's way; then relayed)
     python3 tools/vfleet/vfleet.py cover          # the coverage of the runs so far
     python3 tools/vfleet/vfleet.py reset          # forget the panels
 

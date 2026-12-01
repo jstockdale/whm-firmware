@@ -792,7 +792,14 @@ static void la_widen(int16_t *pcm, int n)  /* n samples, one channel ->
         pcm[2 * i + 1] = v;
     }
 }
-#define LA_SLOTS        64          /* 1.28 s of 20 ms packets */
+#define LA_SLOTS        96          /* 1.92 s of 20 ms packets ((0.76.0-rc9)
+                                       64 until rc8: a sender's lead may be
+                                       1 s now, and a bundle up to 1.5 s
+                                       ahead - 'too far ahead' past that) */
+/* a bundle is refused past WHM_LIVE_AHEAD_MS (http_svc.c): its last packet
+   must still find a slot no packet before it holds */
+_Static_assert((LA_SLOTS - WHM_LA_POST_MAX) * 20 > WHM_LIVE_AHEAD_MS,
+               "the sound's slots reach past the farthest due taken");
 #define LA_PUMP_STACK   8192        /* PSRAM; tools/gates/stackcheck.py */
 #define LA_END_US       1500000LL   /* no packet this long: the cast ended */
 #define LA_REARM_US     30000LL     /* a bundle this far off the line: a

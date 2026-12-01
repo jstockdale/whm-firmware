@@ -280,6 +280,7 @@ static esp_err_t whm_sync_mab_send(int64_t e, int64_t t, int32_t p) { (void)e; (
 static esp_err_t whm_sync_play_send(uint8_t f, int64_t a, int64_t b, const char *n, const char *s, int k)
 { (void)f; (void)a; (void)b; (void)n; (void)s; (void)k; return ESP_OK; }
 #define WHM_LV_E_MUTED (-6)           /* whm_media.h's (checked below) */
+#define WHM_LIVE_AHEAD_MS 1500        /* (rc9) whm_media.h's (checked below) */
 static int g_gate;
 static int whm_media_live_audio_gate(const char *from) { (void)from; return g_gate; }
 

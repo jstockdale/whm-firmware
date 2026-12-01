@@ -159,6 +159,7 @@ multi_heap_handle_t multi_heap_register(void *start, size_t size) { (void)start;
 void *multi_heap_malloc(multi_heap_handle_t h, size_t n) { (void)h; return malloc(n); }
 void multi_heap_free(multi_heap_handle_t h, void *p) { (void)h; free(p); }
 size_t multi_heap_free_size(multi_heap_handle_t h) { (void)h; return 0; }
+void multi_heap_get_info(multi_heap_handle_t h, multi_heap_info_t *i) { (void)h; memset(i, 0, sizeof(*i)); }
 size_t multi_heap_get_allocated_size(multi_heap_handle_t h, void *p) { (void)h; (void)p; return 0; }
 uint32_t esp_random(void) { return 4; }
 void esp_fill_random(void *b, size_t n) { memset(b, 4, n); }

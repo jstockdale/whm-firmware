@@ -188,7 +188,9 @@ static volatile bool    s_busy;    /* one session at a time */
    allocation is in the PSRAM arena below; internal RAM short means
    something else holds it then) */
 static struct { int err; uint32_t at_s, int_free, int_big, ps_free; unsigned n;
-                const char *what; } s_fail;
+                const char *what; uint32_t ar_free, ar_big, ar_min; } s_fail;
+/* (rc9) the wolfSSL arena's free, largest block and least-ever (below) */
+static bool wolf_arena_info(uint32_t *fr, uint32_t *big, uint32_t *mn);
 static unsigned s_accept_fails;
 static int      s_accept_errno;
 static void fail_note(const char *what, int err)
@@ -199,10 +201,14 @@ static void fail_note(const char *what, int err)
     s_fail.int_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     s_fail.int_big = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     s_fail.ps_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    if (!wolf_arena_info(&s_fail.ar_free, &s_fail.ar_big, &s_fail.ar_min))
+        s_fail.ar_free = s_fail.ar_big = s_fail.ar_min = 0;
     s_fail.n++;
-    ESP_LOGW(TAG, "%s: %d - internal RAM %u B free (largest %u), PSRAM %u KB", what, err,
+    ESP_LOGW(TAG, "%s: %d - internal RAM %u B free (largest %u), PSRAM %u KB; "
+             "the crypto arena %u B free (largest %u, least %u)", what, err,
              (unsigned)s_fail.int_free, (unsigned)s_fail.int_big,
-             (unsigned)(s_fail.ps_free / 1024));
+             (unsigned)(s_fail.ps_free / 1024), (unsigned)s_fail.ar_free,
+             (unsigned)s_fail.ar_big, (unsigned)s_fail.ar_min);
 }
 static volatile bool    s_enabled; /* runtime gate */
 
@@ -1065,6 +1071,19 @@ static void wolf_arena_init(void)
     }
 }
 
+static bool wolf_arena_info(uint32_t *fr, uint32_t *big, uint32_t *mn)
+{
+    if (!s_wolf_heap) return false;
+    multi_heap_info_t mi;
+    xSemaphoreTake(s_wolf_lock, portMAX_DELAY);
+    multi_heap_get_info(s_wolf_heap, &mi);
+    xSemaphoreGive(s_wolf_lock);
+    *fr = (uint32_t)mi.total_free_bytes;
+    *big = (uint32_t)mi.largest_free_block;
+    *mn = (uint32_t)mi.minimum_free_bytes;
+    return true;
+}
+
 static inline bool wolf_in_arena(const void *p)
 {
     return s_wolf_arena && (const uint8_t *)p >= s_wolf_arena
@@ -1246,11 +1265,22 @@ void wh_ssh_cmd(wh_out_fn out, void *ctx, char **av, int n)
                  "KB\n", (unsigned long)s_fail.int_free, (unsigned long)s_fail.int_big,
                  (unsigned long)(s_fail.ps_free / 1024));
         out(ctx, b);
+        snprintf(b, sizeof b, "         and the crypto arena %lu B free (largest %lu)\n",
+                 (unsigned long)s_fail.ar_free, (unsigned long)s_fail.ar_big);
+        out(ctx, b);
     }
     if (s_accept_fails) {
         snprintf(b, sizeof b, "         accept() failed %u times, the last errno %d (no "
                  "socket free?)\n", s_accept_fails, s_accept_errno);
         out(ctx, b);
+    }
+    {                                     /* (rc9) the arena now: a leak shows here */
+        uint32_t fr, big, mn;
+        if (wolf_arena_info(&fr, &big, &mn)) {
+            snprintf(b, sizeof b, "         crypto arena: %lu B free (largest %lu), least %lu\n",
+                     (unsigned long)fr, (unsigned long)big, (unsigned long)mn);
+            out(ctx, b);
+        }
     }
     snprintf(b, sizeof b, "         host key: %s\n", s_hostkey_src);
     out(ctx, b);

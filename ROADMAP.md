@@ -122,10 +122,27 @@ the walker; OTA, SSH, reboots).
   panels' TCP window 8 segments, whmcast hardened (what waits for a panel
   kept while its due can be met; the name looked up once; each panel's
   figures), the counters over HTTP, 16 sockets (it was 10: six held
-  from boot left four), ssh saying why it refused. Next,
-  proposed: the seal's cost (~5.8 ms a 1400 B datagram, keyed BLAKE2b,
-  measured by txbench) - a protocol change of its own.
-  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-15).
+  from boot left four), ssh saying why it refused. rc8 on the bench: One
+  the lane's one timestamp - its upload stalls (worst 1.3 s) made the
+  sender skip 50-220 frames a cast for every panel, and its 5-11
+  re-anchors a cast each started the sound over; ssh refused in wolfSSL's
+  ESP32 big-number set-up. 0.76.0-rc9 (the owner: "continue and fix
+  everything you can"): the sender keeps the clock - whmcast and --serve
+  stamp every due on the panels' TSF (GET /stream/clock) and send every
+  panel, One too, its own strip on its own queue, a lead ahead (800 ms;
+  the page 600); each panel's JPEG quality following its link, with a
+  byte cap; One riding out a stall when it stamps (a run of late frames
+  re-anchors, not one; a skipped-frames jump on the line kept); the
+  panel's own line (RAM, failed allocations, RSSI) and the re-anchors'
+  reasons in media status; tools/whm_watch.py; TCP_INFO and a per-frame
+  CSV in whmcast; ssh's key exchange in software math. On the harness:
+  a 1 s stall of One's uploads costs Two and Three nothing (160 of 160,
+  every packet of sound); 30 fps 240 of 240. Next, proposed: the seal's
+  cost (~5.8 ms a 1400 B datagram, keyed BLAKE2b, measured by txbench) -
+  a protocol change of its own; the panels' Wi-Fi RX buffers (4 static,
+  reduced for RAM in September; 8 by default) if the probe shows uploads
+  held by the receive side.
+  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-16).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's
   certificate from it, `https://one.local/live` - a secure context, so

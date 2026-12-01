@@ -475,6 +475,34 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
     Then the page: `whmcast.py --serve` and a film. PASS: the page's
     status says `each panel its own strip`; the film's frame rate on
     every panel, its sound together.
+16. (0.76.0-rc9) When does it work, when does it not. Three panels on
+    rc9 and rc9's whmcast and watcher (`whm_rc9_update.sh` puts both
+    where you run them). `whm_probe_rc9.sh` (~6 min) casts five clips
+    with a tone under each – still (bars), moving, busy (moving plus
+    noise), pure noise, scene cuts (bars and noise in turn, 2 s each),
+    and a file of yours if `FILE=` is set – at 20 fps, quality 90 with
+    the adaptive quality on and off, and noise at 60; each cast watched
+    by `whm_watch.py`; then `ssh -v` on every panel and One's `ssh`
+    status. It changes nothing on the panels.
+    a. Every run: PASS: whmcast says `the cast goes stamped: whmcast
+       keeps the clock ... each its own strip (One 0, Two 1, Three 2)`;
+       `0 skipped (late)` or close; in the table every panel's
+       drew/sent within a few frames, `cut 0s`, `snd -0` or close, and
+       no `re` (re-anchors: stamped, none happen). Record the table, and
+       for any run with cuts the panel's `watch-*.txt` line (what it
+       lost, and why) and `cast-*.csv` (the uploads and the due left
+       around it).
+    b. The quality: with adapt on, a panel whose link is slow shows its
+       quality range below 90 in the table; the noise runs the most.
+       PASS: adapt on cuts no more than adapt off for the same clip.
+    c. ssh: PASS: every panel `answers`, and One's status has no new
+       `last refused`. Record each `(N s)` – the key exchange's time in
+       software math – and One's `crypto arena` line.
+    d. Then the page through `--serve` with `whm_watch.py` beside it (the
+       update script prints the line). PASS: `the page's cast goes
+       stamped: ...`; the watcher's summary: no panel cut for more than a
+       second at a time, `re-arms` 0 or a few, `allocations failed 0`,
+       internal RAM least above 8 KB.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after
@@ -485,7 +513,9 @@ txbench table, `fleet media sound` during 13b, the trims set, and 13c's
 counts; (rc7) every panel's `/stream/peers`, whmcast's lines and every
 panel's `media status` after each cast of 14c, and the relayed row;
 (rc8) whmcast's figures and every panel's status after each cast of
-15c, and One's `ssh` status at the end.
+15c, and One's `ssh` status at the end; (rc9) the probe's folder (the
+table, every `watch-*` and `cast-*` file, `ssh-*.txt`) and the
+watcher's summary from 16d.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the

@@ -62,6 +62,8 @@ static const char *TAG = "whm_media";
 #define IDX_PER_IDLE  4              /* ...after the flip, ahead of need */
 #define LIVE_JITTER_US 150000LL      /* sender lateness/earliness tolerated
                                         before the ingest re-anchors */
+#define LIVE_LATE_RUN  8             /* (rc9) late stamps in a row that
+                                        re-anchor (one late is a stall) */
 #define ENGAGE_LEAD_US 150000LL      /* put the pattern up this long before
                                         the first frame (> the 100 ms poll
                                         of a static pattern + a grid line) */
@@ -131,7 +133,11 @@ typedef struct {
     int64_t  due;
     uint8_t  mask[(WHM_LIVE_FRAG_MAX + 7) / 8];
 } lv_slot_t;
-static lv_slot_t s_sl[WHM_LIVE_SLOTS];
+/* (0.76.0-rc9) in PSRAM: 34 slots for the sender's 1 s lead would have
+   taken 1 KB more of the internal RAM One ran out of (rc8: 16, internal) -
+   only tasks read it (the UI's draw, httpd, the sync receiver), never an
+   interrupt, so the cache is always on when it is touched */
+EXT_RAM_BSS_ATTR static lv_slot_t s_sl[WHM_LIVE_SLOTS];
 static uint8_t *s_arena;              /* SLOTS x FRAME_MAX PSRAM: any task
                                          allocates it, only the UI frees */
 static bool s_ring_alloc;             /* a task is allocating it */
@@ -152,7 +158,42 @@ static whm_media_stats_t s_st;        /* counters, under s_mux */
    (ms) and the sound's (us) on one anchor; each medium's last pts */
 static struct { bool anch; int64_t due0, last_due, last_up, pts0_us;
                 bool have_v, have_a; int64_t last_v_us, last_a_us,
-                last_v_up; } s_in;
+                last_v_up; int late_run; } s_in;
+
+/* (0.76.0-rc9) THE PANEL'S OWN LINE in 'media status' (and so GET
+   /stream/status): what the owner's bench could not see - the internal
+   RAM (One's least-ever was 1 KB on rc8: at that, Wi-Fi and lwIP drop
+   packets silently and a cast's uploads stall), every allocation that
+   failed (counted by heap_caps_register_failed_alloc_callback: internal
+   and PSRAM apart, the last one's size and when), the PSRAM, the signal.
+   The hook runs in the failing allocation's task: counters only */
+static volatile uint32_t s_af_int, s_af_ps, s_af_last_n, s_af_last_caps, s_af_last_s;
+static bool s_af_hooked;
+static void alloc_failed(size_t n, uint32_t caps, const char *fn)
+{
+    (void)fn;
+    if (caps & MALLOC_CAP_SPIRAM) s_af_ps++;
+    else s_af_int++;
+    s_af_last_n = (uint32_t)n;
+    s_af_last_caps = caps;
+    s_af_last_s = (uint32_t)(esp_timer_get_time() / 1000000);
+}
+static void panel_line(void)
+{
+    printf("panel: up %lu s; internal RAM %u B free (least %u, largest %u); PSRAM %u KB "
+           "free; RSSI %d\n", (unsigned long)(esp_timer_get_time() / 1000000),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+           whm_wifi_rssi());
+    printf("       allocations failed: %lu internal, %lu PSRAM", (unsigned long)s_af_int,
+           (unsigned long)s_af_ps);
+    if (s_af_int || s_af_ps)
+        printf(" (the last: %lu B, caps 0x%lx, at up %lu s)", (unsigned long)s_af_last_n,
+               (unsigned long)s_af_last_caps, (unsigned long)s_af_last_s);
+    printf("%s\n", s_af_hooked ? "" : " - not watched yet");
+}
 
 /* --------------------------------------------------------------- names */
 bool whm_media_name_ok(const char *n)
@@ -806,18 +847,54 @@ static int64_t lane_stamp(int64_t pts_us, bool audio)
     int64_t *last = audio ? &s_in.last_a_us : &s_in.last_v_us;
     const bool frames = s_in.have_v &&
                         up - s_in.last_v_up <= WHM_LIVE_IDLE_MS * 1000LL;
-    bool re = !s_in.anch ||
-              up - s_in.last_up > WHM_LIVE_IDLE_MS * 1000LL ||
-              (*have && (pts_us < *last ||
-                         pts_us - *last > WHM_LIVE_PTS_JUMP_MS * 1000LL));
+    int why = WHM_RE_START;
+    bool re = !s_in.anch || up - s_in.last_up > WHM_LIVE_IDLE_MS * 1000LL;
+    if (!re && *have && pts_us < *last) { re = true; why = WHM_RE_BACK; }
+    else if (!re && *have && pts_us - *last > WHM_LIVE_PTS_JUMP_MS * 1000LL) {
+        /* (0.76.0-rc9) a jump the clock kept pace with is frames the sender
+           skipped behind a stall (whmcast keeps pts true): its timeline is
+           unbroken and its due on the line - kept. rc8 re-anchored on it
+           (the harness: a 1 s stall of One's uploads re-anchored once for
+           the late frame, once for the jump). A seek lands off the line and
+           re-anchors as before; the sound while frames come, not held to
+           the frames' window, is kept when its due is playable */
+        const int64_t dj = s_in.due0 + (pts_us - s_in.pts0_us);
+        const bool kept = audio && frames
+            ? dj >= now && dj <= now + WHM_LIVE_AHEAD_MS * 1000LL
+            : dj >= now + D - LIVE_JITTER_US && dj <= now + D + LIVE_JITTER_US;
+        if (kept) {
+            LOCK(); s_st.jump_kept++; UNLOCK();
+        } else {
+            re = true;
+            why = WHM_RE_JUMP;
+        }
+    }
     int64_t due = 0;
     if (!re) {
         due = s_in.due0 + (pts_us - s_in.pts0_us);
-        if ((!audio || !frames) &&
-            (due < now + D - LIVE_JITTER_US || due > now + D + LIVE_JITTER_US))
-            re = true;                   /* the sender fell behind or ran on */
+        if ((!audio || !frames) && due > now + D + LIVE_JITTER_US) {
+            re = true;                   /* the sender ran on */
+            why = WHM_RE_EARLY;
+        } else if ((!audio || !frames) && due < now + D - LIVE_JITTER_US) {
+            /* (0.76.0-rc9) the sender fell behind: a RUN of late stamps
+               re-anchors, not one. rc8 re-anchored on each - after every
+               upload stall of the owner's bench (5-11 a 12 s cast), and every
+               re-anchor started the panels' sound over (a gap on all three)
+               and moved the picture's line. A late one keeps the line: it
+               is late on every panel (dropped, as late frames are), and the
+               frames after the stall are on time again */
+            if (++s_in.late_run >= LIVE_LATE_RUN) {
+                re = true;
+                why = WHM_RE_LATE;
+            } else {
+                LOCK(); s_st.late_kept++; UNLOCK();
+            }
+        } else if (!audio || !frames) {
+            s_in.late_run = 0;
+        }
     }
     if (re) {
+        s_in.late_run = 0;
         int64_t d0 = now + D;
         /* never behind the last stamp - unless that stamp is on a clock
            that has since jumped (router reboot): then the new one rules */
@@ -828,7 +905,7 @@ static int64_t lane_stamp(int64_t pts_us, bool audio)
         s_in.pts0_us = pts_us;
         s_in.have_v = s_in.have_a = false;
         due = d0;
-        LOCK(); s_st.reanchors++; UNLOCK();
+        LOCK(); s_st.reanchors++; s_st.re_why[why]++; UNLOCK();
     }
     *last = pts_us;
     *have = true;
@@ -1004,6 +1081,8 @@ static void publish(void)
 void whm_media_poll(void)
 {
     int64_t up = esp_timer_get_time();
+    if (!s_af_hooked)                     /* (rc9) from the UI task's first poll */
+        s_af_hooked = heap_caps_register_failed_alloc_callback(alloc_failed) == ESP_OK;
     if (!s_dither_loaded) {               /* (rc3) 'media dither', saved */
         uint8_t d;
         if (whm_settings_get_u8("m_dither", &d) == ESP_OK) s_dither = d != 0;
@@ -1233,6 +1312,13 @@ static void status_print(void)
            (unsigned long)s.drop[7], (unsigned long)s.drop[8],
            (unsigned long)s.drop[9], (unsigned long)s.drop[10],
            (unsigned long)s.drop[11]);
+    if (s.reanchors || s.late_kept || s.jump_kept)   /* (rc9) the ingest's, and why */
+        printf("       re-anchored: start %lu, pts back %lu, pts jump %lu, the sender "
+               "late %lu, early %lu; late stamps ridden out %lu, pts jumps kept %lu\n",
+               (unsigned long)s.re_why[WHM_RE_START], (unsigned long)s.re_why[WHM_RE_BACK],
+               (unsigned long)s.re_why[WHM_RE_JUMP], (unsigned long)s.re_why[WHM_RE_LATE],
+               (unsigned long)s.re_why[WHM_RE_EARLY], (unsigned long)s.late_kept,
+               (unsigned long)s.jump_kept);
     /* (rc3) the codings, the decode, the colour */
     printf("frames: %lu jpeg, %lu rle shown; the last %s, %lu B, decoded in "
            "%.1f ms (worst %.1f); dither %s\n", (unsigned long)s.jpeg_n,
@@ -1281,6 +1367,7 @@ static void status_print(void)
         }
     }
     whm_la_status_print();               /* (rc4) the cast's sound */
+    panel_line();                         /* (rc9) the panel's RAM, its signal */
     printf("upload: PUT /media/<f> with the write token ('http token')\n");
 }
 

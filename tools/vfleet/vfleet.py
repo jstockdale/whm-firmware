@@ -1714,7 +1714,10 @@ def cmd_cast(a):
     env = dict(os.environ, WHM_TOKEN=t.group(1) if t else "")
     try:
         check(t is not None, "One gives its write token ('http token'; not shown)")
-        for mode in ("strips", "direct", "relayed"):
+        # (rc9) strips and direct: stamped by whmcast (the fleet's clock, every
+        # panel sent its own - One too); ingest: rc8's way (--clock ingest);
+        # relayed: --relay
+        for mode in ("strips", "direct", "ingest", "relayed"):
             before = {p.name: _media_counts(p) for p in fleet.panels}
             cmd = [sys.executable, "-I", os.path.join(REPO, "tools", "whmcast.py"), "--host",
                    one.ip, "--file", clip, "--size", "192x64", "--fps", str(a.fps)]
@@ -1722,8 +1725,23 @@ def cmd_cast(a):
                 cmd.append("--relay")
             elif mode == "direct":
                 cmd.append("--whole")           # (rc8) rc7's way: every panel the whole frame
+            elif mode == "ingest":
+                cmd += ["--clock", "ingest"]    # (rc9) rc8's way: One stamps
+            wj = os.path.join(fleet.run_dir, "watch-%s.json" % mode)
+            watch = None
+            if mode == "strips":                # (rc9) tools/whm_watch.py beside it, as the bench
+                watch = subprocess.Popen(
+                    [sys.executable, "-I", os.path.join(REPO, "tools", "whm_watch.py"), "--hosts",
+                     ",".join(p.ip for p in fleet.panels), "--names",
+                     ",".join(p.name for p in fleet.panels), "--duration", str(a.secs + 8), "--json",
+                     wj, "--quiet"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                time.sleep(1.5)
             r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=a.secs + 60)
             out = r.stdout + r.stderr
+            if watch:
+                wo = watch.communicate(timeout=a.secs + 30)[0]
+                with open(os.path.join(fleet.run_dir, "watch-%s.txt" % mode), "w") as f:
+                    f.write(wo)
             with open(os.path.join(fleet.run_dir, "whmcast-%s.txt" % mode), "w") as f:
                 f.write(out)
             time.sleep(4)                 # the last frame's due, the lane idle
@@ -1744,16 +1762,36 @@ def cmd_cast(a):
                       mode, ", ".join("%s %d" % (p.name, d[p.name]["shown"]) for p in fleet.panels)))
             check(all(d[p.name]["pk_in"] > 0 for p in fleet.panels),
                   "%s: every panel took the sound" % mode)
-            if mode in ("direct", "strips"):
-                check("the cast goes direct: One stamps" in out and "direct to Two" in out and
+            if watch:                            # (rc9) what the watcher saw
+                try:
+                    wjs = json.load(open(wj))
+                except (OSError, ValueError):
+                    wjs = {}
+                check(len(wjs) == len(fleet.panels) and all(
+                    v["drew"] >= acc * 0.9 and v["cut_s"] == 0 and v["unanswered"] == 0 and
+                    v.get("ram_least") for v in wjs.values()),
+                      "strips: tools/whm_watch.py, beside it, saw every panel draw them, no second cut, "
+                      "every panel answering, its RAM said (%s)" % ", ".join(
+                          "%s %s" % (k, v.get("drew")) for k, v in wjs.items()))
+            if mode in ("direct", "strips"):     # (rc9) stamped by whmcast
+                check("stamped: whmcast keeps the clock" in out and "sent to One" in out and
                       (("each its own strip (One 0, Two 1, Three 2)" in out) == (mode == "strips")),
                       "%s: whmcast says so%s, and what each panel took" % (
                           mode, " - each panel its own strip" if mode == "strips" else ""))
+                check(d[one.name]["dn"] == 0 and d[one.name]["fan"] == 0 and
+                      all(d[p.name]["di"] >= acc * 0.9 for p in fleet.panels),
+                      "%s: stamped by whmcast - every panel, One too, was sent its frames (%s); One "
+                      "stamped and fanned out none" % (mode, ", ".join(
+                          "%s %d" % (p.name, d[p.name]["di"]) for p in fleet.panels)))
+            elif mode == "ingest":
+                check("the cast goes direct: One stamps" in out and "direct to Two" in out and
+                      "each its own strip (One 0, Two 1, Three 2)" in out,
+                      "ingest: --clock ingest is rc8's way - One stamps, each panel its own strip")
                 check(d[one.name]["dn"] >= acc and d[one.name]["fan"] == 0 and
                       all(d[p.name]["di"] >= acc * 0.9 for p in mem),
-                      "%s: One stamped every one and fanned none out; Two and Three were sent "
-                      "theirs by whmcast (%s)" % (mode, ", ".join("%s %d" % (p.name, d[p.name]["di"])
-                                                                   for p in mem)))
+                      "ingest: One stamped every one and fanned none out; Two and Three were sent "
+                      "theirs by whmcast (%s)" % ", ".join("%s %d" % (p.name, d[p.name]["di"])
+                                                           for p in mem))
             else:
                 check("relayed (--relay" in out and d[one.name]["fan"] >= acc * 0.9 and
                       d[one.name]["dn"] == 0 and all(d[p.name]["di"] == 0 for p in mem),
