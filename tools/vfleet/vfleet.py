@@ -1702,6 +1702,9 @@ def cmd_cast(a):
             fails.append(what)
 
     one = fleet.panels[0]
+    n = len(fleet.panels)
+    for i, p in enumerate(fleet.panels):  # (rc8) each panel its strip, as the bench's
+        p.cmd("wander %d %d" % (i, n), r"wander", 5)
     t = one.cmd("http token", r"\b([0-9a-f]{24})\b", 6)
     clip = os.path.join(fleet.run_dir, "cast-busy.mkv")
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
@@ -1711,12 +1714,14 @@ def cmd_cast(a):
     env = dict(os.environ, WHM_TOKEN=t.group(1) if t else "")
     try:
         check(t is not None, "One gives its write token ('http token'; not shown)")
-        for mode in ("direct", "relayed"):
+        for mode in ("strips", "direct", "relayed"):
             before = {p.name: _media_counts(p) for p in fleet.panels}
             cmd = [sys.executable, "-I", os.path.join(REPO, "tools", "whmcast.py"), "--host",
                    one.ip, "--file", clip, "--size", "192x64", "--fps", str(a.fps)]
             if mode == "relayed":
                 cmd.append("--relay")
+            elif mode == "direct":
+                cmd.append("--whole")           # (rc8) rc7's way: every panel the whole frame
             r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=a.secs + 60)
             out = r.stdout + r.stderr
             with open(os.path.join(fleet.run_dir, "whmcast-%s.txt" % mode), "w") as f:
@@ -1739,13 +1744,16 @@ def cmd_cast(a):
                       mode, ", ".join("%s %d" % (p.name, d[p.name]["shown"]) for p in fleet.panels)))
             check(all(d[p.name]["pk_in"] > 0 for p in fleet.panels),
                   "%s: every panel took the sound" % mode)
-            if mode == "direct":
-                check("the cast goes direct: One stamps" in out and "direct to Two" in out,
-                      "direct: whmcast says so, and what each panel took")
+            if mode in ("direct", "strips"):
+                check("the cast goes direct: One stamps" in out and "direct to Two" in out and
+                      (("each its own strip (One 0, Two 1, Three 2)" in out) == (mode == "strips")),
+                      "%s: whmcast says so%s, and what each panel took" % (
+                          mode, " - each panel its own strip" if mode == "strips" else ""))
                 check(d[one.name]["dn"] >= acc and d[one.name]["fan"] == 0 and
                       all(d[p.name]["di"] >= acc * 0.9 for p in mem),
-                      "direct: One stamped every one and fanned none out; Two and Three were sent "
-                      "theirs by whmcast (%s)" % ", ".join("%s %d" % (p.name, d[p.name]["di"]) for p in mem))
+                      "%s: One stamped every one and fanned none out; Two and Three were sent "
+                      "theirs by whmcast (%s)" % (mode, ", ".join("%s %d" % (p.name, d[p.name]["di"])
+                                                                   for p in mem)))
             else:
                 check("relayed (--relay" in out and d[one.name]["fan"] >= acc * 0.9 and
                       d[one.name]["dn"] == 0 and all(d[p.name]["di"] == 0 for p in mem),

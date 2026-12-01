@@ -108,14 +108,19 @@ int64_t whm_media_live_stamp(uint32_t pts_ms);
    now - 0, or the WHM_LV_E_* its frames would meet (any task) */
 int64_t whm_media_live_stamp_audio(int64_t pts_us);
 int  whm_media_live_audio_gate(const char *from);
+/* (0.76.0-rc8) x0: the frame's first column on the canvas - 0 for a whole
+   frame, a strip's own for a strip sent to this panel alone (the direct
+   lane: http_svc.c) */
 int  whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
-                          int64_t due, const uint8_t *data, uint32_t len);
+                          uint16_t x0, int64_t due, const uint8_t *data, uint32_t len);
 /* (0.76.0-rc7) the direct lane (http_svc.c): a whole frame the sender sent
    this panel itself - the ingest `via` stamped its due and seq - taken as
    that ingest's lane would have brought it */
 int  whm_media_live_direct(const char *via, uint32_t seq, uint8_t enc, uint16_t w,
-                           uint16_t h, int64_t due, const uint8_t *data, uint32_t len);
+                           uint16_t h, uint16_t x0, int64_t due, const uint8_t *data,
+                           uint32_t len);
 void whm_media_note_direct(void);          /* the ingest: one sent on by its sender */
+void whm_media_status_text(void);          /* (rc8) 'media status' + 'media sound' */
 bool whm_media_live_ready(void);           /* ring allocated (asks if not) */
 /* true iff rle encodes exactly w x h pixels in row-bounded runs of 1..255
    and nothing else (the encoders' format, docs/MEDIA.md) */

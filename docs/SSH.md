@@ -48,6 +48,38 @@ CRLF-safe), while USB keeps its full feed - `log debug` works remotely.
 Line editing: history, arrows, ^A/^E/^W/^U/^K, ^L - the watch's editor.
 `exit` leaves.
 
+## When a connection is refused (0.76.0-rc8)
+The owner's One closed every ssh connection during the key exchange
+after one session ("Connection closed by ... port 22"), its free internal
+RAM 18 KB in the session's MOTD - and nothing on a panel without USB said
+why. `ssh` (status) now says the last refusal and the memory at that
+instant:
+
+    ssh    : enabled on :22  |  idle  |  2 authorized key(s)
+             last refused: handshake failed (-1033) at up 5127 s, 3 in all
+             then: internal RAM 17920 B free (largest 9216), PSRAM 5310 KB
+             accept() failed 4 times, the last errno 23 (no socket free?)
+
+(Illustrative.) A refusal is `wolfSSH_new failed` or `handshake failed`
+with wolfSSH's error; every wolfSSL/wolfSSH allocation is in the PSRAM
+arena below, so internal RAM short at that instant means something else
+holds it then. `accept()` failing means no socket was free (lwIP's
+sockets are shared with the web server and the cast). The log says each
+as it happens (`ssh: handshake failed: -1033 - internal RAM ...`).
+One cause it can name is in the build: lwIP had 10 sockets, and 6 are
+held from boot (the web server's listener and two control sockets, the
+fleet's UDP socket, the listeners of ssh and the DJ). The 4 left served
+the web server's clients (a cast's frames and sound, the page, a test),
+an ssh session, the fire's poll - up to 7 s of every 8 while its server
+does not answer - and any fetch; with none free, lwIP closes a connection
+as it accepts it, which an ssh client reports as "Connection closed by
+... port 22". rc8 has 16 (as many as the TCP connections lwIP allows).
+Whether that was the owner's refusal, `accept() failed` above will say.
+A session now ends with the client closing first: after `exit-status`,
+EOF and CLOSE the panel waits up to 1.5 s for the client's FIN before
+sending its own, so `ssh <panel> <line>` no longer ends "Connection to
+... closed by remote host".
+
 ## PSRAM placement (the watch's law, applied)
 - wolfSSL/wolfSSH crypto arena: 128 KiB private multi_heap in PSRAM,
   mutex-guarded, ALL wolf allocation routed via wolfSSL_SetAllocators;

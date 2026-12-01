@@ -56,7 +56,41 @@ typedef struct {
     uint8_t **rle;                 /* each frame, coded: RLE, or (enc 1) JPEG */
     uint32_t *len;
     int enc;                       /* (rc3) 0 RLE, 1 JPEG (?e=jpeg) */
+    /* (0.76.0-rc8) each frame's strips, coded alone: strip s of frame f at
+       [f * ns + s] - columns 64s..64s+63, as whmcast sends a panel its own */
+    int ns;
+    uint8_t **srle;
+    uint32_t *slen;
 } movie_t;
+static uint32_t rle_enc(const uint8_t *rgb, int W, uint8_t *o);
+/* (rc8) the strips of frame f, each coded alone as the frame is (RLE, or
+   JPEG at q): crop the canvas's columns, code 64 wide */
+static void strips_add(movie_t *m, int f, const uint8_t *rgb, int W, int enc, int q, uint8_t *tmp,
+                       uint32_t cap)
+{
+    if (!m->srle) {
+        m->ns = (W + 63) / 64;
+        m->srle = calloc((size_t)m->n * m->ns, sizeof(*m->srle));
+        m->slen = calloc((size_t)m->n * m->ns, sizeof(*m->slen));
+    }
+    uint8_t *c = malloc(64 * 64 * 3);
+    for (int s = 0; s < m->ns; s++) {
+        const int sw = W - 64 * s < 64 ? W - 64 * s : 64;
+        for (int y = 0; y < 64; y++)
+            memcpy(c + (size_t)y * sw * 3, rgb + ((size_t)y * W + 64 * s) * 3, (size_t)sw * 3);
+        uint32_t n = 0;
+#if HV_LVL
+        n = enc ? jpeg_enc(c, sw, 64, q, tmp, cap) : rle_enc(c, sw, tmp);
+#else
+        (void)q; (void)cap;
+        n = enc ? 0 : rle_enc(c, sw, tmp);
+#endif
+        m->slen[f * m->ns + s] = n;
+        m->srle[f * m->ns + s] = malloc(n ? n : 1);
+        memcpy(m->srle[f * m->ns + s], tmp, n);
+    }
+    free(c);
+}
 static uint32_t h32(uint32_t x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
 static uint32_t rle_enc(const uint8_t *rgb, int W, uint8_t *o)
 {
@@ -77,6 +111,7 @@ static uint32_t rle_enc(const uint8_t *rgb, int W, uint8_t *o)
 static void movie_make(movie_t *m, int W, int n, int id_base, int (*cx)(int))
 {
     m->W = W; m->n = n; m->id_base = id_base; m->enc = 0;
+    m->ns = 0; m->srle = NULL; m->slen = NULL;        /* (rc8) strips_add fills them */
     m->rle = calloc((size_t)n, sizeof(*m->rle));
     m->len = calloc((size_t)n, sizeof(*m->len));
     uint8_t *rgb = malloc((size_t)W * 64 * 3), *crop = malloc(12288);
@@ -93,6 +128,7 @@ static void movie_make(movie_t *m, int W, int n, int id_base, int (*cx)(int))
         m->len[f] = rle_enc(rgb, W, tmp);
         m->rle[f] = malloc(m->len[f]);
         memcpy(m->rle[f], tmp, m->len[f]);
+        strips_add(m, f, rgb, W, 0, 0, tmp, (uint32_t)W * 64 * 4);   /* (rc8) */
         for (int s = 0; s < 8 && s * 64 < W + 64; s++) {
             memset(crop, 0, 12288);
             for (int y = 0; y < 64; y++)
@@ -114,6 +150,7 @@ static void movie_make(movie_t *m, int W, int n, int id_base, int (*cx)(int))
 static void movie_make_scene_g(movie_t *m, int W, int n, int id_base, int enc, int q, int grain)
 {
     m->W = W; m->n = n; m->id_base = id_base; m->enc = enc;
+    m->ns = 0; m->srle = NULL; m->slen = NULL;        /* (rc8) strips_add fills them */
     m->rle = calloc((size_t)n, sizeof(*m->rle));
     m->len = calloc((size_t)n, sizeof(*m->len));
     uint8_t *rgb = malloc((size_t)W * 64 * 3), *crop = malloc(12288);
@@ -149,6 +186,7 @@ static void movie_make_scene_g(movie_t *m, int W, int n, int id_base, int enc, i
         if (!m->len[f]) { printf("  test bug: frame %d does not fit %u B\n", f, cap); g_fail = 1; }
         m->rle[f] = malloc(m->len[f] ? m->len[f] : 1);
         memcpy(m->rle[f], tmp, m->len[f]);
+        strips_add(m, f, rgb, W, enc, q, tmp, cap);                  /* (rc8) */
         for (int s = 0; s < 8 && s * 64 < W + 64; s++) {
             memset(crop, 0, 12288);
             if (!enc) {
@@ -257,6 +295,7 @@ typedef struct {
     int64_t *due;
     void (*on_ok)(void *ctx, int k);
     void *ctx;
+    int strips;                   /* (rc8) each panel its own strip (x=) */
 } cast_t;
 static void cast_task(void *arg)
 {
@@ -269,11 +308,19 @@ static void cast_task(void *arg)
         char uri[128], resp[200];
         uint32_t pts = c->pts0 + (uint32_t)(k * 1000.0 / c->fps);
         if (c->pts_jump_ms && k >= c->pts_jump_at_frame) pts += (uint32_t)c->pts_jump_ms;
+        const uint8_t *body = m->rle[f % m->n];
+        uint32_t blen = m->len[f % m->n];
+        if (c->strips) {               /* (rc8) the ingest's own strip: its unit's */
+            const int sx = 64 * c->unit, sw = m->W - sx < 64 ? m->W - sx : 64;
+            snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s&x=%d%s", sw, pts,
+                     m->enc ? "&e=jpeg" : "", sx, c->direct ? "&direct=1" : "");
+            body = m->srle[(f % m->n) * m->ns + c->unit];
+            blen = m->slen[(f % m->n) * m->ns + c->unit];
+        } else
         snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s%s", m->W, pts,
                  m->enc ? "&e=jpeg" : "", c->direct ? "&direct=1" : "");
         c->post_t[k] = g_now;
-        int st = sim_http(c->unit, METHOD_POST, uri, m->rle[f % m->n], m->len[f % m->n],
-                          c->client_ip, resp, sizeof(resp));
+        int st = sim_http(c->unit, METHOD_POST, uri, body, blen, c->client_ip, resp, sizeof(resp));
         c->code[k] = st;
         if (st >= 0 && st < 600) c->codes[st]++;
         if (st == 200) {
@@ -1081,10 +1128,19 @@ static void dl_frames_task(void *arg)               /* whmcast's Member.run("fra
         int f = c->first + k;
         uint32_t pts = c->pts0 + (uint32_t)(k * 1000.0 / c->fps);
         char uri[224], r[200];
-        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s&due=%lld&via=%s&seq=%u", m->W,
-                 pts, m->enc ? "&e=jpeg" : "", (long long)c->due[k], k_names[c->unit], c->seq[k]);
-        int st = sim_http(b->u, METHOD_POST, uri, m->rle[f % m->n], m->len[f % m->n], c->client_ip,
-                          r, sizeof(r));
+        const uint8_t *body = m->rle[f % m->n];
+        uint32_t blen = m->len[f % m->n];
+        int sw = m->W;
+        char sx[24] = "";
+        if (c->strips) {               /* (rc8) this panel's own strip */
+            sw = m->W - 64 * b->u < 64 ? m->W - 64 * b->u : 64;
+            snprintf(sx, sizeof(sx), "&x=%d", 64 * b->u);
+            body = m->srle[(f % m->n) * m->ns + b->u];
+            blen = m->slen[(f % m->n) * m->ns + b->u];
+        }
+        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s%s&due=%lld&via=%s&seq=%u", sw,
+                 pts, m->enc ? "&e=jpeg" : "", sx, (long long)c->due[k], k_names[c->unit], c->seq[k]);
+        int st = sim_http(b->u, METHOD_POST, uri, body, blen, c->client_ip, r, sizeof(r));
         dl_count(b, st, r, &b->f_ok, &b->f_late, &b->f_bad);
     }
     b->f_done = true;
@@ -1125,6 +1181,8 @@ typedef struct {
     int snd_nb, snd_ok, got[HV_UNITS], same, nsame, nav, avok;
     int f_late, f_bad, f_drop, s_late, s_bad, s_drop;
     int dir_in[HV_UNITS], dir_n, fan_line, refusals_ok, refusals_n;
+    double skb;                   /* (rc8) a strip's mean KB */
+    int http_status;              /* (rc8) GET /stream/status: Two's counters */
 } dl_res_t;
 static int dl_status_has(int u, const char *w)
 {
@@ -1132,8 +1190,11 @@ static int dl_status_has(int u, const char *w)
     sim_console(u, "media status");
     return strstr(sim_log(u), w) != NULL;
 }
+/* direct: 0 relayed, 1 the direct lane (whole frames), (rc8) 2 the direct
+   lane with each panel its own strip */
 static void dl_row(int direct, double fps, int secs, dl_res_t *res)
 {
+    const int strips = direct == 2;
     memset(res, 0, sizeof(*res));
     g_net.air_us = HV_BENCH_AIR_US;
     g_net.dtim = 1;
@@ -1175,12 +1236,36 @@ static void dl_row(int direct, double fps, int secs, dl_res_t *res)
             if (!ok) printf("    Two, %s: %d %s\n", x, c, r);
         }
         res->refusals_n = (int)(sizeof(k_bad) / sizeof(k_bad[0]));
+        if (strips) {   /* (rc8) the strips' refusals, at One and at Two */
+            static const struct { int u; const char *q; int code; const char *say; } k_sb[] = {
+                { 0, "&x=64&direct=1", 409, "strip mismatch" },          /* Two's columns, to One */
+                { 1, "&x=0&due=%lld&via=One&seq=9", 409, "strip mismatch" },
+                { 0, "&x=0", 400, "only on the direct lane" },           /* a strip on the relay */
+                { 0, "&x=480&direct=1", 400, "must be 0.." },            /* past the widest canvas */
+                { 0, "&x=z&direct=1", 400, "must be 0.." } };
+            for (size_t i = 0; i < sizeof(k_sb) / sizeof(k_sb[0]); i++) {
+                char uri[224], x[96], r[200];
+                snprintf(x, sizeof(x), k_sb[i].q, (long long)(sim_tsf(1) + 300000));
+                snprintf(uri, sizeof(uri), "/stream/frame?w=64&h=64&pts=0%s", x);
+                int c = sim_http(k_sb[i].u, METHOD_POST, uri, px, (size_t)pl, htonl(0xC0A80132u), r,
+                                 sizeof(r));
+                bool ok = c == k_sb[i].code && strstr(r, k_sb[i].say);
+                res->refusals_ok += ok;
+                if (!ok) printf("    %s, %s: %d %s\n", k_names[k_sb[i].u], x, c, r);
+            }
+            res->refusals_n += (int)(sizeof(k_sb) / sizeof(k_sb[0]));
+        }
     }
     movie_t m;
     movie_make_scene_g(&m, 192, (int)(fps * secs), 9000, 1, 90, 24);
     double tot = 0;
     for (int i = 0; i < m.n; i++) tot += m.len[i];
     res->kb = tot / m.n / 1024;
+    if (m.ns) {                   /* (rc8) */
+        double st = 0;
+        for (int i = 0; i < m.n * m.ns; i++) st += m.slen[i];
+        res->skb = st / (m.n * m.ns) / 1024;
+    }
     uint32_t tx0[3], rx0[3], d0[3], f0[3], q0[3];
     for (int u = 0; u < 3; u++) U[u].hv_sync_t20(&rx0[u], &d0[u], &tx0[u], &f0[u], &q0[u]);
     uint64_t t15_0 = g_ns.t15;
@@ -1195,6 +1280,7 @@ static void dl_row(int direct, double fps, int secs, dl_res_t *res)
     g_ndl = 0;
     if (direct) {
         c->direct = a->direct = 1;
+        c->strips = strips;
         c->on_ok = dl_frame_ok;
         a->on_ok = dl_sound_ok;
         for (int u = 1; u < 3; u++) {
@@ -1274,6 +1360,20 @@ static void dl_row(int direct, double fps, int secs, dl_res_t *res)
     res->dir_n = dl_status_has(0, "stamped here and sent to every panel by the sender");
     res->fan_line = strstr(sim_log(0), "fan-out:") != NULL;
     for (int u = 1; u < 3; u++) res->dir_in[u] = dl_status_has(u, "sent here by the sender, stamped by the ingest");
+    {   /* (rc8) the same counters over HTTP, with the token - and not without */
+        static char hs[8192];
+        int st = sim_http(1, METHOD_GET, "/stream/status", NULL, 0, htonl(0xC0A80132u), hs, sizeof(hs));
+        /* ('media sound' is the player's: a stub here, printing to the
+           harness's own output - its line is checked on the live harness) */
+        res->http_status = st == 200 && strstr(hs, "sent here by the sender, stamped by the ingest") &&
+                           strstr(hs, "ingest: ") && strstr(hs, "\nlive:  sender ") &&
+                           strstr(hs, "\nframes: ");
+        if (!res->http_status) printf("    GET /stream/status on Two: %d %.300s\n", st, hs);
+        sim_http_auth("");
+        int s2 = sim_http(1, METHOD_GET, "/stream/status", NULL, 0, htonl(0xC0A80132u), hs, sizeof(hs));
+        sim_http_auth("auto");
+        if (s2 != 401) { res->http_status = 0; printf("    ...without the token: %d\n", s2); }
+    }
 }
 static void s_direct(void)
 {
@@ -1338,6 +1438,80 @@ static void s_direct(void)
           "sent them");
     CHECK(res[1].taken_fps > res[0].taken_fps + 3, "the direct lane takes more frames than rc6's "
           "relay on the same air (%.1f vs %.1f fps)", res[1].taken_fps, res[0].taken_fps);
+}
+
+/* (0.76.0-rc8) THE STRIPS: the direct lane, each panel sent only its own 64
+   columns (x=) - the ingest its own too, stamped as ever. The owner's rc7
+   bench: One, the ingest, set the pace (a 9.6 KB frame took it 34-44 ms to
+   take in) and every panel decoded the whole frame's entropy for its third
+   of it. The same rows as 'direct' on the bench's air and upload: rc7's
+   whole frames at 20 fps, strips at 20 and 30; the strips judged - and the
+   strips' refusals (another panel's columns, a strip on the relay, x out
+   of range). The harness has no CPU model: the decode's third is the
+   panel's own figure ('media status': decoded in ...) */
+static void s_strips(void)
+{
+    const int secs = 8;
+    static const struct { int mode; double fps; const char *what; } k_rows[3] = {
+        { 1, 20, "rc7: every panel the whole frame" },
+        { 2, 20, "rc8: each panel its own strip" },
+        { 2, 30, "rc8's strips at 30 fps" } };
+    dl_res_t res[3];
+    for (int k = 0; k < 3; k++) {
+        int fd[2];
+        if (pipe(fd)) { g_fail = 1; return; }
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            close(fd[0]);
+            g_fail = 0;
+            printf("  --- %s\n", k_rows[k].what);
+            dl_res_t r;
+            dl_row(k_rows[k].mode, k_rows[k].fps, secs, &r);
+            if (write(fd[1], &r, sizeof(r)) != (ssize_t)sizeof(r)) g_fail = 1;
+            fflush(stdout);
+            _exit(g_fail ? 1 : 0);
+        }
+        close(fd[1]);
+        if (read(fd[0], &res[k], sizeof(res[k])) != (ssize_t)sizeof(res[k])) g_fail = 1;
+        close(fd[0]);
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+            g_fail = 1;
+            if (WIFSIGNALED(st)) printf("  FAIL  the row died with signal %d\n", WTERMSIG(st));
+        }
+    }
+    printf("  the bench's air and upload; a whole frame %.1f KB, a strip %.1f KB:\n", res[1].kb,
+           res[1].skb);
+    for (int k = 0; k < 3; k++)
+        printf("    %-8s %2.0f fps asked, taken at %4.1f; drawn on its line One %3d Two %3d Three %3d "
+               "of %d\n", k ? "strips" : "whole", k_rows[k].fps, res[k].taken_fps, res[k].shown[0],
+               res[k].shown[1], res[k].shown[2], res[k].posted);
+    for (int k = 1; k < 3; k++) {
+        const dl_res_t *d = &res[k];
+        const double fps = k_rows[k].fps;
+        const int npk = d->snd_ok * 8;
+        CHECK(d->refusals_ok == d->refusals_n, "%.0f fps: the refusals - every rc7 one, and a strip "
+              "of another panel's columns (409, at One and at Two), a strip on the relay, x out of "
+              "range (400): %d of %d", fps, d->refusals_ok, d->refusals_n);
+        CHECK(d->taken_fps >= fps - 0.5 && d->clean && d->shown[0] == d->posted &&
+              d->shown[1] == d->posted && d->shown[2] == d->posted,
+              "%.0f fps of strips: %.1f taken, every frame on every panel on its line, each panel "
+              "its own columns (%d, %d, %d of %d)", fps, d->taken_fps, d->shown[0], d->shown[1],
+              d->shown[2], d->posted);
+        CHECK(d->t15 == 0 && d->t20 == 0 && d->snd_ok == d->snd_nb && d->got[1] == npk &&
+              d->got[2] == npk && d->same == d->nsame && d->avok == d->nav && d->nav > d->posted / 2,
+              "%.0f fps of strips: nothing sent on; every packet of sound to every player with One's "
+              "due; a frame and the sound of its instant due together (%d of %d)", fps, d->avok, d->nav);
+        CHECK(!d->f_late && !d->f_bad && !d->f_drop && d->dir_n && !d->fan_line && d->dir_in[1] &&
+              d->dir_in[2], "%.0f fps of strips: nothing late, refused or dropped; One stamped, Two "
+              "and Three were sent theirs", fps);
+    }
+    CHECK(res[1].skb * 2.5 < res[1].kb, "a strip is about a third of the frame (%.1f of %.1f KB)",
+          res[1].skb, res[1].kb);
+    CHECK(res[1].http_status, "GET /stream/status: Two's 'media status' over HTTP with the token "
+          "(its live, frames, ingest and direct lines), 401 without");
 }
 #endif
 
@@ -4623,6 +4797,7 @@ static const scen_t k_scen[] = {
     { "sound",       "e2e", s_sound,      "(rc4) frames + sound: every packet to every panel, due with its frame" },
     { "sound-air",   "e2e", s_sound_air,  "(rc4) the same on the bench's measured air" },
     { "sound-refuse","e2e", s_sound_refuse, "(rc4) the sound's refusals: the ingest, the type-20 door, the lane's gate" },
+    { "strips",      "e2e", s_strips,     "(0.76.0-rc8) the direct lane, each panel its own 64 columns: drawn right, the refusals" },
     { "direct",      "e2e", s_direct,     "(0.76.0-rc7) the direct lane: whmcast sends every frame and bundle to every panel, One only stamps" },
 #endif
     { "fps-sweep",   "e2e", s_fps,        "5..60 fps through the ring (#7, #8)" },

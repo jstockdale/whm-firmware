@@ -214,6 +214,26 @@ finally{clearTimeout(tm)}}
 function noteLat(t,t1,tcap){const m=t.match(/due \+(-?\d+) ms/);if(!m)return;
 lats.push(t1-Math.min(rttMin,200)/2+(+m[1])-tcap);if(lats.length>9)lats.shift();
 const s=[...lats].sort((a,b)=>a-b);say({t:'lat',ms:s[s.length>>1]})}
+// ---- (0.76.0-rc8) THE STRIPS: through whmcast --serve, on a fleet whose
+// panels each say which columns they show, every panel is sent only its own
+// 64: the page codes each strip alone (the same 8x8 blocks as the whole
+// frame's) and sends them in one POST /stream/strips - records of x (u16
+// LE), w (u16), the coding (u8: 1 JPEG, 0 RLE), the length (u32), the bytes.
+// whmcast gives the ingest its own (it stamps) and the others theirs. Served
+// by a panel, or when whmcast says whole frames (409), the whole frame.
+async function lane(){C.ss=null;
+try{const r=await fetch(C.origin+'/stream/lane',{headers:hdrs()});if(!r.ok)throw 0;   // whole frames, and said
+const j=await r.json(),w=C.w;
+if(j.direct&&j.strips&&j.strips.length&&j.ingest!==null&&64*j.ingest<w)C.ss=j.strips.filter(i=>64*i<w)}catch(x){}
+say({t:'lane',ss:C.ss})}
+function crop(d,w,h,x,sw){const c=new Uint8ClampedArray(sw*h*4);
+for(let y=0;y<h;y++)c.set(d.subarray((y*w+x)*4,(y*w+x+sw)*4),y*sw*4);return c}
+function strips(d,w,h,ss){const parts=[];let tot=0;
+for(const i of ss){const x=64*i,sw=Math.min(64,w-x),c=crop(d,w,h,x,sw);
+let j=C.enc==='jpeg'?jpegEnc(c,sw,h,C.q,sw*h*4+C.jslack):null;const b=j||rle(c,sw,h);
+const hd=new Uint8Array(9),dv=new DataView(hd.buffer);dv.setUint16(0,x,true);dv.setUint16(2,sw,true);
+hd[4]=j?1:0;dv.setUint32(5,b.length,true);parts.push(hd,b);tot+=9+b.length}
+const o=new Uint8Array(tot);let n=0;for(const p of parts){o.set(p,n);n+=p.length}return o}
 // ---- frames
 async function grab(){const{w,h}=C;
 if(vR){if(!vF)return null;const r=rects(vF.displayWidth,vF.displayHeight,C.cx,C.cy,C.cw,w,h),tc=vT;
@@ -234,11 +254,14 @@ if(OC.width!==w||OC.height!==h){OC.width=w;OC.height=h}
 let d;if(g.rgba)d=new Uint8ClampedArray(g.rgba);
 else{ox.fillStyle='#000';ox.fillRect(0,0,w,h);ox.drawImage(g.bmp,Math.round(g.dx),Math.round(g.dy));g.bmp.close();
 d=ox.getImageData(0,0,w,h).data}
-let e=C.enc,body=e==='jpeg'?jpegEnc(d,w,h,C.q,w*h*4+C.jslack):null;
-if(!body){e='rle';body=rle(d,w,h)}
-const pts=Math.max(0,Math.round(g.tcap-T0)),tp=now();
+const pts=Math.max(0,Math.round(g.tcap-T0));let e=C.enc,body,path;
+if(C.ss){body=strips(d,w,h,C.ss);path=`/stream/strips?h=${h}&pts=${pts}`}   // (rc8)
+else{body=e==='jpeg'?jpegEnc(d,w,h,C.q,w*h*4+C.jslack):null;
+if(!body){e='rle';body=rle(d,w,h)}path=`/stream/frame?w=${w}&h=${h}&pts=${pts}&e=${e}`}
+const tp=now();
 say({t:'px',d:d.buffer,w,h},[d.buffer]);
-try{const r=await post(`/stream/frame?w=${w}&h=${h}&pts=${pts}&e=${e}`,body);
+try{const r=await post(path,body);
+if(r.st===409&&C.ss&&r.t.startsWith('whole frames')){C.ss=null;say({t:'lane',ss:null,text:r.t})}else
 if(r.ok){nok++;hist.push(now());while(hist.length&&hist[0]<now()-2000)hist.shift();
 const ms=[te-tg,tp-te,r.t1-tp];for(let i=0;i<3;i++)TM[i]=TM[i]?TM[i]*.9+ms[i]*.1:ms[i];   // the frame's time, smoothed
 say({t:'ok',n:nok,fps:hist.length/2,kb:body.length/1024,e,text:r.t,tm:TM});if(!C.sp)noteLat(r.t,r.t1,g.tcap)}
@@ -294,7 +317,7 @@ function aSay(){if(A)say({t:'snd',ok:A.ok,bad:A.bad,late:A.late,last:A.last,q:A.
 function stopAll(why){run=false;if(vR){vR.cancel().catch(()=>{});vR=null}if(vF){vF.close();vF=null}aStop();say({t:'stopped',why})}
 onmessage=e=>{const m=e.data;
 if(m.t==='cfg'){Object.assign(C,m.c);return}
-if(m.t==='start'){run=true;T0=m.t0;k=0;nok=0;nbad=0;hist=[];lats=[];vloop();return}
+if(m.t==='start'){run=true;T0=m.t0;k=0;nok=0;nbad=0;hist=[];lats=[];lane().then(()=>{if(run)vloop()});return}
 if(m.t==='stop'){stopAll('');return}
 if(m.t==='vstream'){if(vR)vR.cancel().catch(()=>{});vR=m.readable.getReader();pull(vR);return}
 if(m.t==='vnone'){if(vR){vR.cancel().catch(()=>{});vR=null}if(vF){vF.close();vF=null}return}
@@ -532,9 +555,10 @@ W.onmessage=async e=>{const m=e.data;
 if(m.t==='grab'){const g=await grab();W.postMessage({t:'frame',g},g.bmp?[g.bmp]:g.rgba?[g.rgba]:[]);return}
 if(m.t==='px'){if(FC.width!==m.w||FC.height!==m.h){FC.width=m.w;FC.height=m.h}
 fcx.putImageData(new ImageData(new Uint8ClampedArray(m.d),m.w,m.h),0,0);drawOv();return}
+if(m.t==='lane'){laneSs=m.ss;return}   // (rc8) strips, or the whole frame
 if(m.t==='ok'){if(!run)return;nok=m.n;
 pill('casting','#264');st('casting: '+m.n+' frames, '+m.fps.toFixed(1)+' fps, '+Math.round(m.kb*10)/10+' KB a frame ('
-+(m.e==='jpeg'?'JPEG '+$('q').value:'lossless')+') - '+m.text+' [here: frame '+m.tm[0].toFixed(1)+' ms, encode '
++(m.e==='jpeg'?'JPEG '+$('q').value:'lossless')+(laneSs?', each panel its own strip':'')+') - '+m.text+' [here: frame '+m.tm[0].toFixed(1)+' ms, encode '
 +m.tm[1].toFixed(1)+' ms, to the panel and back '+m.tm[2].toFixed(0)+' ms]','var(--ok)');
 // the panel's last fan-out: done after its due, the other panels drop those frames
 const x=m.text.match(/last fan-out: [^,]*, (\d+) ms, due ([+-]\d+) ms/);
@@ -549,6 +573,7 @@ if(m.t==='snoff'){$('sp').checked=false;sndWhy=m.why;sndSay();return}
 if(m.t==='lat'){setLat(m.ms);return}
 if(m.t==='err'){console.warn('cast worker:',m.text)}};
 W.onerror=e=>{st('the cast worker failed: '+(e.message||e),'var(--bad)')};
+let laneSs=null;
 function start(){if(!src||run)return;run=1;nok=0;nbad=0;$('er').textContent='';
 $('go').textContent='Stop casting';$('go').classList.add('stop');pill('casting','#264');
 cfg();wire();W.postMessage({t:'start',t0:performance.timeOrigin+performance.now()});soundStart()}

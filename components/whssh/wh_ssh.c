@@ -181,6 +181,29 @@ static int  keys_count(void)
 
 static WOLFSSH_CTX     *s_ctx;
 static volatile bool    s_busy;    /* one session at a time */
+/* (0.76.0-rc8) THE LAST REFUSAL, kept for 'ssh status': the owner's One
+   closed every connection during the key exchange after one session, its
+   free internal RAM 18 KB - and nothing on a panel without USB said why.
+   What failed, when, and the RAM at that instant (every wolfSSL/wolfSSH
+   allocation is in the PSRAM arena below; internal RAM short means
+   something else holds it then) */
+static struct { int err; uint32_t at_s, int_free, int_big, ps_free; unsigned n;
+                const char *what; } s_fail;
+static unsigned s_accept_fails;
+static int      s_accept_errno;
+static void fail_note(const char *what, int err)
+{
+    s_fail.what = what;
+    s_fail.err = err;
+    s_fail.at_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    s_fail.int_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    s_fail.int_big = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    s_fail.ps_free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    s_fail.n++;
+    ESP_LOGW(TAG, "%s: %d - internal RAM %u B free (largest %u), PSRAM %u KB", what, err,
+             (unsigned)s_fail.int_free, (unsigned)s_fail.int_big,
+             (unsigned)(s_fail.ps_free / 1024));
+}
 static volatile bool    s_enabled; /* runtime gate */
 
 /* ---- host key (per-device, generated once, stored in NVS) ---- */
@@ -695,20 +718,31 @@ static int ssh_exec(WOLFSSH *ssh, const char *cmd)
 }
 
 /* a closed socket with unread bytes in it is RESET by lwIP, and the reset
-   can overtake the last of our output: send FIN, then read until the peer
-   closes (or ~1.5 s), and only then let the caller close */
-static void sock_linger_close(int fd)
+   can overtake the last of our output: read until the peer closes, and
+   only then let the caller close. (0.76.0-rc8) The peer first: after our
+   channel close (wolfSSH_stream_exit: exit status, EOF, CLOSE) an OpenSSH
+   client sends its own close and shuts the connection; rc7 sent its FIN
+   before that, and every 'ssh <panel> <line>' ended "Connection to ...
+   closed by remote host". Our FIN only if the peer has not closed in 1.5
+   s, then 0.5 s more to drain. */
+static bool sock_drain(int fd, int64_t us)
 {
-    shutdown(fd, SHUT_WR);
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     char junk[64];
-    int64_t until = esp_timer_get_time() + 1500000;
+    int64_t until = esp_timer_get_time() + us;
     while (esp_timer_get_time() < until) {
         int n = recv(fd, junk, sizeof junk, 0);
-        if (n == 0) break;                          /* the peer closed */
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+        if (n == 0) return true;                    /* the peer closed */
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
     }
+    return false;
+}
+static void sock_linger_close(int fd)
+{
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (sock_drain(fd, 1500000)) return;
+    shutdown(fd, SHUT_WR);
+    (void)sock_drain(fd, 500000);
 }
 
 /* ---- panel MOTD: identity + link + memory, printf -> the channel ---- */
@@ -776,11 +810,11 @@ static int ssh_getch(void *vio)
 static void ssh_session(int fd)
 {
     WOLFSSH *ssh = wolfSSH_new(s_ctx);
-    if (!ssh) { ESP_LOGE(TAG, "wolfSSH_new failed"); return; }
+    if (!ssh) { fail_note("wolfSSH_new failed", 0); return; }
     wolfSSH_set_fd(ssh, fd);
 
     if (wolfSSH_accept(ssh) != WS_SUCCESS) {
-        ESP_LOGW(TAG, "handshake failed: %d", wolfSSH_get_error(ssh));
+        fail_note("handshake failed", wolfSSH_get_error(ssh));   /* (rc8) */
         wolfSSH_free(ssh);
         return;
     }
@@ -948,7 +982,14 @@ static void ssh_task(void *arg)
     for (;;) {
         struct sockaddr_in peer; socklen_t plen = sizeof peer;
         int fd = accept(lfd, (struct sockaddr *)&peer, &plen);
-        if (fd < 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+        if (fd < 0) {                    /* (rc8) counted: no socket free? */
+            s_accept_errno = errno;
+            if (!s_accept_fails++ || s_accept_fails % 50 == 0)
+                ESP_LOGW(TAG, "accept failed (errno %d) - %u times", s_accept_errno,
+                         s_accept_fails);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
         uint32_t a = ntohl(peer.sin_addr.s_addr);
         ESP_LOGI(TAG, "connection from %u.%u.%u.%u:%u",
                  (unsigned)((a >> 24) & 0xff), (unsigned)((a >> 16) & 0xff),
@@ -1197,6 +1238,20 @@ void wh_ssh_cmd(wh_out_fn out, void *ctx, char **av, int n)
              s_enabled ? "enabled" : "disabled", SSH_PORT,
              s_busy ? "session active" : "idle", nk);
     out(ctx, b);
+    if (s_fail.n) {                       /* (rc8) the last refusal, and why */
+        snprintf(b, sizeof b, "         last refused: %s (%d) at up %lu s, %u in all\n",
+                 s_fail.what, s_fail.err, (unsigned long)s_fail.at_s, s_fail.n);
+        out(ctx, b);                      /* two lines: the console tasks' 4 KB stacks */
+        snprintf(b, sizeof b, "         then: internal RAM %lu B free (largest %lu), PSRAM %lu "
+                 "KB\n", (unsigned long)s_fail.int_free, (unsigned long)s_fail.int_big,
+                 (unsigned long)(s_fail.ps_free / 1024));
+        out(ctx, b);
+    }
+    if (s_accept_fails) {
+        snprintf(b, sizeof b, "         accept() failed %u times, the last errno %d (no "
+                 "socket free?)\n", s_accept_fails, s_accept_errno);
+        out(ctx, b);
+    }
     snprintf(b, sizeof b, "         host key: %s\n", s_hostkey_src);
     out(ctx, b);
     out(ctx, "         keys: ssh keys (list) | ssh addkey [sd] <t> <b64> | ssh rmkey <n>\n");

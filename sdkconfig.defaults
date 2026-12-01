@@ -37,6 +37,29 @@ CONFIG_HUB75_IRAM_OPTIMIZATION=y
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=24
 
+# ---- (0.76.0-rc8) THE CAST'S UPLOADS: a TCP window of 8 segments (11.5 KB;
+# it was 4, 5.7 KB - a 9.6 KB frame took two round trips and more, and with
+# 4 in flight a lost segment seldom drew the 3 duplicate ACKs a fast
+# retransmit needs: the sender waited out its timeout, 200 ms and more).
+# The receive mailbox and the out-of-order queue to match; SACK, so the
+# sender resends only what was lost. The segments sit in Wi-Fi/lwIP
+# buffers, which this build puts in PSRAM (TRY_ALLOCATE_WIFI_LWIP below).
+CONFIG_LWIP_TCP_WND_DEFAULT=11520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=12
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
+CONFIG_LWIP_TCP_SACK_OUT=y
+
+# ---- (0.76.0-rc8) THE SOCKETS: 16 (IDF's default 10). Held from boot: the
+# web server's 3 (its listener and two control sockets), the fleet's UDP
+# socket, ssh's listener and the DJ's - 6, so 4 were left for everything
+# else: the web server's clients (a cast's frames and sound, the page, a
+# test), an ssh session, the fire's poll (up to 7 s of every 8 while its
+# server does not answer), a DJ client, a fetch. With them taken, lwIP
+# closes a new connection as it accepts it - an ssh client sees "Connection
+# closed by ... port 22", an HTTP client no reply. 16 = the active TCP
+# connections lwIP allows (LWIP_MAX_ACTIVE_TCP).
+CONFIG_LWIP_MAX_SOCKETS=16
+
 # ---- Logging ----
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 

@@ -131,6 +131,7 @@ class FakePanel:
         # "host:port"), every stream POST's query as it came, and 'old': a
         # panel before rc7 (no /stream/peers, no direct)
         self.name = name
+        self.strip = None           # (rc8) the columns it shows: 64 x strip (None: rc7)
         self.peers = []
         self.queries = []           # ("frame"|"sound", {query})
         self.old = False
@@ -208,8 +209,9 @@ class FakePanel:
                 if u.path == "/stream/peers" and not fp.old:      # (rc7)
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
-                    return self.reply(200, "me %s\nfw 0.76.0-rc7\n%s" % (fp.name, "".join(
-                        "peer %s %s 100\n" % pe for pe in fp.peers)))
+                    return self.reply(200, "me %s\nfw 0.76.0-rc7\n%s%s" % (
+                        fp.name, "strip %d\n" % fp.strip if fp.strip is not None else "",
+                        "".join("peer %s %s 100\n" % pe for pe in fp.peers)))
                 if u.path == "/upload":
                     q = dict(urllib.parse.parse_qsl(u.query))
                     fp.preflights += 1

@@ -766,6 +766,32 @@ void whm_mp3_dj_stop(void)
  * ONE OWNER of the speaker, as Mode B: the sound tunes in only while the
  * player is idle (no track, show or DJ set), and the player takes the
  * speaker back (la_preempt) before it opens anything. */
+
+/* (0.76.0-rc8) ONE CHANNEL DECODED. The panel's speaker is one channel
+   (the ES8311 is a mono codec) and MODE L decoded the stream in stereo -
+   two channels' synthesis for one speaker - while the decode was the
+   pump's largest cost: on the rc7 bench 6-11.5 ms of a 20 ms packet, 110
+   ms at worst, and hundreds of dry descriptors on a busy panel. Asked for
+   one channel, libopus decodes a stereo stream's bands, mixes the two in
+   the frequency domain and runs one inverse MDCT, one postfilter and one
+   de-emphasis (celt_decoder.c, celt_synthesis: "Downmixing a stereo
+   stream to mono" - CELT, what libopus codes music as at the casts'
+   128-160 kbps). The mix goes to both I2S slots: the speaker gets L+R,
+   whichever slot it reads. The live harness keeps two channels (its decoder stub
+   marks each sample across both - LA_DEC_CH 2 there) and checks la_widen
+   on its own. */
+#ifndef LA_DEC_CH
+#define LA_DEC_CH 1
+#endif
+static void la_widen(int16_t *pcm, int n)  /* n samples, one channel ->
+                                              n frames, two, in place */
+{
+    for (int i = n - 1; i >= 0; i--) {
+        const int16_t v = pcm[i];
+        pcm[2 * i] = v;
+        pcm[2 * i + 1] = v;
+    }
+}
 #define LA_SLOTS        64          /* 1.28 s of 20 ms packets */
 #define LA_PUMP_STACK   8192        /* PSRAM; tools/gates/stackcheck.py */
 #define LA_END_US       1500000LL   /* no packet this long: the cast ended */
@@ -1161,7 +1187,7 @@ static void la_pump_task(void *arg)
     if (!pk) pk = heap_caps_malloc(WHM_LA_PKT_MAX, MALLOC_CAP_SPIRAM);
     if (!s_la.dec) {
         int e = 0;
-        s_la.dec = opus_decoder_create(WHM_LA_RATE, 2, &e);
+        s_la.dec = opus_decoder_create(WHM_LA_RATE, LA_DEC_CH, &e);   /* (rc8) */
         if (e != OPUS_OK) s_la.dec = NULL;
     }
     bool open = false;
@@ -1282,6 +1308,8 @@ static void la_pump_task(void *arg)
             if (n != WHM_LA_PKT_SAMPLES) {
                 memset(s_la.pcm, 0, WHM_LA_PKT_SAMPLES * 2 * sizeof(int16_t));
                 n = WHM_LA_PKT_SAMPLES;
+            } else if (LA_DEC_CH == 1) {
+                la_widen(s_la.pcm, n);    /* (rc8) the one channel to both */
             }
             eng_write(s_la.pcm, n);
             next += WHM_LA_PKT_SAMPLES;

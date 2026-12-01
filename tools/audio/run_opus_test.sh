@@ -52,6 +52,12 @@ enc celt160 -b:a 160k -application audio
 enc celt64 -b:a 64k -application audio
 enc voip32 -b:a 32k -application voip
 enc lowdelay -b:a 128k -application lowdelay
+echo "--- 2b. (0.76.0-rc8) one channel, as MODE L decodes: a stereo stream whose channels differ"
+ST="-f lavfi -i sine=f=440:d=12:sample_rate=48000 -f lavfi -i sine=f=2500:d=12:sample_rate=48000 -f lavfi -i anoisesrc=d=12:c=pink:r=48000:a=0.1:seed=7 -filter_complex [1][2]amix=inputs=2[r];[0][r]join=inputs=2:channel_layout=stereo"
+for kb in 128 160; do
+    ffmpeg -hide_banner -loglevel error -y $ST -c:a libopus -frame_duration 20 -b:a ${kb}k -application audio "$OUT/st$kb.ogg" &&
+    "$OUT/opus_test" mono "$OUT/st$kb.ogg" "stereo $kb kbps" || R=1
+done
 echo "--- 3. fuzz, under AddressSanitizer"
 if build opus_asan "-fsanitize=address,undefined -fno-omit-frame-pointer -g"; then
     ASAN_OPTIONS=detect_leaks=0 "$OUT/opus_asan" fuzz 200000 || R=1

@@ -447,6 +447,34 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
     whmcast says `the page's cast goes direct: ...`; the film's frame
     rate on every panel, its sound together; at the next cast (10 s
     after the last) it prints what the last one took on each panel.
+15. (0.76.0-rc8) The strips and the hardening. Three panels on rc8 and
+    rc8's whmcast. `whm_cast_test_rc8.sh` takes the token from One's USB
+    console and every panel's counters over HTTP (`GET /stream/status`);
+    SSH is a check only. It looks each panel's name up once and keeps
+    the address.
+    a. Every panel's `GET /stream/peers`. PASS: `fw 0.76.0-rc8`, its
+       strip (One 0, Two 1, Three 2), and it hears the other two.
+    b. 13a as before: `media txbench` on One - the seal's cost, on
+       record.
+    c. The frame rate with each panel its own strip: the busy clip at
+       `--fps 15` without the sound, `--fps 20` and `--fps 30` with it;
+       then `--fps 20` with `--whole` (rc7's way) and with `--relay`
+       (rc6's). PASS: whmcast says `the cast goes direct: ... each its
+       own strip (One 0, Two 1, Three 2)`; `accepted` close to 12 s x
+       the fps asked at 15 and 20 (at 30 record it), and above rc7's
+       (13.7, 9.9, 8.8); few or no `past due before they went`; every
+       panel's `frames shown` within a few of One's; One's sound
+       bundles not late. Record whmcast's figures (each panel's upload
+       and the due left) for every row, and `decode` in each panel's
+       `media sound` (the one-channel decode; rc7: Two 11.5 ms, worst
+       110).
+    d. 13b with the strips: the clapper clip, `--fps 15`, sound on; one
+       click from every panel.
+    e. At the end, One's `ssh` (status): `last refused` and the memory
+       then, if a connection was refused during the test.
+    Then the page: `whmcast.py --serve` and a film. PASS: the page's
+    status says `each panel its own strip`; the film's frame rate on
+    every panel, its sound together.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after
@@ -455,7 +483,9 @@ after 12b and 12c, the clapper clip, and the slider settings of 12e;
 (rc5) the film's codec and what the page said in 12f; (rc6) the
 txbench table, `fleet media sound` during 13b, the trims set, and 13c's
 counts; (rc7) every panel's `/stream/peers`, whmcast's lines and every
-panel's `media status` after each cast of 14c, and the relayed row.
+panel's `media status` after each cast of 14c, and the relayed row;
+(rc8) whmcast's figures and every panel's status after each cast of
+15c, and One's `ssh` status at the end.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the

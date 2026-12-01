@@ -33,6 +33,11 @@ bundle's due (the fleet's clock) and sends nothing on, and whmcast sends
 every other panel its copy with that due - the panel's own fan-out was the
 cast's pace (~6 ms a datagram on the bench). A fleet with a panel before
 rc7 is sent to the old way (the --host panel relays); --relay asks for it.
+(0.76.0-rc8) Each panel is sent only its own 64 columns (the strip every
+rc8 panel says it shows; --whole: every panel the whole frame); what waits
+for a panel goes only while its due can still be met; a panel's name is
+looked up once and its address kept; the last lines say each panel's
+upload times and how much of the due was left.
 Uploads ask the panel first (GET
 /upload), so a refusal never costs the transfer. Exit 0 ok, 1 the panel
 refused or the link failed, 2 bad arguments or a missing dependency.
@@ -47,6 +52,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -112,17 +118,77 @@ def auth(tok):
     return {"Authorization": "Bearer " + tok} if tok else {}
 
 
+# ---- (0.76.0-rc8) A NAME, LOOKED UP ONCE. The owner's computer answered
+# "one.local" on one lookup and not the next ("gaierror: Name or service not
+# known" in the middle of a --serve session - mDNS on Linux is like that),
+# and http.client looks the name up again for every new connection. A name
+# is now looked up once and its address kept; it is looked up again only
+# when a connection to the kept address fails, and the kept address stays
+# if that lookup fails too.
+_ADDR, _ADDR_LK, _LOOK = {}, threading.Lock(), {}
+
+
+def _is_ip(h):
+    try:
+        socket.inet_aton(h)
+        return h.count(".") == 3
+    except OSError:
+        return False
+
+
+def addr_of(hostport, fresh=False):
+    """host[:port] -> address[:port], the name's address kept (see above)"""
+    host, sep, port = hostport.partition(":")
+    if _is_ip(host):
+        return hostport
+    with _ADDR_LK:
+        ip = _ADDR.get(host)
+        look = _LOOK.setdefault(host, threading.Lock())
+    if ip and not fresh:
+        return ip + sep + port
+    with look:                            # one lookup of a name at a time: the
+        with _ADDR_LK:                    # frames' and the sound's threads start
+            now = _ADDR.get(host)         # together, and each would say it
+        if now and (now != ip or not fresh):
+            return now + sep + port       # another thread looked it up meanwhile
+        return _lookup(host, sep, port, ip)
+
+
+def _lookup(host, sep, port, ip):
+    tries = 1 if ip else 3                # a kept address: one try, then it stays
+    for i in range(tries):
+        try:
+            new = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+        except OSError:
+            if i < tries - 1:
+                time.sleep(0.5)
+            continue
+        with _ADDR_LK:
+            _ADDR[host] = new
+        if ip != new:
+            print("whmcast: %s is %s%s" % (host, new, " (it was %s)" % ip if ip else
+                                           " - kept; looked up again only if it stops answering"))
+        return new + sep + port
+    return (ip or host) + sep + port      # the kept address, or the name (its error)
+
+
 class Panel:
-    """One keep-alive HTTP connection to a panel, reopened on failure."""
+    """One keep-alive HTTP connection to a panel, reopened on failure; (rc8)
+    to the address its name had when first looked up (addr_of)."""
 
     def __init__(self, host, timeout=5):
-        self.host, self.timeout, self.c = host, timeout, None
+        self.host, self.timeout, self.c, self.fresh = host, timeout, None, False
 
-    def req(self, method, path, body=None, headers=None):
+    def req(self, method, path, body=None, headers=None, retry=True):
         for attempt in (0, 1):
             try:
                 if not self.c:
-                    self.c = http.client.HTTPConnection(self.host, timeout=self.timeout)
+                    # a kept-alive connection the panel closed is the usual
+                    # failure: the retry goes to the same address; only a
+                    # request that failed twice has the name looked up again
+                    self.c = http.client.HTTPConnection(addr_of(self.host, fresh=self.fresh),
+                                                        timeout=self.timeout)
+                    self.fresh = False
                 self.c.request(method, path, body=body, headers=headers or {})
                 r = self.c.getresponse()
                 return r.status, r.read().decode("utf-8", "replace").strip()
@@ -130,7 +196,8 @@ class Panel:
                 if self.c:
                     self.c.close()
                 self.c = None
-                if attempt or hasattr(body, "read"):
+                if attempt or not retry or hasattr(body, "read"):
+                    self.fresh = True
                     return 0, "%s: %s" % (type(e).__name__, e)
         return 0, "unreachable"
 
@@ -152,55 +219,86 @@ class Panel:
 DIRECT_FRAME = re.compile(r"\bseq (\d+), due [+-]*\d+ ms, tsf (\d+),")
 DIRECT_SOUND = re.compile(r"\btsf (\d+), direct\b")
 VIA_OK = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
-FRAMES_BEHIND = 2                 # a panel's frames waiting: then the oldest go
-SOUND_BEHIND = 8                  # ...its bundles (1.3 s of sound at 160 ms)
+DUE_LEFT = re.compile(r"\bdue ([+-]*\d+) ms")
+WHOLE = False                     # (rc8) --whole: every panel the whole frame
+DUE_MARGIN = 0.03                 # (rc8) s: sent later than its due less this, it is no use
 
 
 class Member:
     """(rc7) one panel whmcast sends to itself: frames and sound, each on a
-    connection and a thread of its own"""
+    connection and a thread of its own. (rc8) A frame or bundle waits only
+    while its due can still be met - it goes from the queue when its due has
+    passed, not when two newer ones arrive (rc7 dropped 1-2% of the frames
+    on the bench that way, a stall of 100 ms enough) - and each panel's own
+    figures are kept: how long its uploads took, and how much of the due
+    was left when it took each one (its reply's "due +N ms"); a refusal is
+    counted by its reason."""
 
-    def __init__(self, name, addr, tok, fleet=None):
+    QCAP = 64                     # at most this many waiting, whatever their due
+
+    def __init__(self, name, addr, tok, fleet=None, strip=None):
         self.name, self.addr, self.tok, self.fleet = name, addr, tok, fleet
+        self.strip = strip                        # (rc8) its columns: 64 x strip
         self.cv = threading.Condition()
         self.q = {"frame": collections.deque(), "sound": collections.deque()}
         self.n = {k: {"ok": 0, "late": 0, "bad": 0, "drop": 0} for k in self.q}
+        self.up = {k: [] for k in self.q}         # upload ms, the last 4096
+        self.left = {k: [] for k in self.q}       # due left at the panel, ms
+        self.why = collections.Counter()          # refusals by reason
         self.last, self.dead, self.stop_ = "", "", False
         self.busy = 0                           # requests on the wire now
         self.th = [threading.Thread(target=self.run, args=(k,), daemon=True) for k in self.q]
         for t in self.th:
             t.start()
 
-    def put(self, kind, path, body):
+    def put(self, kind, path, body, deadline):
+        """deadline: time.monotonic() after which it is no use to the panel"""
         with self.cv:
             if self.dead:
                 return
             q = self.q[kind]
-            while len(q) >= (FRAMES_BEHIND if kind == "frame" else SOUND_BEHIND):
+            while len(q) >= self.QCAP:
                 q.popleft()
                 self.n[kind]["drop"] += 1
-            q.append((path, body))
+            q.append((path, body, deadline))
             self.cv.notify_all()
 
     def run(self, kind):
-        p = Panel(self.addr)
+        p = Panel(self.addr, timeout=2)         # a frame is due in < 0.5 s
         while True:
             with self.cv:
                 while not self.q[kind] and not self.stop_:
                     self.cv.wait()
                 if self.stop_ and not self.q[kind]:
                     return
-                path, body = self.q[kind].popleft()
+                path, body, deadline = self.q[kind].popleft()
+                if time.monotonic() > deadline:   # its due passed while it waited
+                    self.n[kind]["drop"] += 1
+                    continue
                 self.busy += 1
-            st, txt = p.req("POST", path, body=body, headers=auth(self.tok))
+            t0 = time.monotonic()
+            st, txt = p.req("POST", path, body=body, headers=auth(self.tok),
+                            retry=time.monotonic() < deadline - 0.05)
+            ms = (time.monotonic() - t0) * 1000.0
             back = ""
             with self.cv:
                 self.busy -= 1
                 self.cv.notify_all()
+                up = self.up[kind]
+                up.append(ms)
+                if len(up) > 4096:
+                    del up[:1024]
                 if st == 200:
                     self.n[kind]["ok"] += 1
+                    m = DUE_LEFT.search(txt)
+                    if m:
+                        lf = self.left[kind]
+                        lf.append(int(m.group(1).replace("+", "") or 0))
+                        if len(lf) > 4096:
+                            del lf[:1024]
                     continue
                 self.last = "HTTP %s %s" % (st or "-", txt)
+                self.why["%s %s" % (st or "no reply", " ".join(txt.split()[:4])[:48])] += 1
                 if st == 503 and txt.startswith("late"):
                     self.n[kind]["late"] += 1
                 else:
@@ -221,16 +319,41 @@ class Member:
             self.stop_ = True
             self.cv.notify_all()
 
+    @staticmethod
+    def _pct(v, q):
+        v = sorted(v)
+        return v[min(len(v) - 1, int(q * (len(v) - 1) + 0.5))] if v else 0
+
     def summary(self):
         f, s = self.n["frame"], self.n["sound"]
         out = "%s %d frames" % (self.name, f["ok"])
-        for k, what in (("late", "late"), ("drop", "dropped behind"), ("bad", "refused")):
+        for k, what in (("late", "late"), ("drop", "past due before they went"), ("bad", "refused")):
             if f[k]:
                 out += ", %d %s" % (f[k], what)
         if s["ok"] or s["late"] or s["bad"] or s["drop"]:
             out += " and %d bundles%s" % (s["ok"], "".join(
-                ", %d %s" % (s[k], w) for k, w in (("late", "late"), ("drop", "dropped behind"),
+                ", %d %s" % (s[k], w) for k, w in (("late", "late"),
+                                                    ("drop", "past due before they went"),
                                                     ("bad", "refused")) if s[k]))
+        return out
+
+    def figures(self):
+        """(rc8) the panel's own figures, one line: uploads and due left"""
+        with self.cv:
+            up, lf, why = list(self.up["frame"]), list(self.left["frame"]), self.why.most_common(3)
+            sup = list(self.up["sound"])
+        if not up and not sup:
+            return ""
+        out = "%s: a frame's upload %.0f ms (p95 %.0f, worst %.0f)" % (
+            self.name, self._pct(up, 0.5), self._pct(up, 0.95), max(up) if up else 0)
+        if lf:
+            out += ", due left as it took it %d ms (p5 %d, least %d)" % (
+                self._pct(lf, 0.5), self._pct(lf, 0.05), min(lf))
+        if sup:
+            out += "; a bundle's %.0f ms (p95 %.0f, worst %.0f)" % (
+                self._pct(sup, 0.5), self._pct(sup, 0.95), max(sup))
+        if why:
+            out += "; refused: " + ", ".join("%d x %s" % (n, w) for w, n in why)
         return out
 
 
@@ -241,6 +364,8 @@ class Fleet:
     def __init__(self, host, tok, want=True):
         self.host, self.tok, self.me, self.members = host, tok, "", []
         self.direct, self.why, self.fell = False, "", ""
+        self.strip = None                         # (rc8) the ingest's strip
+        self.strips = False                       # (rc8) every panel said its strip
         self.lk = threading.Lock()
         if want:
             self.probe()
@@ -260,6 +385,8 @@ class Fleet:
             f = line.split()
             if len(f) >= 2 and f[0] == "me":
                 self.me = f[1]
+            elif len(f) >= 2 and f[0] == "strip" and f[1].isdigit():
+                self.strip = int(f[1])
             elif len(f) >= 3 and f[0] == "peer":
                 peers.append((f[1], f[2]))
         if not VIA_OK.match(self.me):
@@ -268,6 +395,7 @@ class Fleet:
         if not peers:
             self.why = "%s knows no other panel to send to" % self.host
             return
+        strips = {}
         for name, addr in peers:
             st, txt = Panel(addr, timeout=3).req("GET", "/stream/peers", headers=auth(self.tok))
             if st != 200:
@@ -275,17 +403,32 @@ class Fleet:
                     name, addr, "is before 0.76.0-rc7 (flash it)" if st == 404 else
                     "answered HTTP %s %s" % (st or "-", txt[:60]), self.host))
                 return
-        self.members = [Member(n, a, self.tok, self) for n, a in peers]
+            m = re.search(r"^strip (\d+)$", txt, re.M)
+            strips[name] = int(m.group(1)) if m else None
+        self.members = [Member(n, a, self.tok, self, strips[n]) for n, a in peers]
+        # (rc8) THE STRIPS: when every panel says which columns it shows,
+        # each is sent only its own (a panel before rc8 says nothing: then
+        # every panel gets the whole frame, as in rc7)
+        self.strips = (not WHOLE and self.strip is not None and
+                       all(v is not None for v in strips.values()))
         self.direct = True
 
     def say(self):
         if self.direct:
-            return "direct: %s stamps, whmcast sends to %s" % (
-                self.me, ", ".join([self.me] + [m.name for m in self.members]))
+            return "direct: %s stamps, whmcast sends to %s%s" % (
+                self.me, ", ".join([self.me] + [m.name for m in self.members]),
+                "; each its own strip (%s)" % ", ".join(
+                    "%s %d" % (n, s) for n, s in [(self.me, self.strip)] +
+                    [(m.name, m.strip) for m in self.members]) if self.strips else "")
         return "relayed (%s)" % self.why
 
     def path(self, path):
         return path + "&direct=1" if self.direct else path
+
+    def strip_set(self, w):
+        """(rc8) the strips the panels show, those on a canvas w wide"""
+        s = {m.strip for m in self.members} | {self.strip}
+        return sorted(i for i in s if i is not None and 64 * i < w)
 
     def fail(self, why):
         """a panel cannot take direct frames: the ingest sends them on again,
@@ -301,19 +444,37 @@ class Fleet:
                     mb.q[k].clear()
                 mb.cv.notify_all()
 
-    def frame(self, path, body, reply):
+    @staticmethod
+    def deadline(reply, t):
+        """(rc8) when the ingest's due passes, on this computer's clock: the
+        reply says how far ahead it was ("due +N ms") as it was sent"""
+        m = DUE_LEFT.search(reply)
+        left = int(m.group(1).replace("+", "") or 0) / 1000.0 if m else 0.4
+        return t + left - DUE_MARGIN
+
+    def frame(self, path, body, reply, t=None, strips=None):
+        """the ingest took the frame (reply); now every other panel: the
+        same path and body - or, (rc8) with strips ({strip: (path, body)}),
+        each panel its own strip's, and nothing to a panel whose columns
+        are off the canvas"""
         m = DIRECT_FRAME.search(reply) if self.direct else None
         if m:
-            q = "%s&due=%s&via=%s&seq=%s" % (path, m.group(2), self.me, m.group(1))
+            tail = "&due=%s&via=%s&seq=%s" % (m.group(2), self.me, m.group(1))
+            dl = self.deadline(reply, t if t is not None else time.monotonic())
             for mb in self.members:
-                mb.put("frame", q, body)
+                if strips is None:
+                    mb.put("frame", path + tail, body, dl)
+                elif mb.strip in strips:
+                    sp, sb = strips[mb.strip]
+                    mb.put("frame", sp + tail, sb, dl)
 
-    def sound(self, path, body, reply):
+    def sound(self, path, body, reply, t=None):
         m = DIRECT_SOUND.search(reply) if self.direct else None
         if m:
             q = "%s&due=%s&via=%s" % (path, m.group(1), self.me)
+            dl = self.deadline(reply, t if t is not None else time.monotonic())
             for mb in self.members:
-                mb.put("sound", q, body)
+                mb.put("sound", q, body, dl)
 
     def close(self, wait=2.0):
         for mb in self.members:
@@ -325,9 +486,35 @@ class Fleet:
         return "; direct to " + ", ".join(mb.summary() for mb in self.members) + (
             "; then relayed (%s)" % self.fell if self.fell else "")
 
+    def figures(self):
+        """(rc8) each panel's own figures, a line each (empty: none)"""
+        return "\n".join("whmcast:   " + f for f in (mb.figures() for mb in self.members) if f)
+
 
 JPEG_SLACK = 2048                 # whm_media.h WHM_LIVE_JPEG_SLACK
 LATE = re.compile(r"last fan-out: [^,]*, (\d+) ms, due ([+-]\d+) ms")
+
+
+def strip_frame(raw, w, h, x, codec, quality, pts, whole=False):
+    """(rc8) the frame - or, unless whole, its columns x..x+63 (fewer at the
+    canvas's edge) - coded as --codec says: (path, body). JPEG over the
+    panel's bound falls back to RLE (lossless), as for a whole frame."""
+    if whole:
+        sw, px = w, raw
+    else:
+        sw = min(64, w - x)
+        px = b"".join(raw[(y * w + x) * 3:(y * w + x + sw) * 3] for y in range(h))
+    e, body = "rle", None
+    if codec == "jpeg":
+        body = jpeg(px, sw, h, quality)
+        if len(body) <= sw * h * 4 + JPEG_SLACK:
+            e = "jpeg"
+        else:
+            body = None
+    if body is None:
+        body = rle(px, sw, h)
+    path = "/stream/frame?w=%d&h=%d&pts=%d&e=%s" % (sw, h, pts, e)
+    return (path if whole else path + "&x=%d" % x), body
 
 
 def need_pillow(why):
@@ -484,25 +671,31 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None, 
             continue
         if due > now:
             time.sleep(due - now)
-        e, body = "rle", None
-        if codec == "jpeg":
-            body = jpeg(raw, w, h, quality)
-            if len(body) <= w * h * 4 + JPEG_SLACK:
-                e = "jpeg"
-            else:                             # over the panel's bound: lossless
-                body = None
-        if body is None:
-            body = rle(raw, w, h)
-        path = "/stream/frame?w=%d&h=%d&pts=%d&e=%s" % (w, h, int(k * 1000 / fps), e)
-        st, txt = p.req("POST", fleet.path(path), body=body, headers=auth(tok))
+        pts = int(k * 1000 / fps)
+        strips = None
+        if fleet.direct and fleet.strips:      # (rc8) each panel its own strip
+            strips = {i: strip_frame(raw, w, h, 64 * i, codec, quality, pts)
+                      for i in fleet.strip_set(w)}
+        if strips and fleet.strip in strips:
+            path, body = strips[fleet.strip]
+            # direct=1 as decided above: a member may have sent the cast to
+            # the relay meanwhile (Fleet.fail, its own thread), and a strip
+            # without it is refused (400) - the ingest stamps this one and
+            # keeps it, the others miss one frame, the next goes relayed
+            post = path + "&direct=1"
+        else:       # no strips, or the ingest's columns are off the canvas: whole
+            path, body = strip_frame(raw, w, h, 0, codec, quality, pts, whole=True)
+            post = fleet.path(path)
+        e = "jpeg" if "e=jpeg" in path else "rle"
+        st, txt = p.req("POST", post, body=body, headers=auth(tok))
         sent += 1
         k += 1
         if st == 200:
             ok += 1
             streak = 0
             last = txt
-            nbytes += len(body)
-            fleet.frame(path, body, txt)        # (rc7) the others, directly
+            nbytes += len(body) if not strips else sum(len(b) for _, b in strips.values())
+            fleet.frame(path, body, txt, strips=strips)   # (rc7) the others, directly
             if ok % max(1, int(fps * 5)) == 1:
                 print("whmcast: %d frames, %.1f KB a frame, %s%s" % (ok, nbytes / ok / 1024, txt,
                                                                     fleet.summary()))
@@ -537,6 +730,8 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None, 
     print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s%s%s%s" %
           (sent, ok, skipped, ", %.1f KB a frame" % (nbytes / ok / 1024) if ok else "",
            "; last: " + last if last else "", snd.summary() if snd else "", fleet.summary()))
+    if fleet.figures():                   # (rc8) each panel's uploads and margins
+        print(fleet.figures())
     return 0 if ok else 1
 
 
@@ -758,16 +953,19 @@ def serve(host, port, tokens, direct=True):
     ps, slock = Panel(host), threading.Lock()
     fleet, flock = [None, 0.0], threading.Lock()
 
-    def the_fleet(hd):
+    def the_fleet(hd, fresh=False):
         """the fleet as it is now: asked again at a cast's start (nothing
-        from the page for 10 s) - a panel may have come, gone or moved"""
+        from the page for 10 s; (rc8) or the page asking, at its start,
+        whether to send strips) - a panel may have come, gone or moved"""
         with flock:
             now = time.monotonic()
-            if fleet[0] is None or now - fleet[1] > 10:
+            if fleet[0] is None or now - fleet[1] > 10 or (fresh and now - fleet[1] > 2):
                 if fleet[0]:
                     fleet[0].close(0.0)
                     if fleet[0].summary():       # what the cast before took
                         print("whmcast: the page's last cast%s" % fleet[0].summary())
+                        if fleet[0].figures():
+                            print(fleet[0].figures())
                 t = hd.get("Authorization", "")[7:].strip() or tok
                 fleet[0] = Fleet(host, t, direct)
                 print("whmcast: the page's cast goes %s" % fleet[0].say())
@@ -812,10 +1010,55 @@ def serve(host, port, tokens, direct=True):
         def jreply(self, code, obj):
             self.reply(code, "application/json", json.dumps(obj))
 
+        def strips(self, u, body):
+            """(rc8) POST /stream/strips?h=&pts= from the page: its frame as
+            each panel's strip - records of x (u16 LE), w (u16), the coding
+            (u8: 1 jpeg, 0 rle), the length (u32) and the bytes. The ingest's
+            goes to it (direct=1: it stamps); every other panel's, with the
+            due it gives, from here. 409 when the cast is not on strips now:
+            the page sends whole frames then."""
+            q = dict(urllib.parse.parse_qsl(u.query))
+            hd = {"Authorization": self.headers["Authorization"]} \
+                if self.headers.get("Authorization") else auth(tok)
+            fl = the_fleet(hd)
+            if not (fl.direct and fl.strips):
+                return self.reply(409, "text/plain", "whole frames: the cast is %s" % fl.say())
+            recs, o = {}, 0
+            try:
+                h, pts = int(q["h"]), int(q["pts"])
+                while o < len(body):
+                    x, w = body[o] | body[o + 1] << 8, body[o + 2] | body[o + 3] << 8
+                    e = "jpeg" if body[o + 4] else "rle"
+                    n = int.from_bytes(body[o + 5:o + 9], "little")
+                    if x % 64 or not 0 < w <= 64 or o + 9 + n > len(body):
+                        raise ValueError
+                    recs[x // 64] = ("/stream/frame?w=%d&h=%d&pts=%d&e=%s&x=%d" % (w, h, pts, e, x),
+                                     body[o + 9:o + 9 + n])
+                    o += 9 + n
+            except (KeyError, ValueError, IndexError):
+                return self.reply(400, "text/plain", "strips: h, pts and records of x, w, e, n, bytes")
+            if fl.strip not in recs:
+                return self.reply(409, "text/plain", "whole frames: no strip for the ingest's columns")
+            path, b = recs[fl.strip]
+            with lock:                       # direct=1 as decided (see cast())
+                code, txt = p.req("POST", path + "&direct=1", body=b, headers=hd)
+            if code == 200:
+                fl.frame(path, b, txt, strips=recs)
+            self.reply(code or 502, "text/plain", txt if code else "panel unreachable: " + txt)
+
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             if u.path in ("/", "/live"):
                 return self.reply(200, "text/html", page)
+            if u.path == "/stream/lane":      # (rc8) strips or whole frames?
+                if not self.own():
+                    return self.reply(403, "text/plain", "only this server's own page")
+                hd = {"Authorization": self.headers["Authorization"]} \
+                    if self.headers.get("Authorization") else auth(tok)
+                fl = the_fleet(hd, fresh=True)
+                ss = fl.strip_set(64 * 32) if fl.direct and fl.strips else []
+                return self.jreply(200, {"direct": fl.direct, "strips": ss,
+                                         "ingest": fl.strip if ss else None})
             if not u.path.startswith("/media/"):
                 return self.reply(404, "text/plain", "only /live here")
             if not self.own():
@@ -952,6 +1195,8 @@ def serve(host, port, tokens, direct=True):
                         return self.reply(400, "text/plain", "q")
                     return self.reply(200, "text/plain", "ok")
                 return self.reply(404, "text/plain", "no such /media/ path")
+            if u.path == "/stream/strips":       # (rc8) each panel its own strip
+                return self.strips(u, body)
             if u.path not in ("/stream/frame", "/stream/audio"):   # (rc4) the sound
                 return self.reply(404, "text/plain", "only /stream/frame and /stream/audio here")
             hd = auth(tok)                   # the page's own token wins
@@ -981,6 +1226,8 @@ def serve(host, port, tokens, direct=True):
         fleet[0].close()
         if fleet[0].summary():
             print("whmcast: the page's casts%s" % fleet[0].summary())
+            if fleet[0].figures():
+                print(fleet[0].figures())
     return 0
 
 
@@ -1049,7 +1296,12 @@ def main():
     ap.add_argument("--relay", action="store_true",
                     help="(rc7) send only to --host and let it send the frames on (before rc7's "
                          "way); by default every panel is sent to directly")
+    ap.add_argument("--whole", action="store_true",
+                    help="(rc8) on the direct lane, send every panel the whole frame (rc7's way); "
+                         "by default each panel gets only its own strip")
     a = ap.parse_args()
+    global WHOLE
+    WHOLE = a.whole
     if not 1 <= a.quality <= 100:
         ap.error("--quality must be 1..100")
     tokens = Tokens(a.token, a.ssh)

@@ -108,6 +108,20 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc7 (0.76.0-rc8): the cast hardened. `whmcast.py` (and the
+page through `--serve`) sends each panel only its own 64 columns, a
+third of the bytes; the panels decode the sound as one channel and take
+a cast's uploads with a larger TCP window. whmcast keeps a frame for a
+slow panel while it can still be on time, looks a panel's name up once
+and keeps the address, and at the end says each panel's upload times.
+New on the panels: `GET /stream/status` (the token: `media status`
+over HTTP), 16 network sockets instead of 10 (a cast, the page, ssh and
+the fire at once), and, in `ssh`, the last refused connection and the
+memory then. It needs every panel on rc8 and rc8's whmcast (from the source
+tarball); with a panel on rc7 every panel gets the whole frame, as
+before (`--whole` asks for that). Flash every panel. No setting
+changes.
+
 From 0.76.0-rc6 (0.76.0-rc7): the direct lane. `whmcast.py` (and its
 `--serve` proxy, for the page) sends every panel its frames and sound
 itself; One, the ingest, only stamps when each is due and sends nothing

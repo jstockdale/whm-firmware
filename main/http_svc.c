@@ -497,6 +497,19 @@ static const char k_live_page[] =
 "function noteLat(t,t1,tcap){const m=t.match(/due \\+(-?\\d+) ms/);if(!m)return;\n"
 "lats.push(t1-Math.min(rttMin,200)/2+(+m[1])-tcap);if(lats.length>9)lats.shift();\n"
 "const s=[...lats].sort((a,b)=>a-b);say({t:'lat',ms:s[s.length>>1]})}\n"
+"async function lane(){C.ss=null;\n"
+"try{const r=await fetch(C.origin+'/stream/lane',{headers:hdrs()});if(!r.ok)throw 0;   // whole frames, and said\n"
+"const j=await r.json(),w=C.w;\n"
+"if(j.direct&&j.strips&&j.strips.length&&j.ingest!==null&&64*j.ingest<w)C.ss=j.strips.filter(i=>64*i<w)}catch(x){}\n"
+"say({t:'lane',ss:C.ss})}\n"
+"function crop(d,w,h,x,sw){const c=new Uint8ClampedArray(sw*h*4);\n"
+"for(let y=0;y<h;y++)c.set(d.subarray((y*w+x)*4,(y*w+x+sw)*4),y*sw*4);return c}\n"
+"function strips(d,w,h,ss){const parts=[];let tot=0;\n"
+"for(const i of ss){const x=64*i,sw=Math.min(64,w-x),c=crop(d,w,h,x,sw);\n"
+"let j=C.enc==='jpeg'?jpegEnc(c,sw,h,C.q,sw*h*4+C.jslack):null;const b=j||rle(c,sw,h);\n"
+"const hd=new Uint8Array(9),dv=new DataView(hd.buffer);dv.setUint16(0,x,true);dv.setUint16(2,sw,true);\n"
+"hd[4]=j?1:0;dv.setUint32(5,b.length,true);parts.push(hd,b);tot+=9+b.length}\n"
+"const o=new Uint8Array(tot);let n=0;for(const p of parts){o.set(p,n);n+=p.length}return o}\n"
 "async function grab(){const{w,h}=C;\n"
 "if(vR){if(!vF)return null;const r=rects(vF.displayWidth,vF.displayHeight,C.cx,C.cy,C.cw,w,h),tc=vT;\n"
 "if(!r)return{bmp:null,tcap:tc};\n"
@@ -516,11 +529,14 @@ static const char k_live_page[] =
 "let d;if(g.rgba)d=new Uint8ClampedArray(g.rgba);\n"
 "else{ox.fillStyle='#000';ox.fillRect(0,0,w,h);ox.drawImage(g.bmp,Math.round(g.dx),Math.round(g.dy));g.bmp.close();\n"
 "d=ox.getImageData(0,0,w,h).data}\n"
-"let e=C.enc,body=e==='jpeg'?jpegEnc(d,w,h,C.q,w*h*4+C.jslack):null;\n"
-"if(!body){e='rle';body=rle(d,w,h)}\n"
-"const pts=Math.max(0,Math.round(g.tcap-T0)),tp=now();\n"
+"const pts=Math.max(0,Math.round(g.tcap-T0));let e=C.enc,body,path;\n"
+"if(C.ss){body=strips(d,w,h,C.ss);path=`/stream/strips?h=${h}&pts=${pts}`}   // (rc8)\n"
+"else{body=e==='jpeg'?jpegEnc(d,w,h,C.q,w*h*4+C.jslack):null;\n"
+"if(!body){e='rle';body=rle(d,w,h)}path=`/stream/frame?w=${w}&h=${h}&pts=${pts}&e=${e}`}\n"
+"const tp=now();\n"
 "say({t:'px',d:d.buffer,w,h},[d.buffer]);\n"
-"try{const r=await post(`/stream/frame?w=${w}&h=${h}&pts=${pts}&e=${e}`,body);\n"
+"try{const r=await post(path,body);\n"
+"if(r.st===409&&C.ss&&r.t.startsWith('whole frames')){C.ss=null;say({t:'lane',ss:null,text:r.t})}else\n"
 "if(r.ok){nok++;hist.push(now());while(hist.length&&hist[0]<now()-2000)hist.shift();\n"
 "const ms=[te-tg,tp-te,r.t1-tp];for(let i=0;i<3;i++)TM[i]=TM[i]?TM[i]*.9+ms[i]*.1:ms[i];   // the frame's time, smoothed\n"
 "say({t:'ok',n:nok,fps:hist.length/2,kb:body.length/1024,e,text:r.t,tm:TM});if(!C.sp)noteLat(r.t,r.t1,g.tcap)}\n"
@@ -569,7 +585,7 @@ static const char k_live_page[] =
 "function stopAll(why){run=false;if(vR){vR.cancel().catch(()=>{});vR=null}if(vF){vF.close();vF=null}aStop();say({t:'stopped',why})}\n"
 "onmessage=e=>{const m=e.data;\n"
 "if(m.t==='cfg'){Object.assign(C,m.c);return}\n"
-"if(m.t==='start'){run=true;T0=m.t0;k=0;nok=0;nbad=0;hist=[];lats=[];vloop();return}\n"
+"if(m.t==='start'){run=true;T0=m.t0;k=0;nok=0;nbad=0;hist=[];lats=[];lane().then(()=>{if(run)vloop()});return}\n"
 "if(m.t==='stop'){stopAll('');return}\n"
 "if(m.t==='vstream'){if(vR)vR.cancel().catch(()=>{});vR=m.readable.getReader();pull(vR);return}\n"
 "if(m.t==='vnone'){if(vR){vR.cancel().catch(()=>{});vR=null}if(vF){vF.close();vF=null}return}\n"
@@ -779,9 +795,10 @@ static const char k_live_page[] =
 "if(m.t==='grab'){const g=await grab();W.postMessage({t:'frame',g},g.bmp?[g.bmp]:g.rgba?[g.rgba]:[]);return}\n"
 "if(m.t==='px'){if(FC.width!==m.w||FC.height!==m.h){FC.width=m.w;FC.height=m.h}\n"
 "fcx.putImageData(new ImageData(new Uint8ClampedArray(m.d),m.w,m.h),0,0);drawOv();return}\n"
+"if(m.t==='lane'){laneSs=m.ss;return}   // (rc8) strips, or the whole frame\n"
 "if(m.t==='ok'){if(!run)return;nok=m.n;\n"
 "pill('casting','#264');st('casting: '+m.n+' frames, '+m.fps.toFixed(1)+' fps, '+Math.round(m.kb*10)/10+' KB a frame ('\n"
-"+(m.e==='jpeg'?'JPEG '+$('q').value:'lossless')+') - '+m.text+' [here: frame '+m.tm[0].toFixed(1)+' ms, encode '\n"
+"+(m.e==='jpeg'?'JPEG '+$('q').value:'lossless')+(laneSs?', each panel its own strip':'')+') - '+m.text+' [here: frame '+m.tm[0].toFixed(1)+' ms, encode '\n"
 "+m.tm[1].toFixed(1)+' ms, to the panel and back '+m.tm[2].toFixed(0)+' ms]','var(--ok)');\n"
 "const x=m.text.match(/last fan-out: [^,]*, (\\d+) ms, due ([+-]\\d+) ms/);\n"
 "$('er').textContent=x&&+x[2]<0?'the frames reach the other panels too late (the last went out '+(-x[2])\n"
@@ -795,6 +812,7 @@ static const char k_live_page[] =
 "if(m.t==='lat'){setLat(m.ms);return}\n"
 "if(m.t==='err'){console.warn('cast worker:',m.text)}};\n"
 "W.onerror=e=>{st('the cast worker failed: '+(e.message||e),'var(--bad)')};\n"
+"let laneSs=null;\n"
 "function start(){if(!src||run)return;run=1;nok=0;nbad=0;$('er').textContent='';\n"
 "$('go').textContent='Stop casting';$('go').classList.add('stop');pill('casting','#264');\n"
 "cfg();wire();W.postMessage({t:'start',t0:performance.timeOrigin+performance.now()});soundStart()}\n"
@@ -1144,8 +1162,9 @@ static esp_err_t h_peers(httpd_req_t *req)
     if (!b) return send_code(req, "503 Service Unavailable", "no memory");
     whm_sync_upeer_t pe[8];
     int n = whm_sync_upeers(pe, 8), o = 0;
-    o += snprintf(b + o, DRAIN_BUF - o, "me %s\nfw %s\n", whm_sync_node_name(),
-                  WHM_VERSION_STR);
+    o += snprintf(b + o, DRAIN_BUF - o, "me %s\nfw %s\nstrip %u\n",
+                  whm_sync_node_name(), WHM_VERSION_STR,
+                  (unsigned)whm_ui_strip_idx());   /* (rc8) its columns: 64 x strip */
     for (int i = 0; i < n && o < DRAIN_BUF - 64; i++) {
         uint8_t a[4];
         memcpy(a, &pe[i].ip, 4);
@@ -1157,6 +1176,32 @@ static esp_err_t h_peers(httpd_req_t *req)
     }
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_send(req, b, o);
+}
+
+/* (0.76.0-rc8) GET /stream/status (the token): this panel's 'media status'
+   and 'media sound', as its console prints them - a test or whmcast reads
+   every panel's counters over HTTP, ssh or no ssh (the owner's rc7 bench:
+   One's ssh refused, Three's key not on its card). This task's stdout goes
+   to the drain buffer for the call (newlib's stdout is per task). */
+static esp_err_t h_status(httpd_req_t *req)
+{
+    stream_nodelay(req);
+    if (!tok_ok(req))
+        return refuse(req, "401 Unauthorized", TOK_REFUSAL);
+    char *b = drain_buf();
+    FILE *f = b ? fmemopen(b, DRAIN_BUF - 1, "w") : NULL;
+    if (!f) return send_code(req, "503 Service Unavailable", "no memory");
+    FILE *old = stdout;
+    stdout = f;
+    whm_media_status_text();
+    fflush(f);
+    stdout = old;
+    long n = ftell(f);
+    fclose(f);
+    if (n < 0) n = 0;
+    if (n > DRAIN_BUF - 1) n = DRAIN_BUF - 1;
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_send(req, b, n);
 }
 
 /* POST /stream/frame?w=&h=&pts=[&e=jpeg|rle] - one live frame (docs/
@@ -1182,9 +1227,15 @@ static esp_err_t h_frame(httpd_req_t *req)
     long long ddue = -1, dseq = -1, dflag = 0;
     char via[16] = "";
     bool member = false, dbad = false;
+    /* (0.76.0-rc8) THE STRIPS: x=<column> - the body is columns x..x+w-1
+       of the canvas, this panel's own (docs/MEDIA.md, "The strips") */
+    long long sx = -1;
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         if (httpd_query_key_value(q, "w", v, sizeof(v)) == ESP_OK)
             w = strtol(v, NULL, 10);
+        if (httpd_query_key_value(q, "x", v, sizeof(v)) == ESP_OK &&
+            !q_ll(q, "x", &sx))
+            sx = -2;                     /* there, and not a number */
         if (httpd_query_key_value(q, "h", v, sizeof(v)) == ESP_OK)
             hh = strtol(v, NULL, 10);
         if (httpd_query_key_value(q, "pts", v, sizeof(v)) == ESP_OK)
@@ -1208,6 +1259,23 @@ static esp_err_t h_frame(httpd_req_t *req)
     if (w < 1 || w > WHM_MEDIA_MAX_W || hh < 1 || hh > WHM_MEDIA_MAX_H)
         return refuse(req, "400 Bad Request", "w must be 1.."
                       S(WHM_MEDIA_MAX_W) " and h 1.." S(WHM_MEDIA_MAX_H));
+    if (sx != -1) {                       /* (rc8) a strip */
+        if (sx < 0 || sx + w > WHM_MEDIA_MAX_W)
+            return refuse(req, "400 Bad Request", "x (the strip's first "
+                          "column) must be 0.." S(WHM_MEDIA_MAX_W) " - w");
+        if (!member && !dflag)
+            return refuse(req, "400 Bad Request", "a strip (x=) goes only "
+                          "on the direct lane - a relayed frame is every "
+                          "panel's, whole");
+        const long xoff = (long)whm_ui_strip_idx() * 64;
+        if (sx > xoff || sx + w <= xoff) {
+            snprintf(msg, sizeof(msg), "strip mismatch: this strip is "
+                     "columns %lld..%lld, this panel shows %ld..%ld (its "
+                     "strip %u)", sx, sx + w - 1, xoff, xoff + 63,
+                     (unsigned)whm_ui_strip_idx());
+            return refuse(req, "409 Conflict", msg);
+        }
+    }
     if (pts < 0 || pts > 0xFFFFFFFFLL)
         return refuse(req, "400 Bad Request",
                       "pts (ms) missing or out of range");
@@ -1264,7 +1332,8 @@ static esp_err_t h_frame(httpd_req_t *req)
     }
     if (member) {                            /* (rc7) the sender sent it here */
         int drc = whm_media_live_direct(via, (uint32_t)dseq, enc, (uint16_t)w,
-                                        (uint16_t)hh, (int64_t)ddue, buf,
+                                        (uint16_t)hh, sx > 0 ? (uint16_t)sx : 0,
+                                        (int64_t)ddue, buf,
                                         (uint32_t)len);
         whm_sync_live_drop(slot);
         if (drc < 0) {
@@ -1314,7 +1383,8 @@ static esp_err_t h_frame(httpd_req_t *req)
     }
     int64_t due = whm_media_live_stamp((uint32_t)pts);
     uint32_t sq = ++seq;
-    int rc = whm_media_live_local(sq, enc, (uint16_t)w, (uint16_t)hh, due,
+    int rc = whm_media_live_local(sq, enc, (uint16_t)w, (uint16_t)hh,
+                                  sx > 0 ? (uint16_t)sx : 0, due,
                                   buf, (uint32_t)len);
     if (rc < 0) {
         whm_sync_live_drop(slot);
@@ -2100,7 +2170,7 @@ esp_err_t whm_http_start(void)
     if (s_srv) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    cfg.max_uri_handlers = 12;            /* 11 since rc4; (rc7) 12, full */
+    cfg.max_uri_handlers = 13;            /* 11 since rc4; (rc7) 12; (rc8) 13, full */
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     /* 6 KB (0.74.2; 4 KB before): h_upload's worst path mounts the card
        under upload_busy -> whm_mp3_scan, and h_media and h_root measured
@@ -2142,6 +2212,9 @@ esp_err_t whm_http_start(void)
     httpd_uri_t u12 = { .uri = "/stream/peers", .method = HTTP_GET,
                         .handler = h_peers };          /* (rc7) the direct lane */
     httpd_register_uri_handler(s_srv, &u12);
+    httpd_uri_t u13 = { .uri = "/stream/status", .method = HTTP_GET,
+                        .handler = h_status };         /* (rc8) the counters */
+    httpd_register_uri_handler(s_srv, &u13);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }

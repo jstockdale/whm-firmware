@@ -16,6 +16,7 @@ only its own page (Host, Origin) may use any of it.
 usage (repo root): python3 tools/video/tools_test.py [tools_dir]
 Exit 0 = all pass; 1 = a check failed; 2 = a dependency is missing."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -470,6 +471,136 @@ try:
           len([q for k, q in two.queries if k == "frame"]) <= 8,
           "(rc7) a member that stops hearing the ingest mid-cast: from the next frame One relays "
           "again (direct=1 on %d of One's %d), and whmcast says so" % (sum(nd), len(nd)))
+    # (0.76.0-rc8) THE STRIPS: every panel says which columns it shows; each
+    # is sent only its own - the ingest too - the same pixels as the whole
+    # frame's columns (RLE: exact), nothing to a panel off the canvas, and
+    # whole frames when one panel says nothing (before rc8)
+    for i, f in enumerate((one, two, three)):
+        f.strip = i
+    rc, out = direct_cast("--size", "192x64", "--codec", "rle")
+    fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+    shape = all(q.get("w") == "64" and q.get("x") == str(64 * i) for i, f in enumerate((one, two, three))
+                for q in fq[f.name])
+    order = all(q.get("direct") == "1" for q in fq["One"]) and all(
+        "due" in q and q.get("via") == "One" for f in (two, three) for q in fq[f.name])
+    seqs = [q.get("seq") for q in fq["Two"]] == [str(i + 1) for i in range(len(fq["One"]))]
+    lastpx = {f.name: (f.last, fq[f.name][-1].get("pts")) for f in (one, two, three)}
+    check(rc == 0 and len(fq["One"]) >= 25 and shape and order and seqs and
+          "each its own strip (One 0, Two 1, Three 2)" in out,
+          "(rc8) strips: every panel is sent only its 64 columns (w=64, x=64 x its strip) - the "
+          "ingest with direct=1, the others with One's due and seq (One %d frames)" % len(fq["One"]))
+    rc, out = direct_cast("--size", "192x64", "--codec", "rle", "--relay")
+    w0, h0, px0 = one.last
+    pts0 = [q for k, q in one.queries if k == "frame"][-1].get("pts")
+    same = w0 == 192 and all(
+        lp[1] == pts0 and lp[0][0] == 64 and lp[0][2] == b"".join(
+            px0[(y * 192 + 64 * i) * 3:(y * 192 + 64 * i + 64) * 3] for y in range(64))
+        for i, lp in enumerate(lastpx.values()))
+    check(rc == 0 and same, "(rc8) ...each strip's pixels are its columns of the whole frame "
+          "(the last frame, RLE, against the same cast relayed whole: pts %s)" % pts0)
+    rc, out = direct_cast("--size", "128x64")
+    fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+    check(rc == 0 and fq["One"] and fq["Two"] and not fq["Three"] and
+          all(q.get("x") == "64" for q in fq["Two"]),
+          "(rc8) a canvas two panels wide: Three's columns are off it - nothing sent to Three; "
+          "Two its strip (One %d, Two %d, Three %d)" % (len(fq["One"]), len(fq["Two"]), len(fq["Three"])))
+    three.strip = None                 # a panel before rc8: whole frames, as rc7
+    rc, out = direct_cast("--size", "192x64")
+    fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+    check(rc == 0 and fq["Three"] and all(q.get("w") == "192" and "x" not in q
+                                          for f in (one, two, three) for q in fq[f.name]),
+          "(rc8) a panel that does not say its strip (before rc8): every panel gets the whole "
+          "frame, as in rc7")
+    for f in (one, two, three):
+        f.strip = None
+    # (rc8) a panel that stalls: what waits for it goes only while its due can
+    # be met - Two stalls 1 s on its 6th frame (its due ~0.4 s), the frames
+    # queued behind it pass their due and are dropped, not sent late; Three
+    # gets every one; whmcast says each panel's figures and the reason
+    two.stall = {5: 1.0}
+    rc, out = direct_cast()
+    two.stall = {}
+    f2 = len([q for k, q in two.queries if k == "frame"])
+    f1 = len([q for k, q in one.queries if k == "frame"])
+    f3 = len([q for k, q in three.queries if k == "frame"])
+    m = re.search(r"Two (\d+) frames, (\d+) past due before they went", out)
+    check(rc == 0 and m and int(m.group(2)) >= 5 and f2 + int(m.group(2)) == f1 and f3 == f1 and
+          "Two: a frame's upload" in out and "due left as it took it" in out,
+          "(rc8) a panel that stalls 1 s: the frames whose due passed while they waited are dropped, "
+          "not sent late (%s of %d); the others' unharmed (Three %d); each panel's upload times and "
+          "due left said" % (m.group(2) if m else "?", f1, f3))
+    # (rc8) a name looked up once: localhost:<port> - its address said, kept
+    rc, out = run("whmcast.py", "--host", "localhost:%d" % one.port, "--file", clipa, "--fps", "10",
+                  "--token", TOK, "--relay")
+    check(rc == 0 and out.count("whmcast: localhost is 127.0.0.1") == 1,
+          "(rc8) whmcast looks the panel's name up once and keeps the address (it says so once: %r)" %
+          [l for l in out.splitlines() if "localhost is" in l][:2])
+    # (rc8) a member's refusal turns the lane to the relay on its own thread
+    # (Fleet.fail) - here while a frame's strips are being coded. The
+    # ingest's strip still goes with direct=1, as decided for that frame;
+    # through fleet.path() it went without (the lane said relay by then), the
+    # ingest refused a strip on the relay (400) and whmcast ended the cast.
+    # whmcast's own cast() with a stand-in panel and fleet.
+    import contextlib
+    import importlib.util
+    import io as _io
+    spec = importlib.util.spec_from_file_location("whmcast_rc8", os.path.join(TOOLS, "whmcast.py"))
+    wm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wm)
+    posts, fl_ = [], []
+
+    class StubPanel:
+        def __init__(self, host, timeout=5):
+            pass
+
+        def req(self, method, path, body=None, headers=None, retry=True):
+            posts.append(path)
+            if "x=" in path and "direct=1" not in path:
+                return 400, "a strip (x=) goes only on the direct lane"
+            return 200, "ok seq %d, due +400 ms, tsf 1000, rle %d B queued" % (len(posts), len(body))
+
+    class StubFleet:
+        def __init__(self, host, tok, want=True):
+            self.direct, self.strips, self.strip, self.me = True, True, 0, "One"
+            fl_.append(self)
+
+        def say(self):
+            return "direct (a stand-in)"
+
+        def path(self, pth):
+            return pth + "&direct=1" if self.direct else pth
+
+        def strip_set(self, w):
+            return [0, 1, 2]
+
+        def frame(self, *a, **k):
+            pass
+
+        def close(self, wait=2.0):
+            pass
+
+        def summary(self):
+            return ""
+
+        def figures(self):
+            return ""
+
+    real_strip = wm.strip_frame
+
+    def strip_then_fail(*a, **k):        # a member refuses as the first strip is coded
+        if fl_ and fl_[0].direct and len(posts) == 0:
+            fl_[0].direct = False
+        return real_strip(*a, **k)
+
+    wm.Panel, wm.Fleet, wm.strip_frame = StubPanel, StubFleet, strip_then_fail
+    buf = _io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = wm.cast("one", [bytes(192 * 64 * 3)] * 3, 192, 64, 10, {"one": TOK}, codec="rle")
+    check(rc == 0 and len(posts) == 3 and "x=0" in posts[0] and "&direct=1" in posts[0] and
+          all("x=" not in q and "direct=1" not in q for q in posts[1:]),
+          "(rc8) a member refusing while a frame's strips are coded: the ingest's strip still goes "
+          "with direct=1, the next frames whole and relayed, the cast goes on (%r)" %
+          [q.split("?")[1][:60] for q in posts])
     for f in (one, two, three):
         f.close()
 finally:

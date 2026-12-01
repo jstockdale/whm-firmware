@@ -744,7 +744,60 @@ try:
         check(good and not errs3 and "Traceback" not in so3,
               "(rc7) the page via --serve on a fleet that takes direct frames: One stamps (direct=1), "
               "whmcast sends Two and Three each frame and bundle itself, due at One's tsf, via One (%s)" % why)
+        # (0.76.0-rc8) THE STRIPS: the panels say their columns; the page codes
+        # each panel's 64 alone and sends them in one POST; whmcast gives each
+        # panel its own - the ingest too - and the page says so
+        for i, f in enumerate((one, two, three)):
+            f.strip = i
+            with f.lock:
+                f.frames.clear(); f.sound.clear(); f.queries.clear()
+        port4 = free_port()
+        srv4 = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
+                                 "127.0.0.1:%d" % one.port, "--serve", str(port4), "--token", one.token],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        so4, stx = "", ""
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port4), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            pg4 = b.new_page()
+            errs4 = []
+            pg4.on("pageerror", lambda e: errs4.append(str(e)))
+            pg4.goto("http://localhost:%d/live" % port4)
+            pg4.set_input_files("#bf", clipa)
+            pg4.wait_for_selector("#go:enabled", timeout=5000)
+            time.sleep(0.5)
+            pg4.click("#go")
+            time.sleep(3.0)
+            stx = txt(pg4, "#st")
+            pg4.click("#go")
+            time.sleep(1.5)
+            pg4.close()
+        finally:
+            srv4.terminate()
+            try:
+                so4 = srv4.communicate(timeout=10)[0]
+            except subprocess.TimeoutExpired:
+                srv4.kill()
+        fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+        n1 = len(fq["One"])
+        okq = n1 >= 15 and all(q.get("direct") == "1" and q.get("x") == "0" and q.get("w") == "64"
+                               for q in fq["One"])
+        for i, f in enumerate((two, three)):
+            okq &= len(fq[f.name]) >= n1 - 2 and all(
+                q.get("x") == str(64 * (i + 1)) and q.get("w") == "64" and q.get("via") == "One" and
+                "due" in q and "direct" not in q for q in fq[f.name])
+        dec = all(f.stats()["ok"] == f.stats()["frames"] for f in (one, two, three))
+        check(okq and dec and "each panel its own strip" in stx and not errs4 and "Traceback" not in so4,
+              "(rc8) strips via --serve: the page codes each panel's 64 columns alone; One gets its own "
+              "(direct=1, x=0), Two and Three theirs (x=64, 128) with One's due - every one a valid "
+              "frame of 64 x h; the page says so (%d, %d, %d frames; %r)" % (
+                  n1, len(fq["Two"]), len(fq["Three"]), stx[:60]))
         for f in (one, two, three):
+            f.strip = None
             f.close()
         b.close()
 except SystemExit:

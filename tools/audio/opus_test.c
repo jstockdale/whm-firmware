@@ -318,11 +318,61 @@ static int t_raw(const char *in, const char *out, int skip)
     return bad ? 1 : 0;
 }
 
+/* ---- (0.76.0-rc8) one channel, as MODE L now decodes (LA_DEC_CH 1) ---
+   The same stream decoded in stereo and asked for one channel: libopus's
+   mix (CELT: in the frequency domain, one inverse MDCT) against the mean
+   of its own two channels - the transforms are linear, so they differ by
+   rounding only - and the time each takes on this computer (the panel's
+   own figure is 'media sound's decode) */
+static int t_mono(const char *ogg, const char *name)
+{
+    pkts_t P;
+    if (ogg_read(ogg, &P) || !P.count) { printf("  cannot read %s\n", ogg); return 2; }
+    long tot = (long)P.count * 960;
+    int16_t *S = malloc((size_t)tot * 4), *M = malloc((size_t)tot * 2);
+    double ts = 1e30, tm = 1e30;
+    for (int run = 0; run < 3; run++) {          /* the best of three, each */
+        int e;
+        OpusDecoder *d2 = opus_decoder_create(48000, 2, &e);
+        OpusDecoder *d1 = opus_decoder_create(48000, 1, &e);
+        double a = now_us();
+        for (int i = 0; i < P.count; i++)
+            opus_decode(d2, P.p[i], P.n[i], S + (long)i * 1920, 960, 0);
+        double b = now_us();
+        for (int i = 0; i < P.count; i++)
+            opus_decode(d1, P.p[i], P.n[i], M + (long)i * 960, 960, 0);
+        double c = now_us();
+        if (b - a < ts) ts = b - a;
+        if (c - b < tm) tm = c - b;
+        opus_decoder_destroy(d2);
+        opus_decoder_destroy(d1);
+    }
+    double se = 0, ss = 0, ld = 0;
+    for (long i = 0; i < tot; i++) {
+        double mix = (S[2 * i] + S[2 * i + 1]) / 2.0, d = M[i] - mix;
+        se += d * d;
+        ss += mix * mix;
+        ld += fabs((double)S[2 * i] - S[2 * i + 1]);
+    }
+    double snr = se > 0 ? 10 * log10(ss / se) : 200;
+    CHECK(ld / tot > 100, "%s: the stream's two channels differ (mean |L-R| %.0f)", name, ld / tot);
+    /* fixed point: the decoder halves each channel's bands before the one
+       transform (HALF32), the reference averages two rounded outputs -
+       ~48-73 dB apart on these streams; 40 dB is 1% of the signal */
+    CHECK(snr >= 40.0, "%s: one channel decoded is the mean of the two, to %.1f dB (needs 40)",
+          name, snr);
+    CHECK(tm < ts, "%s: one channel takes %.0f%% of the stereo decode's time here (%.1f vs %.1f "
+          "us a packet; the panel's own: 'media sound')", name, 100.0 * tm / ts,
+          tm / P.count, ts / P.count);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 4 && !strcmp(argv[1], "raw")) return t_raw(argv[2], argv[3], argc >= 5 ? atoi(argv[4]) : 312);
     if (argc >= 3 && !strcmp(argv[1], "frame")) t_frame(atol(argv[2]));
     else if (argc >= 5 && !strcmp(argv[1], "decode")) { if (t_decode(argv[2], argv[3], argv[4])) return 2; }
+    else if (argc >= 4 && !strcmp(argv[1], "mono")) { if (t_mono(argv[2], argv[3])) return 2; }
     else if (argc >= 3 && !strcmp(argv[1], "fuzz")) t_fuzz(atol(argv[2]));
     else { fprintf(stderr, "usage: see the head of opus_test.c\n"); return 2; }
     return g_fail;

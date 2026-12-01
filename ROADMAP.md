@@ -114,8 +114,18 @@ the walker; OTA, SSH, reboots).
   direct lane - whmcast (and --serve, for the page) sends every panel
   its frames and sound itself, the ingest only the clock; on the
   harness with the bench's air and upload, 20 and 30 fps of 11.3 KB
-  frames where the relay took 7.2.
-  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-14).
+  frames where the relay took 7.2. rc7 on the bench: direct, 13.7 fps of
+  15, 9.9 of 20 with the sound (One's uploads 34-44 ms; 54 of 100
+  bundles late at it), 8.8 of 30; 7.8 relayed. 0.76.0-rc8 (the owner:
+  "harden it and make it more stable and more performant"): each panel
+  sent only its own 64 columns, the sound decoded as one channel, the
+  panels' TCP window 8 segments, whmcast hardened (what waits for a panel
+  kept while its due can be met; the name looked up once; each panel's
+  figures), the counters over HTTP, 16 sockets (it was 10: six held
+  from boot left four), ssh saying why it refused. Next,
+  proposed: the seal's cost (~5.8 ms a 1400 B datagram, keyed BLAKE2b,
+  measured by txbench) - a protocol change of its own.
+  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-15).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's
   certificate from it, `https://one.local/live` - a secure context, so

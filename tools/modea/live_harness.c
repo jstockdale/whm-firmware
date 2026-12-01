@@ -330,6 +330,11 @@ static void eng_write(const int16_t *out, int frames);
 static int eng_emit(const int16_t *pcm, int n);
 
 #define printf hprintf
+/* (0.76.0-rc8) the firmware decodes one channel (LA_DEC_CH 1) and widens
+   it to two (la_widen); this harness's decoder stub marks each sample
+   across two channels, so it decodes in "stereo" - la_widen is checked on
+   its own in main() */
+#define LA_DEC_CH 2
 #include "live_extract.inc"
 #undef printf
 
@@ -594,6 +599,17 @@ int main(int argc, char **argv)
           0.15, 12, 0.5, 30, 45, 300, 1000 },
     };
     int fails = 0;
+    {   /* (rc8) la_widen: n samples of one channel -> n frames of two, in
+           place, every sample to both slots, none lost or moved */
+        static int16_t b[960 * 2];
+        for (int k = 0; k < 960; k++) b[k] = (int16_t)(k * 37 - 17000);
+        la_widen(b, 960);
+        int bad = 0;
+        for (int k = 0; k < 960; k++)
+            bad += b[2 * k] != (int16_t)(k * 37 - 17000) || b[2 * k + 1] != b[2 * k];
+        printf("la_widen: 960 samples to both channels | %s (%d wrong)\n", bad ? "FAIL" : "PASS", bad);
+        fails += bad != 0;
+    }
     const char *only = getenv("LH_ONLY");       /* one scenario, by its name */
     for (unsigned i = 0; i < sizeof(S) / sizeof(S[0]); i++) {
         if (only && !strstr(S[i].name, only)) continue;

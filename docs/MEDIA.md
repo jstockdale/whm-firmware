@@ -1,10 +1,11 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc7)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc8)
 
 What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
 `main/whm_color.c`, the type-15 and type-20 code in `main/sync.c`,
 `main/http_svc.c` and (rc4, the sound) `main/whm_la_pkt.c` and MODE L in
-`main/mp3_player.c` do in 0.76.0-rc7 (and `tools/whmcast.py`: `--serve`'s
-conversion of sound a browser cannot decode, rc5; the direct lane, rc7), and
+`main/mp3_player.c` do in 0.76.0-rc8 (and `tools/whmcast.py`: `--serve`'s
+conversion of sound a browser cannot decode, rc5; the direct lane, rc7;
+the strips and the hardening, rc8), and
 what the host harnesses
 (`tools/video/`, `tools/modea/live_harness.c`, `tools/audio/`) check. Where
 something has only been checked on the host, it says so.
@@ -331,6 +332,121 @@ fanning out none; relayed, 118 of 119. Not measured: the panels' upload
 rate with no fan-out beside it, and the access point's own pace with
 three uploads at once (BENCH-PROTOCOL T15.14).
 
+### The strips, and the cast hardened (0.76.0-rc8)
+
+The owner, on rc7's bench: "it works but we need to harden it and make
+it more stable and more performant". On that bench (the busy clip, ~9.6
+KB a frame, three panels on rc7's direct lane) One took 13.7 fps of 15
+without the sound, 9.9 of 20 with it (54 of its 100 bundles late) and
+8.8 of 30; One's uploads took 34–44 ms, Two's 19–26. Every panel was
+sent the whole frame and showed a third of it.
+
+**The strips.** On the direct lane each panel is sent only its own 64
+columns:
+
+    GET  http://<panel>/stream/peers
+      me One
+      fw 0.76.0-rc8
+      strip 0
+      peer Two 192.168.1.21 412
+    POST http://<ingest>/stream/frame?w=64&h=64&pts=<ms>&e=jpeg&x=0&direct=1
+    POST http://<Two>/stream/frame?w=64&h=64&pts=<ms>&e=jpeg&x=64&due=<tsf>&via=One&seq=1234
+
+- **`x`** is the strip's first column on the canvas. The strip must hold
+  this panel's first column (64 × its strip, set by `wander`), otherwise
+  409 `strip mismatch: this strip is columns a..b, this panel shows c..d
+  (its strip i)`. An `x` outside 0..512 − w is 400, and so is a strip on
+  the relay (a relayed frame is every panel's, whole).
+- **The panel** keeps the strip's `x` with the frame in the ring and
+  decodes its own columns at `xoff − x` in it; the dither stays on the
+  canvas's columns, so the panels' patterns meet as before.
+- **`GET /stream/peers`** says the panel's strip. whmcast (and `--serve`,
+  for the page) sends strips when every panel says one: the ingest its own
+  with `direct=1` (it stamps the due from the pts, as ever), every other
+  panel its own with the ingest's due and seq, and nothing to a panel
+  whose columns are off the canvas (a canvas narrower than the fleet).
+  `whmcast: the cast goes direct: One stamps, whmcast sends to One, Two,
+  Three; each its own strip (One 0, Two 1, Three 2)`. A panel before rc8
+  says no strip: then every panel gets the whole frame, as in rc7.
+  `--whole` asks for that.
+- **A JPEG strip** is coded alone, at the same quality; one over its
+  bound goes RLE, as a whole frame does. The page codes the strips in its
+  worker and sends them to `--serve` in one `POST /stream/strips?h=&pts=`
+  – records of x (u16 LE), w (u16), the coding (u8: 1 JPEG, 0 RLE), the
+  length (u32) and the bytes; `GET /stream/lane` tells it whether to.
+  Served by a panel, the page sends whole frames.
+
+What it changes: each panel receives and decodes a third of the bytes,
+and its upload takes a third as long; the access point carries about one
+frame in all where it carried one per panel – a little more, as each
+strip has its own headers and tables (on the video harness a strip is
+4.2 KB of an 11.3 KB frame). The JPEG decoder read the whole stream
+before and transformed only its own blocks; now the stream is its own.
+
+**The sound decoded as one channel.** MODE L asks libopus for one
+channel. For CELT (what libopus codes the casts' music as at 128–160
+kbit/s) that mixes a stereo stream's two channels in the frequency
+domain and runs one inverse MDCT, one postfilter and one de-emphasis
+where there were two (`celt_synthesis`, "Downmixing a stereo stream to
+mono"). The mix goes to both of the DAC's slots (`la_widen`), so the
+speaker gets L+R whichever slot it reads. On the host
+(`tools/audio/run_opus_test.sh`, 2b: stereo streams whose channels
+differ) the one channel matches the two decoded and averaged to 48 dB at
+128 kbit/s and 73 dB at 160 (the fixed-point decoder halves each
+channel's bands before the one transform, the reference averages two
+rounded outputs), and takes 85–89% of the stereo decode's time in
+these runs – less saved than hoped. The panel's own figure is `decode` in `media sound`;
+on rc7's bench Two's averaged 11.5 ms a packet (worst 110) of its 20.
+
+**A larger TCP window.** The panels' TCP receive window is 8 segments
+(11.5 KB; it was 4, 5.7 KB). A 9.6 KB frame took two round trips and
+more, and with 4 segments in flight a lost one seldom drew the three
+duplicate ACKs a fast retransmit needs, so the sender waited out its
+retransmit timeout (200 ms and more). The receive mailbox (12) and the
+out-of-order queue (8) match it, and SACK is on, so the sender resends
+only what was lost. The segments wait in Wi-Fi and lwIP buffers, which
+this build puts in PSRAM. Not measured on the host (the virtual fleet
+uses the computer's own TCP): whmcast's upload figures on the bench will
+say.
+
+**whmcast hardened.**
+- A frame or bundle waits for its panel only while its due can still be
+  met – the ingest's reply says how far ahead it is (`due +N ms`) – and
+  goes once that has passed (less 30 ms), counted as `past due before
+  they went`. rc7 kept at most 2 frames (8 bundles) and dropped the
+  oldest when more came, so a stall of 100 ms dropped frames that would
+  still have been on time (1–2% on the bench). At most 64 wait, whatever
+  their due.
+- A failed request is retried only while it can still be on time.
+- At the end, each panel's own figures, a line each: `whmcast:   Two: a
+  frame's upload 21 ms (p95 30, worst 64), due left as it took it 352 ms
+  (p5 310, least 202); a bundle's 9 ms (p95 14, worst 40); refused: ...`
+  (illustrative).
+- The panel's name (`one.local`) is looked up once, with three tries, and
+  the address kept: `whmcast: one.local is 192.168.1.20 - kept; looked up
+  again only if it stops answering` (then with one try; the kept address
+  stays if it fails). On rc7's bench a lookup that failed mid-cast
+  (`gaierror`) ended the cast.
+- A member's refusal sends the cast to the relay from the next frame, as
+  in rc7; a frame whose strips were already being coded still goes to the
+  ingest with `direct=1` (without it the ingest refuses a strip, 400, and
+  the cast would end).
+
+**The sockets.** lwIP's sockets are 16 (IDF's default, 10, until rc8).
+Six are held from boot (the web server's listener and two control
+sockets, the fleet's UDP socket, the listeners of ssh and the DJ), so 4
+served everything else on a panel: a cast's frames and sound, the page,
+a test's requests, an ssh session, the fire's poll (up to 7 s of every 8
+while its server does not answer) and a fetch. With none free, lwIP
+closes a new connection as it accepts it: no reply to a request, or an
+ssh client's "Connection closed".
+
+**The counters over HTTP.** `GET /stream/status` (the token) answers the
+panel's `media status` and its `media sound` line. The bench test reads
+every panel's counters that way, and takes the token from One's USB
+console, so it no longer needs ssh. The server's thirteenth handler, its
+last (`max_uri_handlers` 13).
+
 ### The frames
 
 - **JPEG** (`e=jpeg`): baseline (SOF0/SOF1), 8 bits, 1 or 3 components,
@@ -433,7 +549,9 @@ live table with it before the first dithered frame, and if they differ
            decode 2.1 ms a packet (worst 3.9) of its 20; on time +0.02 ms (worst 0.61), +31 ppm, 0 steps
            the DAC: 0 descriptors played unwritten (5 ms each, made up at once); measured at its own instant 2990 times (0 on waking); the pump woke 0.41 ms after it (worst 6.20) - rc5's error; trim +0.0 ms
 
-(The numbers here are illustrative.) `frames:` is every panel's own: the
+(The numbers here are illustrative. (rc8) `GET /stream/status`, with
+the token, answers the same and the `media sound` line: "The counters
+over HTTP".) `frames:` is every panel's own: the
 frames it drew by coding, the last one's size, its decode and dither
 time (the display task, on its line) and the worst since boot. `ingest:`
 and `fan-out:` only on the ingest panel ((rc7) on the direct lane: `ingest:`
@@ -641,7 +759,8 @@ frames without the sound.
 the newest bundle is the **marker** – its first sample's index and due.
 A pump task (PSRAM stack; rc6: priority 10, either core – see "In
 lockstep" below) decodes each packet with libopus
-1.5.2 (fixed point, `components/opus`) and writes it through the music
+1.5.2 (fixed point, `components/opus`; (rc8) as one channel, given to both
+of the DAC's slots: "The sound decoded as one channel") and writes it through the music
 player's sync engine (ENGINE v4: the laws that hold a Mode A show
 together, docs/MP3.md). The error is absolute – the sample the DAC is
 playing now against the sample due now (what was written, less the
@@ -886,7 +1005,8 @@ computer; Chromium here does the same with DTS, AC-3 and E-AC-3 films.
   context – and answers without Nagle's stall. (rc7) On a fleet that
   takes direct frames it sends every panel the page's frames and sound
   itself ("The direct lane"): `the page's cast goes direct: ...`, and at
-  the next cast what the last one took on each panel.
+  the next cast what the last one took on each panel. (rc8) And each
+  panel only its own strip, the page coding them (`POST /stream/strips`).
 
 - **`tools/whmcast.py`** casts a file (`--file`, decoded by ffmpeg as it
   plays, scaled with lanczos) or the screen (needs `mss` and Pillow),
@@ -898,7 +1018,10 @@ computer; Chromium here does the same with DTS, AC-3 and E-AC-3 films.
   "The sound"); its last line counts the bundles taken and refused. (rc7) It
   sends every panel its frames and sound itself when every panel takes
   them ("The direct lane"; `--relay`: through the ingest), and its last
-  line says what each panel took. It stops on
+  line says what each panel took. (rc8) Each panel its own strip
+  (`--whole`: every panel the whole frame); what waits for a panel kept
+  while its due can be met; each panel's figures at the end; the panel's
+  name looked up once ("The strips, and the cast hardened"). It stops on
   any 4xx with the panel's reason and exits 1; ten failed frames in a row
   also end it. The token: `--token`, else `$WHM_TOKEN`, else it runs
   `ssh -o BatchMode=yes <panel> http token` (`--ssh user@host` to name
@@ -1012,6 +1135,10 @@ the mp3 list); past that it says how many were left out.
   (rc7) On the direct lane no panel sends a datagram of the lane: the air
   carries each frame once per panel, from the access point, and the
   cast's pace is the sender's upload to the panels ("The direct lane").
+  (rc8) Each panel is sent only its own strip, and the panels' TCP
+  window is 8 segments: their effect on the uploads, and the one-channel
+  decode's time on the panels, are for the bench (BENCH-PROTOCOL
+  T15.15).
 - **The decode time** on the panels (rc3) is estimated, not measured: a
   detailed 192 × 64 frame at quality 90 decodes in ~0.12–0.16 ms on the
   computer the tests run on; the panel's core is some 40–60 times slower:

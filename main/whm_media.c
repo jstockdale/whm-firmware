@@ -125,6 +125,8 @@ typedef struct {
     uint8_t  st, writers;             /* writers: claimed, copying */
     uint8_t  enc;                     /* WHM_LIVE_ENC_* (rc3) */
     uint16_t w, h;
+    uint16_t x0;                      /* (0.76.0-rc8) its first column on
+                                         the canvas: 0, or a strip's */
     uint32_t seq, total, nfrag, ngot, gen;
     int64_t  due;
     uint8_t  mask[(WHM_LIVE_FRAG_MAX + 7) / 8];
@@ -214,10 +216,9 @@ bool whm_media_rle_check(const uint8_t *p, uint32_t len, uint16_t w,
 /* decode the strip's 64 columns of one frame into dst (64x64 RGB888);
    bounds-safe on any input: a short or malformed stream stops early */
 static void decode_crop(const uint8_t *p, uint32_t len, uint16_t w,
-                        uint16_t h, uint8_t *dst)
+                        uint16_t h, int32_t xoff, uint8_t *dst)
 {
     memset(dst, 0, 64 * 64 * 3);
-    int32_t xoff = (int32_t)whm_ui_strip_idx() * 64;
     uint32_t i = 0;
     for (int32_t y = 0; y < (int32_t)h && y < 64; y++) {
         int32_t x = 0;
@@ -272,20 +273,24 @@ static bool dither_ok(void)
     return s_dither_ok == 1;
 }
 
+/* (0.76.0-rc8) x0: the frame's first column on the canvas - 0 for a whole
+   frame, a strip's own for one sent to this panel alone: this panel's
+   columns are then at xoff - x0 in it (the dither stays on the canvas's
+   columns, so the panels' patterns meet as before) */
 static bool show_frame(uint8_t enc, const uint8_t *p, uint32_t len,
-                       uint16_t w, uint16_t h)
+                       uint16_t w, uint16_t h, uint16_t x0)
 {
     int64_t t0 = esp_timer_get_time();
     int32_t xoff = (int32_t)whm_ui_strip_idx() * 64;
     if (enc == WHM_LIVE_ENC_JPEG) {
-        if (whm_jpeg_crop(p, len, w, h, xoff, s_dec) != 0) {
+        if (whm_jpeg_crop(p, len, w, h, xoff - x0, s_dec) != 0) {
             LOCK();
             st_drop(WHM_LV_E_DECODE);
             UNLOCK();
             return false;
         }
     } else {
-        decode_crop(p, len, w, h, s_dec);
+        decode_crop(p, len, w, h, xoff - x0, s_dec);
     }
     if (s_dither && dither_ok()) whm_color_dither64(s_dec, xoff);
     memcpy(s_cache, s_dec, sizeof(s_dec));
@@ -438,7 +443,7 @@ static void file_draw(int64_t tf)
         if (fi < 0 || (uint32_t)fi >= p->nidx) return;   /* hold: catching up */
     }
     if (p->buf_fi != (int32_t)fi && !fp_read(p, (uint32_t)fi)) return;
-    show_frame(WHM_LIVE_ENC_RLE, p->buf, p->buf_len, p->w, p->h);
+    show_frame(WHM_LIVE_ENC_RLE, p->buf, p->buf_len, p->w, p->h, 0);
     s_cache_ok = true;
     p->shown = (int32_t)fi;
 }
@@ -554,8 +559,8 @@ static bool ring_ensure(void)
 /* fragments [fi0, fi0+nf) of frame (from, seq), contiguous in data */
 static int lv_put(const char *from, uint32_t seq, uint8_t enc, uint32_t fi0,
                   uint32_t nf, uint32_t fn, uint16_t w, uint16_t h,
-                  uint32_t total, int64_t due, const uint8_t *data,
-                  uint32_t dlen)
+                  uint16_t x0, uint32_t total, int64_t due,
+                  const uint8_t *data, uint32_t dlen)
 {
     int64_t now = whm_wifi_tsf_now();
     int rc = WHM_LV_OK;
@@ -612,7 +617,8 @@ static int lv_put(const char *from, uint32_t seq, uint8_t enc, uint32_t fi0,
             lv_slot_t *s = &s_sl[i];
             if (s->st == LS_FREE || s->gen != gen || s->seq != seq) continue;
             bool same = s->w == w && s->h == h && s->total == total &&
-                        s->due == due && s->nfrag == fn && s->enc == enc;
+                        s->due == due && s->nfrag == fn && s->enc == enc &&
+                        s->x0 == x0;
             if (!same && s->st == LS_FILL && !s->writers) {
                 s->st = LS_FREE;          /* a stale partial of an older */
                 break;                    /* frame that had this seq */
@@ -628,6 +634,7 @@ static int lv_put(const char *from, uint32_t seq, uint8_t enc, uint32_t fi0,
             if (si < 0) { rc = WHM_LV_E_FULL; break; }
             lv_slot_t *s = &s_sl[si];
             s->st = LS_FILL; s->w = w; s->h = h; s->seq = seq; s->enc = enc;
+            s->x0 = x0;
             s->total = total; s->nfrag = fn; s->ngot = 0; s->due = due;
             s->gen = gen;
             memset(s->mask, 0, sizeof(s->mask));
@@ -693,15 +700,15 @@ int whm_media_live_frag(const char *from, uint32_t seq, uint8_t enc,
     char f16[16];
     strlcpy(f16, from ? from : "", sizeof(f16));
     if (!f16[0] || !pl) return WHM_LV_E_SHAPE;
-    return lv_put(f16, seq, enc, fi, 1, fn, w, h, total, due, pl, plen);
+    return lv_put(f16, seq, enc, fi, 1, fn, w, h, 0, total, due, pl, plen);
 }
 
 int whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
-                         int64_t due, const uint8_t *data, uint32_t len)
+                         uint16_t x0, int64_t due, const uint8_t *data, uint32_t len)
 {
     if (!data || !len || len > WHM_MEDIA_FRAME_MAX) return WHM_LV_E_SHAPE;
     uint32_t fn = (len + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY;
-    return lv_put(whm_sync_node_name(), seq, enc, 0, fn, fn, w, h, len, due,
+    return lv_put(whm_sync_node_name(), seq, enc, 0, fn, fn, w, h, x0, len, due,
                   data, len);
 }
 
@@ -711,13 +718,14 @@ int whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
    seq and due), so the lane's rules (one sender, its mute, the tie-break)
    and the drawing on the due line are the relayed frame's */
 int whm_media_live_direct(const char *via, uint32_t seq, uint8_t enc, uint16_t w,
-                          uint16_t h, int64_t due, const uint8_t *data, uint32_t len)
+                          uint16_t h, uint16_t x0, int64_t due, const uint8_t *data,
+                          uint32_t len)
 {
     char f16[16];
     strlcpy(f16, via ? via : "", sizeof(f16));
     if (!f16[0] || !data || !len || len > WHM_MEDIA_FRAME_MAX) return WHM_LV_E_SHAPE;
     uint32_t fn = (len + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY;
-    int rc = lv_put(f16, seq, enc, 0, fn, fn, w, h, len, due, data, len);
+    int rc = lv_put(f16, seq, enc, 0, fn, fn, w, h, x0, len, due, data, len);
     if (rc >= 0) {
         LOCK();
         s_st.direct_in++;
@@ -902,7 +910,7 @@ static void live_draw(int64_t tf)
     if (best < 0) return;
     lv_slot_t *s = &s_sl[best];
     bool ok = show_frame(s->enc, s_arena + (size_t)best * WHM_MEDIA_FRAME_MAX,
-                         s->total, s->w, s->h);
+                         s->total, s->w, s->h, s->x0);
     if (ok) s_cache_ok = true;            /* a frame that would not decode:
                                              the last one stays up */
     s_shown_due = bd;
@@ -1274,6 +1282,14 @@ static void status_print(void)
     }
     whm_la_status_print();               /* (rc4) the cast's sound */
     printf("upload: PUT /media/<f> with the write token ('http token')\n");
+}
+
+/* (0.76.0-rc8) 'media status' and 'media sound', printed to this task's
+   stdout - GET /stream/status (http_svc.c) takes them over HTTP */
+void whm_media_status_text(void)
+{
+    status_print();
+    whm_la_sound_line();
 }
 
 int whm_media_cmd(int argc, char **argv)
