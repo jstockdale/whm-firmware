@@ -443,7 +443,7 @@ class Member:
         (0.76.0-rc10) A HOLD is not a slow link. On rc9's bench every
         panel's replies were held 1.0-1.5 s at a time, all panels at once -
         the network, not the size: the bytes went at once, the panels timed
-        their uploads at 14 ms at worst. rc9 took each hold, and every frame
+        their uploads at 100 ms at worst (since boot). rc9 took each hold, and every frame
         queued behind it, for a slow link: the quality fell to 35 in every
         run but one and 98-150 frames a panel were coded again smaller. Now
         an upload over HOLD_MS and 6 x this panel's usual is a hold: it
