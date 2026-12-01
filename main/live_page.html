@@ -198,7 +198,8 @@ return{sx:ix,sy:iy,sw:ix1-ix,sh:iy1-iy,dx:(ix-x0)*w/cw,dy:(iy-y0)*h/ch,dw:(ix1-i
 // a pixel is read), else from the page (an ImageBitmap, scaled the same
 // way). The sound: the page's AudioWorklet hands 20 ms blocks to a port
 // here, the browser's own Opus encoder (WebCodecs) turns them into packets,
-// five go in a POST /stream/audio - pts on the frames' clock.
+// as many as fill two datagrams (rc6) go in a POST /stream/audio - pts on
+// the frames' clock.
 "use strict";
 let C={},run=false,T0=0,k=0,vR=null,vF=null,vT=0,grabWait=null,nok=0,nbad=0,hist=[],rttMin=1e9,lats=[],TM=[0,0,0];
 const now=()=>performance.timeOrigin+performance.now();
@@ -266,10 +267,18 @@ function aOut(ch,meta){if(!A)return;const ds=meta&&meta.decoderConfig&&meta.deco
 if(ds){const v=new Uint8Array(ds.buffer||ds,ds.byteOffset||0);if(v.length>=12&&v[0]===79&&v[4]===72)A.skip=v[10]|v[11]<<8}
 const b=new Uint8Array(ch.byteLength);ch.copyTo(b);
 A.q.push({i:A.n++,ts:ch.timestamp,b});aSend()}
+// (rc6) as many packets as fill the panel's two datagrams (1400 B of
+// packets each - sync.c's WHM_LIVE_FRAG_PAY; whole packets, as it packs
+// them): at 128 kbit/s eight (160 ms) in two full datagrams, not five in a
+// full one and a fifth alone - every datagram costs the ingest's fan-out
+// ~6 ms whatever its size, and the frames wait behind them
+function aFit(){let d=1,o=0,k=0;for(const p of A.q){const l=2+p.b.length;
+if(o+l>1400&&o>0){if(d===2)break;d++;o=0}o+=l;k++;if(k===10)break}return k}
 async function aSend(){if(!A||A.busy||!A.offs.length||!C.sp)return;
 const t=now();while(A.q.length&&A.q.length>60)A.q.shift();   // over 1.2 s behind: late anyway
-if(A.q.length<5)return;
-const take=A.q.splice(0,Math.min(10,A.q.length)),n=take.length;let len=0;for(const p of take)len+=2+p.b.length;
+const fit=aFit();
+if(fit<10&&A.q.length<=fit)return;   // the two datagrams not full yet
+const take=A.q.splice(0,fit),n=take.length;let len=0;for(const p of take)len+=2+p.b.length;
 const body=new Uint8Array(len);let o=0;for(const p of take){body[o]=p.b.length&255;body[o+1]=p.b.length>>8;body.set(p.b,o+2);o+=2+p.b.length}
 const a=A,tcap=a.F0/a.rate*1000+take[0].ts/1000+aOff();   // the first sample's capture instant (absolute ms)
 const pts=Math.round((tcap-T0)*1000);if(pts<0){aSay();return}

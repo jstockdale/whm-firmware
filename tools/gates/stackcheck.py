@@ -37,7 +37,7 @@ TASKS = [
     ("dj_server_task",  "main/mp3_player.c", r'xTaskCreateWithCaps\(dj_server_task,\s*"dj_srv",\s*(\w+)'),
     # 0.76.0-rc4: the live sound's pump - the Opus decoder (libopus, its
     # pseudo-stack in PSRAM: no VLA frames) and the engine
-    ("la_pump_task",    "main/mp3_player.c", r'xTaskCreateWithCaps\(la_pump_task,\s*"la_pump",\s*(\w+)'),
+    ("la_pump_task",    "main/mp3_player.c", r'xTaskCreate(?:PinnedToCore)?WithCaps\(la_pump_task,\s*"la_pump",\s*(\w+)'),
     ("player_task",     "main/mp3_player.c", r'xTaskCreatePinnedToCore\(player_task,\s*"whm_mp3",\s*(\w+)'),
     ("fleet_exec_task", "main/sync.c",       r'xTaskCreate\(fleet_exec_task,\s*"fleet_exec",\s*(\w+)'),
     ("whm_repl_task",   "main/console.c",    r'xTaskCreatePinnedToCore\(whm_repl_task,\s*"whm_repl",\s*(\w+)'),
@@ -58,6 +58,9 @@ TASKS = [
     ("keys_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(keys_tx_task,\s*"whm_keys_tx",\s*(\w+)'),
     # 0.76.0-rc3: the live sender - a cast's fan-out, off httpd
     ("live_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(live_tx_task,\s*"whm_live_tx",\s*(\w+)'),
+    # 0.76.0-rc6: 'media txbench' - its sender and its second sender
+    ("txb_task",        "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(txb_task,\s*"whm_txb",\s*(\w+)'),
+    ("txb_helper",      "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(txb_helper,\s*"whm_txb2",\s*(\w+)'),
     # rc12: the main task - IDF's main_task, which calls app_main; app_main
     # never returns (telemetry every 5 s). Its size is the build's own
     # config (ESP_TASK_MAIN_STACK). Until rc12 no gate measured it (the

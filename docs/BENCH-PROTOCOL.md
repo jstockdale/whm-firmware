@@ -403,12 +403,33 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        (the bar) lands where it was put and the sound follows within
        ~0.5 s; loop on, the end starts it again. Record whmcast's lines
        and `media status`'s sound lines on One during the film.
+13. (0.76.0-rc6) The panels' sound in lockstep; the fan-out measured.
+    Three panels on rc6. `whm_cast_test_rc6.sh` runs a-c:
+    a. The transport bench, the cast stopped: `media txbench` on One.
+       Record its table: a sendto's time for each kind, the waits, the
+       seal, and what a 9.6 KB frame would take each way - the relay's
+       cost, on record (rc7, the owner's choice: the computer sends
+       every panel its frames itself; the relay stays the fallback).
+    b. The sound in lockstep: the clapper clip, `--fps 15`, sound on.
+       During it, `fleet media sound` on One (the three in one place).
+       PASS: on each `on time` within +-0.5 ms and its worst under 1 ms,
+       `0 dry` (or a handful, each made up), `steps 0`; `woke` is how late
+       the pump came after the DAC's instant - what rc5 measured off by.
+       By ear, standing as far from each panel: one click, no flam. If
+       one panel still sounds early or late, measure the distances to
+       where you listen and `media trim` the nearer panels (2.9 ms a
+       metre), then listen again.
+    c. The frame rate with the sound's full datagrams: the busy clip at
+       `--fps 15` with sound. Record `accepted` against `sent` and One's
+       `media status` (the fan-out and `the last's time`).
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after
 11, and the clip of the gradient; (rc4) every panel's `media status`
 after 12b and 12c, the clapper clip, and the slider settings of 12e;
-(rc5) the film's codec and what the page said in 12f.
+(rc5) the film's codec and what the page said in 12f; (rc6) the
+txbench table, `fleet media sound` during 13b, the trims set, and 13c's
+counts.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the

@@ -73,10 +73,35 @@ typedef struct {
     float    ppm;                 /* the resampler's correction */
     uint32_t steps;               /* the engine's physical steps (these
                                      four: the last stream's, after it) */
+    /* (0.76.0-rc6) the DAC's own instants (mp3_player.c, MODE L) */
+    uint32_t dry;                 /* descriptors the DAC played that the
+                                     pump had not written in time (5 ms of
+                                     silence each) - each made up at once */
+    uint32_t meas, meas_old;      /* measurements taken at the DAC's
+                                     instant; on waking instead (rc5's way:
+                                     the DAC's counts not known) */
+    uint32_t wake_us, wake_us_max;/* how long after the DAC's instant the
+                                     pump woke to measure, smoothed and
+                                     worst: what rc4-rc5's measurement
+                                     (taken on waking) was off by */
+    int32_t  trim_us;             /* this panel's trim ('media trim') */
 } whm_la_stats_t;
 void whm_la_init(void);           /* app_main, before sync and http */
 void whm_la_stats(whm_la_stats_t *o);
 void whm_la_status_print(void);   /* 'media status': the sound's lines */
+void whm_la_sound_line(void);     /* (rc6) 'media sound': one line, the
+                                     last printed - a fleet line's answer */
+int  whm_la_trim_cmd(int argc, char **argv);   /* (rc6) 'media trim' */
+
+/* (0.76.0-rc6) THE DAC'S OWN INSTANTS (audio_test.c): the I2S DMA's end-
+   of-descriptor interrupt counts the descriptors it has finished and
+   stamps the newest (esp_timer, us); the driver's queue overflowing counts
+   a descriptor it played that nobody had written in time (dry). */
+typedef struct {
+    uint32_t eof;                 /* descriptors finished since boot */
+    uint32_t dry;                 /* ...of them played unwritten */
+    int64_t  eof_us;              /* esp_timer when the newest finished */
+} whm_dac_clock_t;
 
 #ifdef __cplusplus
 }

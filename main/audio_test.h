@@ -5,6 +5,7 @@
 #include "esp_err.h"
 #include "esp_check.h"
 #include <stdbool.h>
+#include "whm_live_audio.h"   /* (rc6) whm_dac_clock_t */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +24,8 @@ esp_err_t whm_audio_spk_open(uint32_t rate, uint8_t ch, uint8_t vol_pct);
 esp_err_t whm_audio_spk_write(const void *data, size_t len);
 uint32_t  whm_audio_dma_frames(void);   /* I2S DMA descriptor size */
 uint32_t  whm_audio_ring_frames(void);  /* (rc4) descriptors x their size */
+uint32_t  whm_audio_ring_descs(void);   /* (rc6) the ring's descriptors */
+void      whm_audio_dac_clock(whm_dac_clock_t *c);   /* (rc6) whm_live_audio.h */
 void      whm_audio_spk_setvol(uint8_t vol_pct);
 void      whm_audio_spk_close(void);
 bool      whm_audio_spk_busy(void);

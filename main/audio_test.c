@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "driver/i2s_std.h"
 #include "driver/i2c_master.h"
 
@@ -43,6 +44,53 @@ uint32_t whm_audio_dma_frames(void) { return s_dma_frames; }
    leaves queued ahead of the DAC when it returns (MODE L's absolute
    error, mp3_player.c) */
 uint32_t whm_audio_ring_frames(void) { return s_dma_frames * s_dma_descs; }
+uint32_t whm_audio_ring_descs(void) { return s_dma_descs; }
+
+/* (0.76.0-rc6) THE DAC'S OWN INSTANTS. The owner, on rc5: "the audio is not
+   in sync between our three panels". MODE L (mp3_player.c) measured where
+   the DAC was at the moment its pump came back from a write - late by
+   however long the pump waited for a core after the DMA freed it a buffer
+   (the display task and the senders run above it), so a busier panel
+   measured itself late and played early. And a pump kept from the DAC for
+   the whole ring (30 ms) let the DMA play a descriptor nobody had written
+   - 5 ms of silence - and everything after it 5 ms late: nothing counted
+   that, and the servo took ~12 s at its 400 ppm to win it back.
+   The DMA's end-of-descriptor interrupt now counts the descriptors it has
+   finished and stamps the newest on esp_timer, and the driver's queue
+   overflowing (i2s_common.c: it drops the oldest free buffer - the one the
+   DMA is starting, unwritten, cleared by auto_clear) counts a dry one.
+   MODE L measures at those instants and makes a dry descriptor up at once.
+   In flash, as the driver's own ISR is (CONFIG_I2S_ISR_IRAM_SAFE off): no
+   internal RAM spent. */
+static portMUX_TYPE s_dac_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t s_dac_eof, s_dac_dry;
+static volatile int64_t s_dac_eof_us;
+static bool dac_sent(i2s_chan_handle_t h, i2s_event_data_t *e, void *u)
+{
+    (void)h; (void)e; (void)u;
+    int64_t t = esp_timer_get_time();
+    portENTER_CRITICAL_ISR(&s_dac_mux);
+    s_dac_eof_us = t;
+    s_dac_eof++;
+    portEXIT_CRITICAL_ISR(&s_dac_mux);
+    return false;
+}
+static bool dac_dry(i2s_chan_handle_t h, i2s_event_data_t *e, void *u)
+{
+    (void)h; (void)e; (void)u;
+    portENTER_CRITICAL_ISR(&s_dac_mux);
+    s_dac_dry++;
+    portEXIT_CRITICAL_ISR(&s_dac_mux);
+    return false;
+}
+void whm_audio_dac_clock(whm_dac_clock_t *c)
+{
+    portENTER_CRITICAL(&s_dac_mux);
+    c->eof = s_dac_eof;
+    c->dry = s_dac_dry;
+    c->eof_us = s_dac_eof_us;
+    portEXIT_CRITICAL(&s_dac_mux);
+}
 static i2s_chan_handle_t s_rx = NULL;
 static const audio_codec_data_if_t *s_i2s_data = NULL;
 static esp_codec_dev_handle_t s_spk = NULL;
@@ -73,6 +121,12 @@ static esp_err_t i2s_up(void)
         },
     };
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std_cfg), TAG, "tx init");
+    /* (rc6) before the first enable: the driver takes callbacks only then
+       (they stay registered across esp_codec_dev's disable/enable) */
+    const i2s_event_callbacks_t dac_cbs = { .on_sent = dac_sent,
+                                            .on_send_q_ovf = dac_dry };
+    ESP_RETURN_ON_ERROR(i2s_channel_register_event_callback(s_tx, &dac_cbs, NULL),
+                        TAG, "tx callbacks");
     ESP_RETURN_ON_ERROR(i2s_channel_enable(s_tx), TAG, "tx en");
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_rx, &std_cfg), TAG, "rx init");
     ESP_RETURN_ON_ERROR(i2s_channel_enable(s_rx), TAG, "rx en");

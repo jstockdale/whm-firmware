@@ -105,6 +105,7 @@ void      whm_sync_t15_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
 int       whm_sync_live_audio_put(uint32_t sid, int64_t idx, int64_t due,
                                   uint16_t skip, const uint8_t *b, int len,
                                   int npk);
+int       whm_sync_txbench(int n);          /* (rc6) 'media txbench' */
 void      whm_sync_t20_stats(uint32_t *rx, uint32_t *door, uint32_t *tx,
                              uint32_t *txfail, uint32_t *qdrop);
 

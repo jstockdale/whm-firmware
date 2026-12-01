@@ -1,6 +1,6 @@
 # WHM roadmap
 
-Status: 0.76.0-rc5 on the fire-0760 branch - 0.75.0-rc1 (on
+Status: 0.76.0-rc6 on the fire-0760 branch - 0.75.0-rc1 (on
 walker-0742-wip; main holds 0.74.1) and the fire. rc2: the fire drawn
 cheaper to the same pixels and 10 ms ahead, `fire time`; the live lane's
 panic on the first casts fixed (it is in 0.75.0-rc1 too, since 0.74.1);
@@ -12,7 +12,10 @@ panel's speaker in step with the frames, and in the browser (Opus,
 type 20); the replies without Nagle's stall (rc3's 6 fps); the page's
 cast in a worker; SSH back (the decoder's tables in PSRAM). rc5: a film
 whose sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD) plays
-with its sound through whmcast --serve, which converts it. 0.75.0 is 0.74.2's
+with its sound through whmcast --serve, which converts it. rc6: the
+panels' sound in lockstep (measured at the DAC's own instant, a dry
+descriptor made up at once), the fan-out measured (`media txbench`), the
+sound in full datagrams. 0.75.0 is 0.74.2's
 rc1-rc13 and the work after the rc13 bench (the owner, 2026-11-29: "Lets
 cut 0.75.0 on this next release cycle"); it is cut once 0.75.0-rc1
 benches clean. 0.76.0 is the fire (below); it waits on that bench too.
@@ -99,7 +102,18 @@ the walker; OTA, SSH, reboots).
   decode it, and sent the panels silence. 0.76.0-rc5: whmcast --serve
   converts such sound as the film plays (ffmpeg; the page lends it the
   file), and the page says when a browser decodes no sound from a file.
-  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11, 12).
+  rc5 on the bench: it works; the three panels' sound slightly out of
+  step, and 8-10 fps. 0.76.0-rc6: MODE L measured where the DAC was on
+  waking (a busy panel played early: 1.4-1.6 ms on the harness) and let a
+  starved pump's dry descriptors leave a panel 5 ms late for seconds -
+  now measured at the DMA's own end-of-descriptor instants and every dry
+  descriptor made up at once; the pump at 10 on either core; `media
+  sound` (one line, `fleet media sound`), `media trim`; `media txbench`
+  measures the fan-out's ~6 ms a datagram on the panels; the sound in
+  two full datagrams a POST. Next (rc7, the owner's choice): the direct
+  lane - whmcast sends every panel its frames and sound itself, the
+  ingest only the clock.
+  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11, 12, 13).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's
   certificate from it, `https://one.local/live` - a secure context, so

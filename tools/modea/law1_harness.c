@@ -159,6 +159,12 @@ static int H_decode(mp3dec_t *dec, const uint8_t *mp3, int n,
 
 #define printf hprintf
 #include "engine_extract.inc"
+
+/* (0.76.0-rc6) MODE L's hooks in the engine: MODE L is not built here (the
+   live harness tests it) - the engine's Mode A/B paths never reach them */
+static void dk_wrote(int k) { (void)k; }
+static void la_measure(void) {}
+static void la_dry_check(void) {}
 static int16_t *s_pcm;
 static int16_t *s_pcm2;
 static void bf_preempt(void) {}            /* Mode B: not in this harness */

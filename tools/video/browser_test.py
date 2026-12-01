@@ -149,6 +149,23 @@ def build_dec():
     return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
 
 
+def full_pack(snd):
+    """(rc6) every bundle but the last fills the panel's two datagrams: its
+    packets (u16 length each) pack, whole, into at most two of 1400 B
+    (sync.c's WHM_LIVE_FRAG_PAY, packed as whole packets as the panel does)
+    and the next bundle's first would not have fit too - or it holds 10"""
+    def dgrams(pks):
+        d, o = 1, 0
+        for p in pks:
+            ln = 2 + len(p)
+            if o + ln > 1400 and o > 0:
+                d, o = d + 1, 0
+            o += ln
+        return d
+    return all(dgrams(x[5]) <= 2 and (len(x[5]) == 10 or dgrams(list(x[5]) + [snd[i + 1][5][0]]) > 2)
+               for i, x in enumerate(snd[:-1]))
+
+
 def tone(pcm):
     """(the strongest of 220/440/880/1000 Hz by Goertzel, the RMS) of s16 stereo"""
     import array
@@ -510,9 +527,13 @@ try:
               "pts %s..%s, sound's %s..%s ms; here: %s" % (
                   len(snd), sum(x[3] for x in snd), [hex(i) for i in sids], skips, jit,
                   fpts[:1], fpts[-1:], snd[0][2] // 1000 if snd else "-", snd[-1][2] // 1000 if snd else "-", sn_))
-        check(len(snd) >= 25 and len(sids) == 1 and cont and skips == {312} and fp.stats()["sound_bad"] == 0,
-              "(rc4) the file's sound reaches the panel: %d bundles of 20 ms Opus packets, one stream, every "
-              "sample counted, the encoder's pre-skip (312) said" % len(snd))
+        npk = sum(x[3] for x in snd)
+        check(npk >= 125 and len(sids) == 1 and cont and skips == {312} and fp.stats()["sound_bad"] == 0,
+              "(rc4) the file's sound reaches the panel: %d packets of 20 ms Opus in %d bundles, one stream, "
+              "every sample counted, the encoder's pre-skip (312) said" % (npk, len(snd)))
+        check(len(snd) > 2 and full_pack(snd),
+              "(rc6) every bundle fills the panel's two datagrams (1400 B of packets each) - the next packet "
+              "would not have fit - or holds 10: %.1f packets a bundle" % (npk / max(1, len(snd))))
         check(snd and fpts and jit <= 25 and abs(snd[-1][2] / 1000.0 - fpts[-1]) < 600,
               "(rc4) its pts run on the frames' clock: each bundle 20 ms a packet after the last (within "
               "%.1f ms), the newest within 0.6 s of the newest frame's" % jit)
@@ -603,9 +624,9 @@ try:
                 want = tone(subprocess.run(["ffmpeg", "-v", "error", "-i", film, "-af",       # downmixed in float,
                                             "aformat=sample_fmts=flt:channel_layouts=stereo",   # as a browser does
                                             "-f", "s16le", "-ar", "48000", "-"], capture_output=True).stdout)[1]
-            check(len(snd) >= 25 and fq == 440 and abs(rms - want) < 0.15 * want,
-                  "(rc5) ...and the panel gets the film's own sound: %d bundles, %d Hz, RMS %.0f (the film's %.0f, "
-                  "downmixed as a browser does)" % (len(snd), fq, rms, want))
+            check(sum(x[3] for x in snd) >= 125 and fq == 440 and abs(rms - want) < 0.15 * want,
+                  "(rc5) ...and the panel gets the film's own sound: %d packets, %d Hz, RMS %.0f (the film's %.0f, "
+                  "downmixed as a browser does)" % (sum(x[3] for x in snd), fq, rms, want))
             check(3.0 <= ct <= 5.5 and "&t=6.000" in sk[0] and 6.0 <= sk[1] <= 8.5 and sk[2].endswith("/ 0:12"),
                   "(rc5) ...its clock is the film's: %.1f s after 4 s; a seek to half restarts the remux at 6 s "
                   "(%.1f s 1.5 s later, %r)" % (ct, sk[1], sk[2]))

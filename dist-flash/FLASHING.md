@@ -108,6 +108,19 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc5 (0.76.0-rc6): the three panels' sound in lockstep. Each
+panel measures where its speaker is at the sound hardware's own instant
+(it measured when its task got round to it, so a busy panel played a
+little early), and when the sound task was kept from the speaker long
+enough to leave a gap, the panel catches up at once instead of playing
+5 ms late for seconds. New: `media sound` (one line; `fleet media sound`
+on One shows all three), `media trim <ms>` (a panel's sound later or
+earlier for where it stands - sound takes 2.9 ms a metre; kept; 0 unless
+set) and `media txbench` (measures the fan-out, the cast stopped). The
+page and `whmcast.py` send the sound in fewer, fuller datagrams (use
+rc6's whmcast from the source tarball). Flash every panel. No setting
+changes.
+
 From 0.76.0-rc4 (0.76.0-rc5): a film whose sound the browser cannot
 decode - DTS, AC-3, E-AC-3 or TrueHD, common in films; Chrome on Linux
 decodes none of them and played the picture alone - now plays with its

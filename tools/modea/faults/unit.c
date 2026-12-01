@@ -87,6 +87,12 @@ static esp_err_t whm_sync_play_send(uint8_t f, int64_t a, int64_t b,
 #define printf hprintf
 #include "engine_extract.inc"
 #include "beacon_extract.inc"
+
+/* (0.76.0-rc6) MODE L's hooks in the engine: MODE L is not built here (the
+   live harness tests it) - the engine's Mode A/B paths never reach them */
+static void dk_wrote(int k) { (void)k; }
+static void la_measure(void) {}
+static void la_dry_check(void) {}
 #undef printf
 
 void U(init)(bool master, int64_t epoch, int64_t start_us, int hz)

@@ -413,6 +413,14 @@ esp_err_t i2s_channel_reconfig_std_slot(i2s_chan_handle_t h, const i2s_std_slot_
     (void)h; (void)cfg;
     return ESP_OK;
 }
+esp_err_t i2s_channel_register_event_callback(i2s_chan_handle_t h, const i2s_event_callbacks_t *cbs,
+                                              void *user)
+{
+    (void)user;                       /* (rc6) kept, never called: vf_drv.h */
+    if (!h || !cbs) return ESP_ERR_INVALID_ARG;
+    if (h->enabled) return ESP_ERR_INVALID_STATE;   /* as IDF: only while disabled */
+    return ESP_OK;
+}
 esp_err_t i2s_channel_enable(i2s_chan_handle_t h) { h->enabled = true; return ESP_OK; }
 esp_err_t i2s_channel_disable(i2s_chan_handle_t h) { h->enabled = false; return ESP_OK; }
 

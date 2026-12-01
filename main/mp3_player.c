@@ -216,6 +216,12 @@ static struct {                      /* the engine: writer task only */
 static int64_t (*s_due_fn)(int64_t now);   /* Mode B: marker-derived */
 static int64_t bf_due(int64_t now);        /* Mode B, defined below */
 static void eng_reset(eng_mode_t m);       /* engine v4, below */
+/* (0.76.0-rc6) MODE L's DAC count and measurement, which the engine calls
+   (defined with MODE L; tools/modea's engine harnesses, built without it,
+   give the engine no-ops) */
+static void dk_wrote(int k);
+static void la_measure(void);
+static void la_dry_check(void);
 static volatile int32_t s_err_us;          /* smoothed follower error */
 static volatile uint32_t s_steps_pub;
 static volatile bool s_locked;             /* follower: this show's beacon */
@@ -774,6 +780,22 @@ void whm_mp3_dj_stop(void)
                                        settle window) */
 #define LA_PLC_MAX      5           /* concealed packets in a row, then
                                        silence (100 ms) */
+/* (0.76.0-rc6) THE PUMP'S PLACE. rc4-rc5 ran it at 7 - under the display
+   task (11, core 1: a cast frame's JPEG decode is 7-15 ms), the live
+   sender (10, core 0) and the receiver (8, core 0) - so a panel whose two
+   cores were both busy could keep it from the DAC for the whole ring (30
+   ms): the DAC played a descriptor of silence and the panel ran 5 ms late
+   from then on. Now 10, either core: above the receiver, level with the
+   live sender (the two share core 0 a tick at a time - the pump never
+   waits a whole frame's fan-out), below the display (the owner's floor,
+   bringup_main.c: render above every app task) - and when core 1 is idle
+   between frames it runs there, taking nothing from the fan-out. It needs
+   ~3-5 ms of a core a 20 ms packet and gives the core back at every write
+   (the DAC paces it); a wait no longer moves its measurement (the DAC's own
+   instant, below), and a dry descriptor is made up at once. */
+#define LA_PUMP_PRIO    10
+#define LA_PUMP_CORE    tskNO_AFFINITY
+#define LA_TRIM_MAX_US  50000       /* 'media trim': +-50 ms (17 m of air) */
 
 typedef struct {
     int64_t  idx, due;              /* idx -1: empty */
@@ -810,6 +832,11 @@ EXT_RAM_BSS_ATTR static struct {   /* PSRAM: internal RAM is the SSH's */
 } s_la;
 static portMUX_TYPE s_la_mux = portMUX_INITIALIZER_UNLOCKED;
 
+/* (0.76.0-rc6) THIS PANEL'S TRIM ('media trim', NVS la_trim_us): its sound
+   later (+) or earlier (-) than the lane's line, for where it stands - a
+   listener hears a panel 1 m further away 2.9 ms later. 0 unless set. */
+static volatile int32_t s_la_trim_us;
+
 static int64_t la_due(int64_t now)
 {
     int64_t rt, ri;
@@ -817,7 +844,146 @@ static int64_t la_due(int64_t now)
     rt = s_la.ref_tsf;
     ri = s_la.ref_idx;
     portEXIT_CRITICAL(&s_la_mux);
-    return ri + (now - rt) * WHM_LA_RATE / 1000000LL;
+    return ri + (now - rt - s_la_trim_us) * WHM_LA_RATE / 1000000LL;
+}
+
+/* (0.76.0-rc6) WHERE THE DAC IS, AT ITS OWN INSTANT (audio_test.c's counts;
+   the pump's alone). The I2S driver keeps a queue of the ring's free
+   buffers: the DMA's end of a descriptor frees one (and, when the queue is
+   already full, drops the oldest - the one it is starting, unwritten: dry),
+   and every whole descriptor the stager writes takes one. So the free
+   buffers now are F0 + (ends) - (written) - (dry), counted from the
+   stream's start; F0 (what the queue held then - the driver does not clear
+   it across a disable) is learned as the least value that keeps F >= 0,
+   exact from the first write that waited (the opening silence's). At the
+   newest end the DMA started the oldest of the (ring - F) buffers still
+   to play, so the sample at the DAC then is content - staged - (ring - F)
+   descriptors - known at that instant, however late the pump woke. */
+static struct {
+    bool     on;                    /* counting, for this stream */
+    uint32_t e0, d0;                /* the ends and dry at the start */
+    uint32_t dry_seen;              /* dry made up so far */
+    int64_t  w;                     /* descriptors written since */
+    int64_t  f0;                    /* F0, a lower bound until it waits */
+    int      free;                  /* F after the newest write (-1: not
+                                       known - the counts disagree) */
+    int64_t  eof_us;                /* esp_timer at the newest end */
+    uint32_t dry_now;               /* the dry count then */
+    int32_t  wake_ema;              /* how long after it the pump measured */
+} s_dk;
+
+static void dk_begin(void)
+{
+    whm_dac_clock_t c;
+    whm_audio_dac_clock(&c);
+    memset(&s_dk, 0, sizeof(s_dk));
+    s_dk.e0 = c.eof;
+    s_dk.d0 = c.dry;
+    s_dk.dry_seen = c.dry;
+    s_dk.on = true;
+}
+
+/* the stager wrote k whole descriptors (eng_emit, the pump's task) */
+static void dk_wrote(int k)
+{
+    if (k < 0) s_dk.on = false;          /* the stager wrote what is not whole */
+    if (!s_dk.on) return;
+    whm_dac_clock_t c;
+    whm_audio_dac_clock(&c);
+    s_dk.w += k;
+    int64_t used = s_dk.w + (int64_t)(uint32_t)(c.dry - s_dk.d0) -
+                   (int64_t)(uint32_t)(c.eof - s_dk.e0);
+    if (used > s_dk.f0) s_dk.f0 = used;  /* F >= 0: F0 at least this */
+    int64_t f = s_dk.f0 - used;
+    s_dk.free = f >= 0 && f < (int64_t)whm_audio_ring_descs() ? (int)f : -1;
+    if (esp_timer_get_time() - c.eof_us > 100000)
+        s_dk.free = -1;                  /* no end for 100 ms: the DMA is not
+                                            running - its instant means nothing */
+    s_dk.eof_us = c.eof_us;
+    s_dk.dry_now = c.dry;
+}
+
+/* the TSF at a recent esp_timer instant (the two clocks drift apart by
+   ppm: nanoseconds over the milliseconds between) */
+static int64_t la_tsf_at(int64_t et)
+{
+    int64_t a = esp_timer_get_time();
+    int64_t tsf = whm_wifi_tsf_now();
+    int64_t b = esp_timer_get_time();
+    if (tsf <= 0) return 0;
+    return tsf - ((a + b) / 2 - et);
+}
+
+static void eng_follow_measure(int64_t t);   /* ENGINE v4, below */
+static uint16_t s_dk_skip;                   /* the pump's stream's pre-skip */
+
+/* MODE L's measurement, after a write (eng_write): at the newest end of a
+   descriptor, with the buffers still to play then - not on waking. The
+   write's own counts (dk_wrote): consistent with each other, whatever the
+   DMA has done since. */
+static void la_measure(void)
+{
+    if (s_dk.on && s_dk.dry_now != s_dk.dry_seen)
+        return;                          /* a slip to make up first */
+    int64_t t = 0;
+    if (s_dk.on && s_dk.free >= 0) t = la_tsf_at(s_dk.eof_us);
+    if (t > 0) {
+        if (s_dk.free == 0) {            /* rc4-rc5 measured here, on waking */
+            int64_t w = esp_timer_get_time() - s_dk.eof_us;
+            uint32_t wu = w < 0 ? 0 : w > 1000000 ? 1000000u : (uint32_t)w;
+            s_dk.wake_ema += ((int32_t)wu - s_dk.wake_ema) / 16;
+            s_la.st.wake_us = (uint32_t)s_dk.wake_ema;
+            if (wu > s_la.st.wake_us_max) s_la.st.wake_us_max = wu;
+        }
+        s_e.ref_off = (int64_t)(whm_audio_ring_descs() - (uint32_t)s_dk.free) *
+                      whm_audio_dma_frames() + s_dk_skip;
+        s_la.st.meas++;
+    } else {                             /* not known: rc5's way, on waking */
+        t = whm_wifi_tsf_now();
+        s_e.ref_off = (int64_t)whm_audio_ring_frames() + s_dk_skip;
+        s_la.st.meas_old++;
+    }
+    eng_follow_measure(t);
+}
+
+/* a descriptor the DAC played unwritten: the stream runs one descriptor
+   late from then on - made up at once, physically (law 2: that many
+   samples dropped - the stager's late leftover first, then the source's),
+   and the error's average restarted from measurements taken once the
+   make-up has reached the DAC (a ring and a descriptor on) */
+static void la_dry_check(void)
+{
+    if (!s_dk.on) return;
+    whm_dac_clock_t c;
+    whm_audio_dac_clock(&c);
+    uint32_t k = c.dry - s_dk.dry_seen;
+    if (!k) return;
+    s_dk.dry_seen = c.dry;
+    s_la.st.dry += k;
+    int64_t need = (int64_t)k * whm_audio_dma_frames();
+    /* the stager's leftover first: written before the gap, it is the
+       oldest, and now late by it (the live harness found it - a few ms
+       played 20-40 ms late after a long gap) */
+    if (s_stage && s_stage_n > 0) {
+        int ds = (int64_t)s_stage_n < need ? s_stage_n : (int)need;
+        s_stage_n -= ds;
+        memmove(s_stage, s_stage + 2 * ds, (size_t)s_stage_n * 2 * sizeof(int16_t));
+        need -= ds;
+    }
+    s_e.drop += need;
+    s_e.ema_ok = false;
+    s_e.over_n = 0;
+    int64_t now = whm_wifi_tsf_now();
+    s_e.servo_at = now + (int64_t)(whm_audio_ring_frames() +
+                                   whm_audio_dma_frames()) * 1000000LL / s_hz;
+    static int64_t said;
+    if (!said || now - said > 10000000LL) {
+        said = now;
+        whm_ltsf("live sound: the DAC played %lu descriptor%s nobody had written "
+                 "(the pump was kept from it for the ring) - made up at once "
+                 "(%lu in all)\n", (unsigned long)k, k == 1 ? "" : "s",
+                 (unsigned long)s_la.st.dry);
+    }
 }
 
 /* the player task: the speaker back before it opens anything (Mode B's
@@ -937,8 +1103,9 @@ void whm_la_rx(const char *from, uint32_t sid, int64_t idx, int64_t due,
     s_la.pump_live = true;
     /* a PSRAM stack: decode, the engine, I2S - no flash operation
        (tools/gates/psram_stack_check.py) */
-    if (xTaskCreateWithCaps(la_pump_task, "la_pump", LA_PUMP_STACK, NULL, 7,
-                            NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(la_pump_task, "la_pump", LA_PUMP_STACK,
+                                        NULL, LA_PUMP_PRIO, NULL, LA_PUMP_CORE,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
         s_la.pump_live = false;
         s_la.on = false;
         s_la.state = 0;
@@ -970,12 +1137,14 @@ static void la_diag(int64_t t, int64_t next)
     if (!s_ma_diag || t - last < LA_DIAG_US) return;
     last = t;
     whm_ltsf("[L] %s err=%+.2fms ppm=%+.0f steps=%u played=%lu plc=%lu "
-             "dec=%.1fms (worst %.1f) lead=%dms at=%lld\n", s_la.from,
+             "dec=%.1fms (worst %.1f) lead=%dms dry=%lu woke=%.2fms (worst "
+             "%.2f) at=%lld\n", s_la.from,
              (double)(s_e.ema_us / 1000.0f), (double)s_rs_ppm,
              (unsigned)s_e.steps, (unsigned long)s_la.st.pkts_played,
              (unsigned long)s_la.st.pkts_plc, s_la.st.dec_us / 1000.0,
              s_la.st.dec_us_max / 1000.0, (int)s_la.st.lead_ms,
-             (long long)next);
+             (unsigned long)s_la.st.dry, s_la.st.wake_us / 1000.0,
+             s_la.st.wake_us_max / 1000.0, (long long)next);
 }
 
 /* no packet for LA_END_US: the cast has ended (or this panel left it) */
@@ -1041,6 +1210,7 @@ static void la_pump_task(void *arg)
         s_e.ref_off = ring + skip;        /* absolute: see the head note */
         s_e.ref_set = true;
         s_due_fn = la_due;
+        s_dk_skip = skip;
         /* THE FIRST SAMPLE ON ITS DUE, to the sample. A ring and a
            descriptor of silence first: whole descriptors, so the last write
            waits for the DAC - at its return the ring is exactly full and
@@ -1051,16 +1221,27 @@ static void la_pump_task(void *arg)
            (tools/modea/live_harness.c: a start timed from the clock alone
            landed 0-5 ms late - the DMA's phase - and the servo took ~20 s
            to take it out.) */
+        /* (rc6) and its instant is the DAC's: the newest end of a
+           descriptor (audio_test.c), with the buffers still to play then -
+           the whole ring, unless the pump woke late - not the moment the
+           pump came back; and the panel's trim ('media trim') */
+        dk_begin();
         eng_emit(NULL, (int)(ring + whm_audio_dma_frames()));
-        int64_t t1 = whm_wifi_tsf_now();
-        int64_t owe = ((due0 - t1) * WHM_LA_RATE + 500000) / 1000000LL -
-                      skip - ring;
+        s_dk.dry_seen = s_dk.dry_now;     /* the queue the driver kept from
+                                             before - not this stream's */
+        int64_t t1 = la_tsf_at(s_dk.eof_us);
+        int64_t q = ring;
+        if (t1 <= 0 || s_dk.free < 0) t1 = whm_wifi_tsf_now();   /* rc5's */
+        else q = ring - (int64_t)s_dk.free * whm_audio_dma_frames();
+        int64_t owe = ((due0 + s_la_trim_us - t1) * WHM_LA_RATE + 500000) /
+                      1000000LL - skip - q;
         if (owe > 0) eng_emit(NULL, (int)owe);    /* staged: no gap after */
         else s_e.drop = -owe;                     /* late: law 2, physically */
         s_e.servo_at = t1 + MA_SERVO_AT_US;
         const int64_t settle_at = t1 + LA_SETTLE_US;
         s_la.st.err_us = 0;
         s_la.st.err_worst_us = 0;
+        s_la.st.wake_us_max = 0;          /* (rc6) this stream's, as the worst */
         s_la.state = 2;
         int plc_run = 0, trail = 0;       /* trail: concealed since the last
                                              real packet - at the stream's
@@ -1138,6 +1319,7 @@ static void la_pump_task(void *arg)
     }
     s_eng_mode = ENG_OFF;
     s_due_fn = NULL;
+    s_dk.on = false;
     if (open) {
         whm_audio_spk_close();
         whm_ltsf("live sound: %s's cast ended\n", s_la.from);
@@ -1163,11 +1345,17 @@ void whm_la_init(void)
     s_la.mx = xSemaphoreCreateMutex();
     if (!sl || !s_la.pcm || !s_la.mx)
         ESP_LOGE(TAG, "live sound: no memory (PSRAM) - the panels' sound is off");
+    uint32_t tr = 0;                      /* (rc6) 'media trim', kept */
+    if (whm_settings_get_u32("la_trim_us", &tr) == ESP_OK) {
+        int32_t v = (int32_t)tr;
+        if (v >= -LA_TRIM_MAX_US && v <= LA_TRIM_MAX_US) s_la_trim_us = v;
+    }
 }
 
 void whm_la_stats(whm_la_stats_t *o)
 {
     *o = s_la.st;
+    o->trim_us = s_la_trim_us;
     o->state = s_la.state;
     memcpy(o->from, s_la.from, sizeof(o->from));
     o->from[16] = 0;
@@ -1196,6 +1384,55 @@ void whm_la_status_print(void)
            s.dec_us_max / 1000.0, s.err_us / 1000.0, s.err_worst_us / 1000.0,
            (double)s.ppm, (unsigned long)s.steps,
            s.state != 2 && s.streams ? " (the last stream's)" : "");
+    /* (rc6) the DAC's own instants */
+    printf("       the DAC: %lu descriptors played unwritten (5 ms each, made up "
+           "at once); measured at its own instant %lu times (%lu on waking); "
+           "the pump woke %.2f ms after it (worst %.2f) - rc5's error; trim "
+           "%+.1f ms\n", (unsigned long)s.dry, (unsigned long)s.meas,
+           (unsigned long)s.meas_old, s.wake_us / 1000.0, s.wake_us_max / 1000.0,
+           s.trim_us / 1000.0);
+}
+
+/* (0.76.0-rc6) 'media sound': ONE line (a fleet line's answer is the last
+   line printed, 160 characters) - 'fleet media sound' on One shows every
+   panel's beside each other */
+void whm_la_sound_line(void)
+{
+    whm_la_stats_t s;
+    whm_la_stats(&s);
+    static const char *k_st[] = { "off", "starting", "playing", "busy" };
+    printf("sound %s%s: on time %+.2f ms (worst %.2f) %+.0f ppm %lu steps %lu dry; "
+           "decode %.1f (worst %.1f); woke %.2f (worst %.2f); trim %+.1f\n",
+           k_st[s.state & 3], s.state != 2 && s.streams ? " (last)" : "",
+           s.err_us / 1000.0, s.err_worst_us / 1000.0, (double)s.ppm,
+           (unsigned long)s.steps, (unsigned long)s.dry, s.dec_us / 1000.0,
+           s.dec_us_max / 1000.0, s.wake_us / 1000.0, s.wake_us_max / 1000.0,
+           s.trim_us / 1000.0);
+}
+
+/* (0.76.0-rc6) 'media trim [ms]': this panel's sound later (+) or earlier
+   (-) than the lane's line, kept in NVS. For where a panel stands: sound
+   takes 2.9 ms a metre, so a panel 1 m nearer the listener than the
+   furthest is trimmed +2.9 to arrive with it. */
+int whm_la_trim_cmd(int argc, char **argv)
+{
+    if (argc >= 3) {
+        char *e = NULL;
+        double ms = strtod(argv[2], &e);
+        if (!e || e == argv[2] || *e || !(ms >= -LA_TRIM_MAX_US / 1000.0) ||
+            !(ms <= LA_TRIM_MAX_US / 1000.0)) {
+            printf("usage: media trim [ms]  (-50..50; + later, - earlier; 0 none)\n");
+            return 1;
+        }
+        int32_t us = (int32_t)(ms * 1000.0 + (ms >= 0 ? 0.5 : -0.5));
+        s_la_trim_us = us;
+        if (whm_settings_set_u32("la_trim_us", (uint32_t)us) != ESP_OK)
+            printf("media: trim set, but not saved (NVS)\n");
+    }
+    printf("media: this panel's sound trim %+.1f ms (%s) - sound takes 2.9 ms a "
+           "metre\n", s_la_trim_us / 1000.0, s_la_trim_us ? "later if +, earlier "
+           "if -" : "none");
+    return 0;
 }
 
 /* ================= ENGINE v4 (the four laws: see MODE A above) ===== */
@@ -1225,6 +1462,7 @@ static int eng_emit(const int16_t *pcm, int n)
     int desc = (int)whm_audio_dma_frames();
     if (!s_stage || desc <= 0 || desc * 2 > MA_STAGE_FRAMES) {
         static int16_t z[2 * 64];         /* degraded: direct writes */
+        dk_wrote(-1);                     /* (rc6) not whole: not counted */
         if (pcm) {
             whm_audio_spk_write(pcm, (size_t)n * 2 * sizeof(int16_t));
             return n;
@@ -1253,6 +1491,7 @@ static int eng_emit(const int16_t *pcm, int n)
         int whole = s_stage_n - s_stage_n % desc;
         if (whole > 0) {
             whm_audio_spk_write(s_stage, (size_t)whole * 2 * sizeof(int16_t));
+            dk_wrote(whole / desc);       /* (rc6) MODE L's DAC count */
             s_stage_n -= whole;
             memmove(s_stage, s_stage + 2 * whole,
                     (size_t)s_stage_n * 2 * sizeof(int16_t));
@@ -1488,6 +1727,7 @@ static void eng_write(const int16_t *out, int frames)
         return;
     }
     if (s_e.fault) return;            /* the owner task ends the show */
+    if (s_eng_mode == ENG_FOLLOW_L) la_dry_check();   /* (rc6) */
     if (!s_e.armed) {                 /* hz is only known now */
         s_e.armed = true;
         s_e.base = s_ma.start_us * s_hz / 1000000LL;
@@ -1536,7 +1776,8 @@ static void eng_write(const int16_t *out, int frames)
         if (!s_rs_out) {
             int fl = eng_emit(out, frames);
             s_e.content += frames;
-            if (fl) eng_follow_measure(whm_wifi_tsf_now());
+            if (fl && s_eng_mode == ENG_FOLLOW_L) la_measure();   /* (rc6) */
+            else if (fl) eng_follow_measure(whm_wifi_tsf_now());
             return;
         }
     }
@@ -1575,7 +1816,9 @@ static void eng_write(const int16_t *out, int frames)
     int fl = oi > 0 ? eng_emit(s_rs_out, oi) : 0;
     s_e.content += frames;            /* law 1: SOURCE consumed - the
                                          thing the servo actually moves */
-    if (fl) eng_follow_measure(whm_wifi_tsf_now());   /* write-RETURN */
+    if (fl && s_eng_mode == ENG_FOLLOW_L) la_measure();   /* (rc6) the DAC's
+                                                          own instant */
+    else if (fl) eng_follow_measure(whm_wifi_tsf_now());  /* write-RETURN */
 }
 
 static int16_t *s_pcm;                 /* MINIMP3_MAX_SAMPLES_PER_FRAME bytes, PSRAM */

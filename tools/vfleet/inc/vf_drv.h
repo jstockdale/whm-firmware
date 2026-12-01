@@ -257,6 +257,18 @@ esp_err_t i2s_channel_enable(i2s_chan_handle_t h);
 esp_err_t i2s_channel_disable(i2s_chan_handle_t h);
 esp_err_t i2s_channel_write(i2s_chan_handle_t h, const void *src, size_t n, size_t *done, uint32_t ms);
 esp_err_t i2s_channel_read(i2s_chan_handle_t h, void *dst, size_t n, size_t *done, uint32_t ms);
+/* (0.76.0-rc6) the channel's interrupt callbacks (audio_test.c counts the
+   DMA's ends of descriptors with them). The virtual speaker has no DMA ring
+   and no interrupt: they are kept and never called - so MODE L, with no end
+   ever counted, measures there as rc5 did (its fallback, on waking: exact
+   on this speaker, whose write returns on the ring's line) */
+typedef struct { void *data; void *dma_buf; size_t size; } i2s_event_data_t;
+typedef bool (*i2s_isr_callback_t)(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx);
+typedef struct {
+    i2s_isr_callback_t on_recv, on_recv_q_ovf, on_sent, on_send_q_ovf;
+} i2s_event_callbacks_t;
+esp_err_t i2s_channel_register_event_callback(i2s_chan_handle_t h, const i2s_event_callbacks_t *cbs,
+                                              void *user);
 
 /* ---- esp_codec_dev.h / esp_codec_dev_defaults.h (espressif/esp_codec_dev's API) */
 #define ESP_CODEC_DEV_OK 0

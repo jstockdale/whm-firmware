@@ -1248,6 +1248,22 @@ int whm_media_cmd(int argc, char **argv)
         return 0;
     }
     if (!strcmp(v, "status")) { status_print(); return 0; }
+    /* (0.76.0-rc6) the sound in one line ('fleet media sound': every
+       panel's together), this panel's trim, and the transport bench */
+    if (!strcmp(v, "sound")) { whm_la_sound_line(); return 0; }
+    if (!strcmp(v, "trim")) return whm_la_trim_cmd(argc, argv);
+    if (!strcmp(v, "txbench")) {
+        int64_t up = esp_timer_get_time(), last;
+        LOCK();
+        last = s_in.last_up;
+        UNLOCK();
+        if (last && up - last < 3000000LL) {
+            printf("txbench: a cast is coming in - stop it first (the bench "
+                   "would measure it, and slow it)\n");
+            return 1;
+        }
+        return whm_sync_txbench(argc >= 3 ? atoi(argv[2]) : 40);
+    }
     if (!strcmp(v, "dither")) {           /* (rc3) video's colour */
         if (argc >= 3 && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
             s_dither = !strcmp(argv[2], "on");
@@ -1301,7 +1317,7 @@ int whm_media_cmd(int argc, char **argv)
                "tools/whmcast.py --upload fetch it over ssh\n");
         return 0;
     }
-    printf("usage: media list|status|play <f.whm> [loop|once]|stop|live|"
-           "dither [on|off]\n");
+    printf("usage: media list|status|sound|play <f.whm> [loop|once]|stop|live|"
+           "dither [on|off]|trim [ms]|txbench [n]\n");
     return 1;
 }

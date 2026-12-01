@@ -185,10 +185,13 @@ def ogg_opus(path, kbps):
 
 
 class Sound(threading.Thread):
-    """(0.76.0-rc4) the file's sound beside the frames: bundles of five 20 ms
+    """(0.76.0-rc4) the file's sound beside the frames: bundles of 20 ms
     packets, each POSTed when its last sample is due on the cast's clock (as
     the page sends them), pts on the frames' clock - packet j at j * 20 ms -
-    on a connection of its own."""
+    on a connection of its own. (rc6) As many packets as fill the panel's
+    two datagrams (1400 B of packets each, whole packets - sync.c's
+    WHM_LIVE_FRAG_PAY), at most 10: every datagram costs the ingest's
+    fan-out the same whatever its size."""
 
     def __init__(self, host, tok, path, kbps, t0):
         super().__init__(daemon=True)
@@ -207,12 +210,22 @@ class Sound(threading.Thread):
             self.last = "the file has no sound (or this ffmpeg has no libopus)"
             return
         j = 0
+        pend = None
         while not self.stop_.is_set():
-            pk = []
-            for x in self.src:
-                pk.append(x)
-                if len(pk) == 5:
+            pk, d, o = [], 1, 0
+            while len(pk) < 10:
+                x = pend if pend is not None else next(self.src, None)
+                pend = None
+                if x is None:
                     break
+                ln = 2 + len(x)
+                if o + ln > 1400 and o > 0:
+                    if d == 2:
+                        pend = x                       # the next bundle's first
+                        break
+                    d, o = d + 1, 0
+                o += ln
+                pk.append(x)
             if not pk:
                 return
             at = self.t0 + (j + len(pk)) * 0.020         # its last sample's time

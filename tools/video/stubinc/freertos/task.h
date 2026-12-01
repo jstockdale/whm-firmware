@@ -1,6 +1,7 @@
 #pragma once
 #include "FreeRTOS.h"
 typedef void *TaskHandle_t;
+#define tskNO_AFFINITY ((BaseType_t)0x7FFFFFFF)   /* (rc6) the transport bench's helper */
 typedef void (*TaskFunction_t)(void *);
 void vTaskDelay(TickType_t t);
 void vTaskDelete(TaskHandle_t t);

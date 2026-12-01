@@ -1,9 +1,9 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc5)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc6)
 
 What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
 `main/whm_color.c`, the type-15 and type-20 code in `main/sync.c`,
 `main/http_svc.c` and (rc4, the sound) `main/whm_la_pkt.c` and MODE L in
-`main/mp3_player.c` do in 0.76.0-rc5 (and `tools/whmcast.py --serve`'s
+`main/mp3_player.c` do in 0.76.0-rc6 (and `tools/whmcast.py --serve`'s
 conversion of sound a browser cannot decode, rc5), and what the host harnesses
 (`tools/video/`, `tools/modea/live_harness.c`, `tools/audio/`) check. Where
 something has only been checked on the host, it says so.
@@ -331,6 +331,7 @@ live table with it before the first dithered frame, and if they differ
     sound: playing, One's cast (stream 5f3a09c1); 1 streams, 0 re-arms
            packets: 3010 in, 2996 played, 2 concealed, 0 late, 0 twice, 0 refused; the newest due +296 ms ahead
            decode 2.1 ms a packet (worst 3.9) of its 20; on time +0.02 ms (worst 0.61), +31 ppm, 0 steps
+           the DAC: 0 descriptors played unwritten (5 ms each, made up at once); measured at its own instant 2990 times (0 on waking); the pump woke 0.41 ms after it (worst 6.20) - rc5's error; trim +0.0 ms
 
 (The numbers here are illustrative.) `frames:` is every panel's own: the
 frames it drew by coding, the last one's size, its decode and dither
@@ -369,6 +370,18 @@ markers' noise in it: on the host model the worst read 0.5–1.3 ms where
 the true error stayed under 1 ms. After a stream they stay at its last
 values ("(the last stream's)"). While the sound plays, an `[L]` line in the log prints the same
 every 5 s (`mp3 diag off` silences it with Mode A's `[A]`).
+
+(rc6) `the DAC:` the descriptors the DAC played that the pump had not
+written in time (5 ms of silence each, every one made up at once – see
+"In lockstep"); how many measurements were taken at the DAC's own instant
+and how many on waking instead (the DAC's counts not known); how long
+after the DAC's instant the pump woke to measure, smoothed and the worst
+this stream (rc5 measured on waking: that is what it was off by); the
+panel's trim. `media sound` prints the sound in one line, for `fleet
+media sound`:
+
+    [Two] media sound -> sound playing: on time +0.01 ms (worst 0.38) +12 ppm 0 steps 0 dry; decode 2.9 (worst 6.1); woke 0.40 (worst 3.10); trim +0.0
+
 
 ### Type-15 on the wire (layout 4)
 
@@ -465,7 +478,9 @@ frames:
 
 - **The packets**: Opus (RFC 6716), 48 kHz stereo, each exactly 20 ms
   (960 samples) and 1..1275 B; 1..10 a POST (the page and whmcast send
-  five: 100 ms). Every packet's framing is checked as libopus parses it
+  as many as fill the ingest's two datagrams of 1400 B, whole packets,
+  at most 10 – eight at 128 kbps, 160 ms; rc4–rc5 sent five, which made
+  a full datagram and one with a single packet). Every packet's framing is checked as libopus parses it
   (`main/whm_la_pkt.c`; `tools/audio/opus_test.c` holds the two to the
   same verdict and length on a million random packets).
 - `sid`: the sender's stream, a random 32-bit number each start. `s`:
@@ -522,7 +537,8 @@ frames without the sound.
 **Playing it** (every panel, the ingest too: MODE L in
 `main/mp3_player.c`). A panel keeps 64 packet slots (1.28 s, PSRAM);
 the newest bundle is the **marker** – its first sample's index and due.
-A pump task (PSRAM stack, priority 7) decodes each packet with libopus
+A pump task (PSRAM stack; rc6: priority 10, either core – see "In
+lockstep" below) decodes each packet with libopus
 1.5.2 (fixed point, `components/opus`) and writes it through the music
 player's sync engine (ENGINE v4: the laws that hold a Mode A show
 together, docs/MP3.md). The error is absolute – the sample the DAC is
@@ -562,6 +578,66 @@ instant are the ones the sender captured with it (a frame on the first
   clock 130–150 ppm off; ~2.4 ms under ±4 ms of noise on the markers;
   at most 0.5 ms with 2% of the packets lost.
 
+**In lockstep (0.76.0-rc6).** The owner, on rc5: "the audio is not in
+sync between our three panels it is slightly out of sync". How the
+panels agree: every panel's clock is the Wi-Fi TSF (the access point's
+beacon timer, which every station on it keeps to within microseconds);
+the ingest stamps each bundle's due on the lane's line; and each panel
+plays sample n at due(n) by its own measurement – there is no leader to
+follow, so the panels agree as well as each one measures itself. Two
+things in that measurement were wrong in rc4–rc5, and both depend on how
+busy a panel is – which is why the panels drifted apart:
+- **Measured on waking.** The pump measured where the DAC was at the
+  moment it came back from a write, taking the DMA ring as exactly full
+  then. A write returns when the DMA frees a buffer, but the pump runs
+  only when a core is free of everything above it – the display task's
+  JPEG decode (7–15 ms a frame, priority 11), the live sender (10), the
+  receiver (8). Measured late, the panel judged itself late and played
+  early: on the live harness, a pump woken up to 12 ms late after 15% of
+  its writes played 1.35–1.63 ms early; up to 4 ms after 5%, 0.12 ms.
+  One, the ingest, is the busiest panel. Now the I2S DMA's end-of-
+  descriptor interrupt (`main/audio_test.c`) counts the descriptors it
+  finishes and stamps the newest (esp_timer), and the pump counts the
+  driver's free buffers (ends − whole descriptors written − dry, from
+  the stream's start; what the queue held at the start learned from the
+  first write that waited). It measures at the newest end, with the
+  buffers still to play then: the sample at the DAC at that instant is
+  known exactly, however late the pump woke. On the harness: −21 µs
+  (the harness's own half-sample) under both loads. When the counts are
+  not known (the stager writing what is not whole, or no end for 100
+  ms), it measures as rc5 did.
+- **The ring running dry.** A pump kept from the DAC for the whole ring
+  (6 × 5 ms) lets the DMA reach a buffer nobody has written: IDF's driver
+  drops it from its free queue, the DAC plays it as silence, and
+  everything after plays 5 ms late. rc5 counted nothing and won it back
+  through the servo – 400 ppm at most, ~12 s for 5 ms – or a step at 8
+  ms; on the harness, a pump kept 30–45 ms from the DAC once in 2 s left
+  the panel 31–82 ms off at worst (26–33 steps). Now the queue's overflow
+  is counted (`on_send_q_ovf`) and every dry descriptor is made up at
+  once, physically: the stager's leftover first (written before the gap,
+  now late by it), then that many samples of the source. On the harness:
+  under 1.1 ms through 66–125 dry descriptors a minute. What is heard: 5
+  ms of silence and a 5 ms skip, once, instead of a panel out of step for
+  seconds.
+- **The pump's place.** Priority 10 on either core (it was 7): above the
+  receiver, level with the live sender – the two share core 0 a tick at
+  a time, so it never waits out a frame's fan-out – and below the
+  display (the owner's floor: render above every app task), so it runs
+  on core 1 between frames and takes nothing from the fan-out then.
+- **What is left.** The panels' TSF agree to microseconds; the DAC and
+  its codec are the same on every panel. What the electronics cannot fix
+  is the air: sound takes 2.9 ms a metre, so a listener 1 m nearer one
+  panel than another hears them 2.9 ms apart. `media trim <ms>` (−50..50,
+  kept) moves one panel's sound later (+) or earlier (−) for where it
+  stands: trim the nearer panels by (the furthest panel's distance − this
+  one's) × 2.9 ms/m.
+- **Seeing it.** `media sound` prints a panel's sound in one line – on
+  time, the worst since the stream settled, ppm, steps, dry descriptors,
+  the decode, how late the pump woke after the DAC's instant (what rc5's
+  measurement was off by), the trim – so `fleet media sound` on One shows
+  all three beside each other. `media status` has it too, and the `[L]`
+  line every 5 s. Untested on the panels until the owner's bench.
+
 **In the browser** (the page's "here, in step with them"). The page
 plays its sound through a delay, so it is heard when the panels play
 it: the panels' lead for a captured instant – the reply's arrival, less
@@ -574,8 +650,9 @@ most 2.9 s. With the panels' sound off the page still times its copy,
 from the frames' replies. Its volume is its own slider.
 
 **whmcast.** `--file` sends the file's sound unless `--sound off`:
-ffmpeg's libopus at `--sound-kbps 128` (or 160), 20 ms packets, five a
-POST, each POSTed when its last sample is due on the cast's clock (as
+ffmpeg's libopus at `--sound-kbps 128` (or 160), 20 ms packets, as many
+a POST as fill two datagrams (rc6; at most 10), each POSTed when its last
+sample is due on the cast's clock (as
 the page sends them), on a connection of its own; the frames' pts and
 the sound's both start at the cast's first frame. A file without sound,
 an ffmpeg without libopus, or a panel before rc4 (404): the frames go on
@@ -810,6 +887,20 @@ the mp3 list); past that it says how many were left out.
   (every frame still on every panel). Unmeasured for JPEG on the panels
   until the rc3 bench; the cast test's 30 fps step shows it. Broadcast fallback through a DTIM AP
   carried 10 fps of ~5 KB frames in the host model.
+  (rc6) The owner's rc5 bench: 8–10 fps of quality-90 JPEG with the sound
+  – the fan-out's pace (rc3: a 9.6 KB frame, 7 fragments to 2 peers, 88–
+  93 ms; ~6 ms a datagram with 0 waits for a Wi-Fi buffer, so the radio
+  was keeping up and the time is spent before it; the cause unknown).
+  `media txbench [n]` (the cast stopped) measures the candidates on the
+  panels themselves: n datagrams of each kind to each fresh peer from a
+  task where the live sender runs (core 0, priority 10) – 1400 B sealed
+  as a frame's fragment and not (the seal's cost), 300 B (the fixed cost
+  against the per-byte), 2800 and 5600 B in one sendto (IP-fragmented:
+  fewer calls, as many frames on the air), and the peers from two tasks
+  at once – and what a 9.6 KB frame would take each way. Type 251, which
+  every panel's receiver passes by; with lwIP's reassembly off the
+  receivers drop a fragmented datagram's pieces at the IP layer, so the
+  sender's cost is what is measured.
 - **The decode time** on the panels (rc3) is estimated, not measured: a
   detailed 192 × 64 frame at quality 90 decodes in ~0.12–0.16 ms on the
   computer the tests run on; the panel's core is some 40–60 times slower:
@@ -832,7 +923,8 @@ the mp3 list); past that it says how many were left out.
   millisecond of its due). Its air: at 128 kbps two datagrams per peer
   every 100 ms (~1.4 KB and ~0.4 KB) – 40 a second to two peers; at rc3's
   measured 5.5–6.6 ms a datagram that would be about a quarter of the
-  lane's time (the host model on 5.7 ms: 15 fps of ~3.6 KB JPEG frames
+  lane's time (rc6: two full datagrams every 160 ms – 25 a second to two
+  peers, ~15% of the lane) (the host model on 5.7 ms: 15 fps of ~3.6 KB JPEG frames
   and the sound, every frame and every packet on every panel; a busier
   picture has less room). The
   page's sound and the RLE frames: an RLE frame's request holds the

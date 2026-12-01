@@ -39,6 +39,21 @@ from PIL import Image  # noqa: E402
 fails = 0
 
 
+
+def full_pack(snd):
+    """(rc6) every bundle but the last fills the panel's two datagrams (1400 B
+    of whole packets each, as sync.c packs them), or holds 10"""
+    def dgrams(pks):
+        d, o = 1, 0
+        for p in pks:
+            ln = 2 + len(p)
+            if o + ln > 1400 and o > 0:
+                d, o = d + 1, 0
+            o += ln
+        return d
+    return all(dgrams(x[5]) <= 2 and (len(x[5]) == 10 or dgrams(list(x[5]) + [snd[i + 1][5][0]]) > 2)
+               for i, x in enumerate(snd[:-1]))
+
 def check(cond, msg):
     global fails
     print(("  ok    " if cond else "  FAIL  ") + msg)
@@ -130,11 +145,15 @@ try:
     snd = list(fp.sound)
     cont = all(snd[i + 1][1] == snd[i][1] + 960 * snd[i][3] and
                snd[i + 1][2] == snd[i][2] + 20000 * snd[i][3] for i in range(len(snd) - 1))
-    check(rc == 0 and len(snd) >= 25 and cont and {x[4] for x in snd} == {312} and
+    npk = sum(x[3] for x in snd)
+    check(rc == 0 and npk >= 125 and cont and {x[4] for x in snd} == {312} and
           len({x[0] for x in snd}) == 1 and fp.stats()["sound_bad"] == 0 and "sound: " in out,
-          "(rc4) whmcast --file sends the file's sound: %d bundles of 20 ms Opus packets, one stream, "
-          "every sample counted, pts 20 ms a packet, pre-skip 312 (%s)" % (
-              len(snd), out.strip().split("; sound: ")[-1][:60]))
+          "(rc4) whmcast --file sends the file's sound: %d packets of 20 ms Opus in %d bundles, one "
+          "stream, every sample counted, pts 20 ms a packet, pre-skip 312 (%s)" % (
+              npk, len(snd), out.strip().split("; sound: ")[-1][:60]))
+    check(len(snd) > 2 and full_pack(snd),
+          "(rc6) every bundle fills the panel's two datagrams (1400 B of packets each) - the next packet "
+          "would not have fit - or holds 10: %.1f packets a bundle" % (npk / max(1, len(snd))))
     # each bundle goes when its last sample is due on the cast's clock: never ahead of the frames
     fp.sound.clear()
     fp.frames.clear()

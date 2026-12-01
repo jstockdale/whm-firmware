@@ -1691,6 +1691,202 @@ static int frame_fan(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
     return ok ? np : -1;
 }
 
+/* ---- (0.76.0-rc6) THE TRANSPORT BENCH ('media txbench'). The owner, on
+   rc5: "now are topping out at about 8-10fps. Can we hit 15fps+ without
+   sacrificing quality?" The fan-out is the cast's pace (the page's next
+   frame waits for it), and on the bench it costs ~6 ms a datagram (rc3: a
+   9.6 KB JPEG frame, 7 fragments to 2 peers, 88-93 ms) with 0 waits for a
+   Wi-Fi buffer - the radio was keeping up, so the time is spent before it.
+   rc4's 'media status' splits a fan-out's time; this measures the
+   candidates themselves, the cast stopped, on this panel and its peers:
+   the same datagram as a frame's fragment sealed and not, a small one (the
+   fixed part against the per-byte one), two and four fragments' worth in
+   one sendto (IP fragmentation - fewer calls, as many frames on the air),
+   and the peers from two tasks at once. Type 251 to the sync port: every
+   panel's receiver passes an unknown type by (pre-rc6 too); a datagram
+   above 1472 B is IP-fragmented, and with lwIP's reassembly off the
+   receivers drop its pieces at the door - the sender's cost is what is
+   measured. Runs in a task of its own as the live sender does (core 0,
+   10), the caller waiting. */
+#define TXB_TYPE   251
+#define TXB_BUF    5600
+typedef struct {
+    const char *what;
+    int bytes;                 /* the datagram */
+    bool seal, par;
+    uint32_t sends, fails, waits;
+    uint64_t us;               /* the sendto()s, summed */
+    uint32_t max_us;
+    uint64_t seal_us;
+    uint64_t wall_us;          /* the variant, start to end */
+} txb_var_t;
+typedef struct {
+    uint32_t ip[PEER_MAX];
+    int np, n;
+    txb_var_t *v;
+    int lo, hi;                /* the peers this task sends to: [lo, hi) */
+    SemaphoreHandle_t done;
+    TaskHandle_t caller;
+} txb_job_t;
+EXT_RAM_BSS_ATTR static uint8_t s_txb_buf[2][TXB_BUF + 16];   /* PSRAM */
+
+static void txb_fill(uint8_t *b, int bytes)
+{
+    memset(b, 0, (size_t)bytes);
+    memcpy(b, "WHML", 4);
+    b[4] = 2;
+    b[5] = TXB_TYPE;
+    for (int i = 8; i < bytes; i++) b[i] = (uint8_t)(i * 131 + 7);
+}
+
+/* n datagrams of v->bytes to the peers [lo, hi), fragment-major, sealing
+   each once first when v->seal (as frame_fan does) */
+static void txb_run(txb_job_t *j, uint8_t *b, txb_var_t *v)
+{
+    for (int i = 0; i < j->n; i++) {
+        int len = v->bytes;
+        b[6] = (uint8_t)i;
+        if (v->seal) {
+            int64_t t = esp_timer_get_time();
+            len = seal_tx(b, v->bytes);
+            v->seal_us += (uint64_t)(esp_timer_get_time() - t);
+        }
+        for (int d = j->lo; d < j->hi; d++) {
+            int64_t t = esp_timer_get_time();
+            uint32_t w = 0;
+            if (tx_frag(b, len, j->ip[d], &w)) v->sends++;
+            else v->fails++;
+            uint32_t one = (uint32_t)(esp_timer_get_time() - t);
+            v->us += one;
+            if (one > v->max_us) v->max_us = one;
+            v->waits += w;
+        }
+    }
+}
+
+static void txb_helper(void *arg)          /* the second sender (par) */
+{
+    txb_job_t *j = (txb_job_t *)arg;
+    txb_run(j, s_txb_buf[1], j->v);
+    xSemaphoreGive(j->done);
+    vTaskDeleteWithCaps(NULL);
+}
+
+static txb_var_t s_txb_v[7];
+static int s_txb_nv;
+static void txb_task(void *arg)
+{
+    txb_job_t *j = (txb_job_t *)arg;
+    static const struct { const char *what; int bytes; bool seal, par; } V[] = {
+        { "1400 B sealed, as a frame's fragment", 1400 + 52, true,  false },
+        { "1400 B, not sealed",                   1400 + 52, false, false },
+        { "300 B, not sealed",                    300,       false, false },
+        { "2800 B in one sendto (2 IP fragments)",2800,      false, false },
+        { "5600 B in one sendto (4 IP fragments)",TXB_BUF,   false, false },
+        { "1400 B sealed, the peers from 2 tasks",1400 + 52, true,  true  },
+    };
+    s_txb_nv = (int)(sizeof(V) / sizeof(V[0]));
+    for (int k = 0; k < s_txb_nv; k++) {
+        txb_var_t *v = &s_txb_v[k];
+        memset(v, 0, sizeof(*v));
+        v->what = V[k].what;
+        v->bytes = V[k].bytes;
+        v->seal = V[k].seal;
+        v->par = V[k].par && j->np > 1;
+        txb_fill(s_txb_buf[0], v->bytes);
+        txb_fill(s_txb_buf[1], v->bytes);
+        vTaskDelay(pdMS_TO_TICKS(150));     /* the queues drain between */
+        int64_t t0 = esp_timer_get_time();
+        if (v->par) {
+            static txb_job_t h;
+            static txb_var_t hv;
+            h = *j;
+            hv = *v;
+            memset(&hv.sends, 0, sizeof(hv) - offsetof(txb_var_t, sends));
+            h.v = &hv;
+            h.lo = 1;
+            h.hi = j->np;
+            if (xTaskCreatePinnedToCoreWithCaps(txb_helper, "whm_txb2", 4096, &h,
+                                                10, NULL, tskNO_AFFINITY,
+                                                MALLOC_CAP_SPIRAM) == pdPASS) {
+                txb_job_t me = *j;
+                me.lo = 0;
+                me.hi = 1;
+                txb_run(&me, s_txb_buf[0], v);
+                xSemaphoreTake(j->done, pdMS_TO_TICKS(30000));
+                v->sends += hv.sends; v->fails += hv.fails; v->waits += hv.waits;
+                v->us += hv.us; v->seal_us += hv.seal_us;
+                if (hv.max_us > v->max_us) v->max_us = hv.max_us;
+            } else {
+                v->par = false;
+                j->lo = 0; j->hi = j->np;
+                txb_run(j, s_txb_buf[0], v);
+            }
+        } else {
+            j->lo = 0;
+            j->hi = j->np;
+            txb_run(j, s_txb_buf[0], v);
+        }
+        v->wall_us = (uint64_t)(esp_timer_get_time() - t0);
+    }
+    xTaskNotifyGive(j->caller);
+    vTaskDeleteWithCaps(NULL);
+}
+
+int whm_sync_txbench(int n)
+{
+    if (s_sock < 0) { printf("txbench: no socket\n"); return 1; }
+    if (n < 10) n = 10;
+    if (n > 200) n = 200;
+    static txb_job_t j;
+    memset(&j, 0, sizeof(j));
+    j.np = upeer_ips(j.ip, PEER_MAX);
+    if (!j.np) { printf("txbench: no fresh peers to send to\n"); return 1; }
+    j.n = n;
+    j.caller = xTaskGetCurrentTaskHandle();
+    static SemaphoreHandle_t done;
+    if (!done) done = xSemaphoreCreateBinary();
+    j.done = done;
+    if (!j.done) { printf("txbench: no memory\n"); return 1; }
+    printf("txbench: %d datagrams of each kind to each of %d peer%s, as the live "
+           "sender sends (core 0, priority 10) - ~%d s\n", n, j.np,
+           j.np == 1 ? "" : "s", 1 + n * j.np * 6 * 7 / 1000);
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    if (xTaskCreatePinnedToCoreWithCaps(txb_task, "whm_txb", 4096, &j, 10, NULL, 0,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+        printf("txbench: no task\n");
+        return 1;
+    }
+    if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(120000))) {
+        printf("txbench: no answer in 120 s\n");
+        return 1;
+    }
+    printf("  %-40s %9s %9s %6s %6s %8s\n", "kind", "a sendto", "slowest",
+           "waits", "fails", "seal");
+    double per_frag = 0;
+    for (int k = 0; k < s_txb_nv; k++) {
+        const txb_var_t *v = &s_txb_v[k];
+        uint32_t c = v->sends + v->fails;
+        double a = c ? (double)v->us / c / 1000.0 : 0;
+        double sl = v->seal ? (double)v->seal_us / (v->par ? 2 * n : n) / 1000.0 : 0;
+        printf("  %-40s %6.2f ms %6.2f ms %6lu %6lu %5.2f ms  (all of it %lu ms)\n",
+               v->what, a, v->max_us / 1000.0, (unsigned long)v->waits,
+               (unsigned long)v->fails, sl, (unsigned long)(v->wall_us / 1000));
+        if (k == 0) per_frag = (double)v->wall_us / n / 1000.0;
+    }
+    /* what a 9.6 KB frame (7 fragments) would take, each way */
+    const txb_var_t *a = &s_txb_v[0], *b4 = &s_txb_v[4], *pp = &s_txb_v[5];
+    double f_now = per_frag * 7;
+    double f_ip = (double)b4->wall_us / n / 1000.0 * 2 +     /* 2 x 5600 B */
+                  (double)a->seal_us / n / 1000.0 * 7;       /* 9.6 KB sealed */
+    double f_par = (double)pp->wall_us / n / 1000.0 * 7;
+    printf("  a 9.6 KB frame to these peers: %.0f ms as now (%.1f fps at most); "
+           "%.0f ms in 4-fragment sendto()s (%.1f); %.0f ms from 2 tasks (%.1f)\n",
+           f_now, f_now > 0 ? 1000.0 / f_now : 0, f_ip, f_ip > 0 ? 1000.0 / f_ip : 0,
+           f_par, f_par > 0 ? 1000.0 / f_par : 0);
+    return 0;
+}
+
 /* ---- (0.76.0-rc3) THE LIVE SENDER. Until rc3 the httpd task fanned each
    frame out before it replied, and the page and whmcast wait for the reply
    before the next frame: at 48 KB an RLE frame took ~410 ms to reach two
