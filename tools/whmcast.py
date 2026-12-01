@@ -662,9 +662,10 @@ class Fleet:
                 return
             m = re.search(r"^strip (\d+)$", txt, re.M)
             strips[name] = int(m.group(1)) if m else None
-        # (rc9) in strip order, then by name: the lines read left to right
-        # as the panels hang, whatever order the peers answered in
-        peers = sorted(peers, key=lambda na: (strips[na[0]] is None, strips[na[0]] or 0, na[0]))
+        # (rc9) in strip order: the lines read left to right as the panels
+        # hang, whatever order the peers answered in (a stable sort: without
+        # strips, the peers' own order)
+        peers = sorted(peers, key=lambda na: (strips[na[0]] is None, strips[na[0]] or 0))
         self.members = [Member(n, a, self.tok, self, strips[n], self.qmax) for n, a in peers]
         # (rc8) THE STRIPS: when every panel says which columns it shows,
         # each is sent only its own (a panel before rc8 says nothing: then
