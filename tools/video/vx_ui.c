@@ -23,10 +23,17 @@ void hv_ui_loop(void *arg)
             continue;
         }
         if (mode == M_PAT_HOLD && s_pattern == P_MEDIA) {   /* = ui.c */
-            int64_t tf = ui_frame_wait_div(1);
+#ifdef WHM_MEDIA_AHEAD_US               /* (0.76.0-rc11) drawn ahead, flipped AT its line */
+            int64_t tf = ui_media_wait();
             hv_draw_mark(1);            /* frame wait returned: in the draw */
+            ui_media_draw(tf);          /* ui.c's own: the tick and the line's second look */
+            ui_present_ex(tf, true);
+#else                                   /* a tree before rc11 */
+            int64_t tf = ui_frame_wait_div(1);
+            hv_draw_mark(1);
             whm_media_tick(tf);
             ui_present(tf);
+#endif
             hv_draw_mark(0);
 #if !HV_OLD
             whm_media_after_present();

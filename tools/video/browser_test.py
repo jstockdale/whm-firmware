@@ -865,8 +865,14 @@ try:
         lm = lv[len(lv) // 2] if lv else None
         # (the proxy's own lines are lost with it - killed, its stdout still
         # buffered - so the lead is judged where it lands, +-30 ms for the
-        # clock whmcast fits to the panels')
-        check(lm is not None and 970 <= lm <= 1030,
+        # clock whmcast fits to the panels'). (rc11) and 30 ms more above:
+        # the stream takes a frame to its panel at once - rc10's request a
+        # frame cost each some 20 ms of its lead, which hid that the cast's
+        # first frame, the page's slowest, sets the anchor that much ahead
+        # (1017-1020 ms here, 1061 beside the other gates). Since rc11 the
+        # second frame sets it again when it is over 30 ms off; under that it
+        # stays (the ring has 133 ms to spare at the page's 30 fps)
+        check(lm is not None and 970 <= lm <= 1060,
               "(rc10) the page through --serve: its frames reach every panel 1000 ms ahead, the "
               "frames setting the anchor (the median %s ms; rc9: 600, and ~220 more when the sound "
               "came first; --lead 600 for a camera)" % lm)

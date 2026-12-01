@@ -31,6 +31,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_private/wifi.h"         /* (rc11) esp_wifi_set_tx_done_cb */
+#include "whlink.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "sdkconfig.h"
@@ -343,6 +345,76 @@ static void tsf_task(void *arg)
     }
 }
 
+/* --------------------------------------------------------------- the air */
+/* (0.76.0-rc11) WHAT THIS PANEL'S TRANSMISSIONS DID. The owner's rc9 and
+   rc10 probes: of the panels' packets to the computer 1-2% were lost in a
+   good run and 10-25% in a bad one, the other direction 0-3% - and nothing
+   on the panel said whether its radio had sent them (AUDIT, "0.76.0-rc11").
+   The Wi-Fi driver reports every data frame it is done with, sent (the AP
+   acknowledged it) or failed (its retries ran out): counted here. With the
+   aggregation (A-MPDU) switchable - some APs lose a station's aggregated
+   frames - and Bluetooth's state (it shares the radio by time slices), a
+   test can say which of them the loss follows: tools/whm_probe (rc11). */
+static volatile uint32_t s_tx_ok, s_tx_fail;
+static bool s_tx_cb;
+static uint8_t s_ampdu_tx = 1, s_ampdu_rx = 1;     /* as this boot runs */
+
+static void tx_done(uint8_t ifidx, uint8_t *data, uint16_t *len, bool ok)
+{
+    (void)ifidx; (void)data; (void)len;
+    if (ok) s_tx_ok++;                  /* the Wi-Fi task's alone */
+    else s_tx_fail++;
+}
+
+void whm_wifi_air_counts(uint32_t *ok, uint32_t *fail)
+{
+    if (ok) *ok = s_tx_ok;
+    if (fail) *fail = s_tx_fail;
+}
+
+void whm_wifi_air_line(void)
+{
+    uint32_t ok = s_tx_ok, fail = s_tx_fail;
+    uint8_t tx = 1, rx = 1;
+    (void)whm_settings_get_u8("w_atx", &tx);
+    (void)whm_settings_get_u8("w_arx", &rx);
+    printf("  air: tx %lu sent, %lu failed%s; ampdu tx %s rx %s%s; bluetooth %s; "
+           "rssi %d\n", (unsigned long)ok, (unsigned long)fail,
+           s_tx_cb ? "" : " (not counted: no driver callback)",
+           s_ampdu_tx ? "on" : "off", s_ampdu_rx ? "on" : "off",
+           (tx != 0) != (s_ampdu_tx != 0) || (rx != 0) != (s_ampdu_rx != 0)
+               ? " (changes at the next boot)" : "",
+           whm_whlink_radio_state(), whm_wifi_rssi());
+}
+
+int whm_wifi_ampdu_cmd(int argc, char **argv)
+{
+    /* argv: wifi ampdu [tx|rx on|off] */
+    if (argc == 4 && (!strcmp(argv[2], "tx") || !strcmp(argv[2], "rx")) &&
+        (!strcmp(argv[3], "on") || !strcmp(argv[3], "off"))) {
+        esp_err_t e = whm_settings_set_u8(argv[2][0] == 't' ? "w_atx" : "w_arx",
+                                          !strcmp(argv[3], "on"));
+        printf(e == ESP_OK ? "wifi: ampdu %s %s - saved, from the next boot "
+               "('reboot')\n" : "wifi: could not save it (%s %s)\n", argv[2], argv[3]);
+        return e == ESP_OK ? 0 : 1;
+    }
+    if (argc != 2) {
+        printf("usage: wifi ampdu            what this boot runs with\n"
+               "       wifi ampdu tx on|off  aggregate what this panel sends (next boot)\n"
+               "       wifi ampdu rx on|off  take aggregates from the AP (next boot)\n");
+        return 1;
+    }
+    whm_wifi_air_line();
+    return 0;
+}
+
+void whm_wifi_driver_stats(void)
+{
+    printf("wifi: the driver's own counters follow (its log lines)\n");
+    esp_err_t e = esp_wifi_statis_dump(0xFFFFFFFFu);
+    if (e != ESP_OK) printf("wifi: none (%s)\n", esp_err_to_name(e));
+}
+
 /* ------------------------------------------------------------------- start */
 
 esp_err_t whm_wifi_start(void)
@@ -354,6 +426,14 @@ esp_err_t whm_wifi_start(void)
     s_netif_ap = esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    /* (rc11) the aggregation, as 'wifi ampdu tx|rx on|off' saved it (on) */
+    (void)whm_settings_get_u8("w_atx", &s_ampdu_tx);
+    (void)whm_settings_get_u8("w_arx", &s_ampdu_rx);
+    if (!s_ampdu_tx) init_cfg.ampdu_tx_enable = 0;
+    if (!s_ampdu_rx) init_cfg.ampdu_rx_enable = 0;
+    if (!s_ampdu_tx || !s_ampdu_rx)
+        printf("wifi: ampdu tx %s rx %s ('wifi ampdu')\n", s_ampdu_tx ? "on" : "OFF",
+               s_ampdu_rx ? "on" : "OFF");
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                         on_wifi_event, NULL, NULL));
@@ -381,6 +461,7 @@ esp_err_t whm_wifi_start(void)
 
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    s_tx_cb = esp_wifi_set_tx_done_cb(tx_done) == ESP_OK;    /* (rc11) the air */
     ESP_LOGI(TAG, "WiFi power save: DISABLED (required for TSF accuracy)");
 
     xTaskCreatePinnedToCore(tsf_task, "whm_tsf", 3072, NULL, 3, NULL, 0);

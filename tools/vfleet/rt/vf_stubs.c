@@ -48,6 +48,7 @@ void whm_whlink_status_line(char *out, size_t cap) { snprintf(out, cap, "down (n
 void whm_whlink_sas_result(bool match) { (void)match; }
 void whm_whlink_forget(void) { }
 void whm_whlink_feed(bool on) { (void)on; }
+const char *whm_whlink_radio_state(void) { return "off"; }
 
 /* ---- the BLE gamepad (components/whpad) */
 void whpad_set_inject(whpad_inject_fn fn) { (void)fn; }

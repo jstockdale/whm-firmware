@@ -146,8 +146,22 @@ the walker; OTA, SSH, reboots).
   0.76.0-rc10: the lead as far as the panels' ring holds (1300 ms at
   10-20 fps, the sound 1300, the page 1000), a held reply not taken for a
   slow link, the byte cap from a fit, the page anchored on its frames, the
-  arena's allocators after the tracker. Open: what holds the replies (the
-  probe pings beside every run). Next, proposed: the seal's
+  arena's allocators after the tracker. rc10's probe, read request by
+  request: the panel took each frame on time and its REPLY was lost on the
+  air - of a panel's packets to the computer 10-25% in a bad run, the
+  other way 0-3% - and came again only when lwIP's retransmission timer
+  fired, 1.0-1.5 s later (its estimate counts round trips in 500 ms ticks:
+  on a LAN it never leaves the start value); whmcast waited for every one.
+  0.76.0-rc11: the stream - one long upload a panel, records, no reply a
+  frame waits for (POST /stream/push); lwIP's timer 100 ms and first
+  timeout 400; the end on the show clock; a live frame decoded ahead of
+  its line; the panel's own transmissions counted (wifi air), the
+  aggregation switchable for a test, the Wi-Fi buffers by Espressif's
+  rule (static RX 6: the block-ack window). Open: WHY a panel's packets
+  are lost (the computer's own Wi-Fi leg, the access point, the panel's
+  radio beside the LED matrix, the aggregation) - rc11's probe counts each
+  side; one run with the computer on a cable tells the first apart. If the
+  upload itself proves lossy: UDP with the seal. Next, proposed: the seal's
   cost (~5.8 ms a 1400 B datagram, keyed BLAKE2b, measured by txbench) -
   a protocol change of its own; the panels' Wi-Fi RX buffers (4 static,
   reduced for RAM in September; 8 by default) if the probe shows uploads

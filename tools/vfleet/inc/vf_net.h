@@ -285,8 +285,8 @@ typedef struct {
     wifi_sta_info_t sta[ESP_WIFI_MAX_CONN_NUM];
     int num;
 } wifi_sta_list_t;
-typedef struct { int magic; } wifi_init_config_t;
-#define WIFI_INIT_CONFIG_DEFAULT() { .magic = 0x1F2F3F4F }
+typedef struct { int magic; int ampdu_rx_enable, ampdu_tx_enable; } wifi_init_config_t;
+#define WIFI_INIT_CONFIG_DEFAULT() { .magic = 0x1F2F3F4F, .ampdu_rx_enable = 1, .ampdu_tx_enable = 1 }
 typedef struct {
     const uint8_t *ssid;
     const uint8_t *bssid;
@@ -340,6 +340,12 @@ esp_err_t esp_wifi_stop(void);
 esp_err_t esp_wifi_connect(void);
 esp_err_t esp_wifi_disconnect(void);
 esp_err_t esp_wifi_set_ps(wifi_ps_type_t type);
+/* (0.76.0-rc11) the air's counters: no radio here - the callback is taken
+   and never called (every frame "sent": the bridge loses none it is not
+   told to), the driver's dump says so */
+typedef void (*wifi_tx_done_cb_t)(uint8_t ifidx, uint8_t *data, uint16_t *data_len, bool txStatus);
+esp_err_t esp_wifi_set_tx_done_cb(wifi_tx_done_cb_t cb);
+esp_err_t esp_wifi_statis_dump(uint32_t modules);
 esp_err_t esp_wifi_get_ps(wifi_ps_type_t *type);
 esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *cfg, bool block);
 esp_err_t esp_wifi_scan_stop(void);

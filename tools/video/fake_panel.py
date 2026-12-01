@@ -142,6 +142,18 @@ class FakePanel:
         self.clock = False          # (rc9) GET /stream/clock: the shared TSF (False: rc8)
         self.delay = 0.0            # (rc9) seconds every frame upload takes (a slow link)
         self.ring = None            # (rc10) (slots, ahead ms) GET /stream/clock says (None: rc9)
+        # (rc11) THE STREAM: says "push 1" and takes POST /stream/push - records,
+        # no reply a record; its lines (the counters) every 200 ms. stall[k]: the
+        # lines are held that long from frame k on (a reply the air lost: the
+        # frames go on); delay: every record is read that much later (a slow link)
+        self.push = False
+        self.streams = []           # a dict a stream: records, ended (why), lines
+        self.push_break = set()     # frame indices at which its stream's connection drops
+        self.rate = 0               # (rc11) a stream's records are read at this many bytes a
+                                    #   second (a slow link: smaller frames get through)
+        self.read_hold = {}         # (rc11) frame index -> seconds its stream is not read
+                                    #   before that frame, once (a stall of the link itself)
+        self.ends = []              # (rc11) the end records' TSF
         self.peers = []
         self.queries = []           # ("frame"|"sound", {query})
         self.old = False
@@ -219,8 +231,9 @@ class FakePanel:
                 if u.path == "/stream/clock" and fp.clock:          # (rc9) the TSF
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
-                    return self.reply(200, "tsf %d\n%s" % (fake_tsf(), "slots %d\nahead %d\n" %
-                                                           fp.ring if fp.ring else ""))
+                    return self.reply(200, "tsf %d\n%s%s" % (
+                        fake_tsf(), "slots %d\nahead %d\n" % fp.ring if fp.ring else "",
+                        "push 1\n" if fp.push else ""))
                 if u.path == "/stream/peers" and not fp.old:      # (rc7)
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
@@ -238,86 +251,127 @@ class FakePanel:
                     return self.reply(*(r or (200, "ok - send the PUT")))
                 self.reply(404, "no")
 
+            def push_stream(self, q0):
+                """(rc11) POST /stream/push: records until the end, its lines back"""
+                import struct
+                import time
+                self.close_connection = True
+                if not self.tok_ok():
+                    return self.reply(401, "token required - run 'http token' on the panel")
+                if not q0.get("via"):
+                    return self.reply(400, "a stream takes via")
+                st = {"records": 0, "ended": "", "lines": 0, "via": q0["via"]}
+                with fp.lock:
+                    fp.streams.append(st)
+                c = dict.fromkeys(("seq", "f_ok", "f_dup", "f_late", "f_full", "f_bad", "f_other",
+                                   "a_ok", "a_late", "a_bad"), 0)
+                left, hold, last = [], 0.0, time.monotonic()
+                self.wfile.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: "
+                                  "close\r\n\r\nwhm-push 1 %s strip %d\n" % (
+                                      fp.name, fp.strip or 0)).encode())
+                self.wfile.flush()
+
+                def line(force=False):
+                    nonlocal last, left
+                    now = time.monotonic()
+                    if now < hold or (not force and now - last < 0.2):
+                        return
+                    self.wfile.write(("s %d f %d %d %d %d %d %d l %d %d %d a %d %d %d t %d\n" % (
+                        c["seq"], c["f_ok"], c["f_dup"], c["f_late"], c["f_full"], c["f_bad"],
+                        c["f_other"], len(left), min(left) if left else 0,
+                        sum(left) // len(left) if left else 0, c["a_ok"], c["a_late"],
+                        c["a_bad"], fake_tsf())).encode())
+                    self.wfile.flush()
+                    st["lines"] += 1
+                    last, left = now, []
+                try:
+                    while True:
+                        h = self.rfile.read(32)
+                        if len(h) < 32:
+                            st["ended"] = "the sender closed"
+                            break
+                        mg, kind, fl, ln, due = struct.unpack_from("<2sBBIq", h)
+                        if mg != b"WP" or fl or kind not in (0, 1, 2, 255) or ln > 131072:
+                            st["ended"] = "not a record"
+                            break
+                        if fp.rate:               # a slow LINK: so many bytes a second,
+                            body = b""            #   taken as they come
+                            time.sleep(32.0 / fp.rate)
+                            while len(body) < ln:
+                                b = self.rfile.read(min(512, ln - len(body)))
+                                if not b:
+                                    break
+                                body += b
+                                time.sleep(len(b) / float(fp.rate))
+                        else:
+                            body = self.rfile.read(ln)
+                        st["records"] += 1
+                        if fp.delay:
+                            time.sleep(fp.delay)
+                        if kind == 255:
+                            with fp.lock:
+                                fp.ends.append(due)
+                            st["ended"] = "the end"
+                            break
+                        if kind == 1:
+                            with fp.lock:
+                                hd = fp.read_hold.pop(len(fp.frames), 0)
+                            if hd:
+                                time.sleep(hd)
+                            seq, pts, w, hh, x, e = struct.unpack_from("<IIHHHB", h, 16)
+                            q = {"w": str(w), "h": str(hh), "pts": str(pts), "due": str(due),
+                                 "e": "jpeg" if e == 1 else "rle", "via": q0["via"],
+                                 "seq": str(seq), "_push": "1"}
+                            if x != 0xFFFF:
+                                q["x"] = str(x)
+                            with fp.lock:
+                                k = len(fp.frames)
+                            code, txt = fp.take_frame(q, body, slow=False)
+                            if k in fp.push_break:       # the connection drops: no line, no end
+                                st["ended"] = "broke (the test)"
+                                self.connection.close()
+                                return
+                            if fp.stall.get(k):   # its lines held: a reply the air lost
+                                hold = time.monotonic() + fp.stall[k]
+                            c["seq"] = seq
+                            if code == 200:
+                                c["f_ok"] += 1
+                                left.append(q.get("_left", 0))
+                            elif code == 503 and txt.startswith("late"):
+                                c["f_late"] += 1
+                                left.append(q.get("_left", 0))
+                            else:
+                                c["f_bad"] += 1
+                        elif kind == 2:
+                            sid, skip, n, s0 = struct.unpack_from("<IHHq", h, 16)
+                            q = {"sid": str(sid), "s": str(s0), "pts": str(s0 * 1000000 // 48000),
+                                 "n": str(n), "skip": str(skip), "due": str(due),
+                                 "via": q0["via"], "_push": "1"}
+                            code, txt = fp.take_sound(q, body)
+                            c["a_ok" if code == 200 else "a_late" if code == 503 else "a_bad"] += 1
+                        line()
+                    hold = 0.0
+                    line(force=True)
+                    self.wfile.write(("end %s\n" % st["ended"]).encode())
+                    self.wfile.flush()
+                except OSError:
+                    st["ended"] = st["ended"] or "the connection broke"
+
             def do_POST(self):
                 u = urllib.parse.urlparse(self.path)
                 q = dict(urllib.parse.parse_qsl(u.query))
+                if u.path == "/stream/push" and fp.push:                # (rc11) the stream
+                    return self.push_stream(q)
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 if u.path == "/stream/audio" and not fp.no_sound:       # (rc4) the sound
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
-                    try:
-                        sid, s0, pts, n = (int(q[k]) for k in ("sid", "s", "pts", "n"))
-                        skip = int(q.get("skip", "0"))
-                    except (KeyError, ValueError):
-                        return self.reply(400, "sid, s, pts, n")
-                    pk, i = [], 0
-                    while i + 2 <= len(body) and len(pk) < 10:
-                        ln = body[i] | body[i + 1] << 8
-                        pk.append(body[i + 2:i + 2 + ln])
-                        i += 2 + ln
-                    if i != len(body) or len(pk) != n or any(len(x) < 1 or len(x) > 1275 or
-                                                             opus_samples(x) != 960 for x in pk):
-                        with fp.lock:
-                            fp.sound_bad += 1
-                        return self.reply(400, "the body is not n Opus packets of 20 ms at 48 kHz")
-                    import time
-                    if fp.clock and q.get("due"):                       # (rc10) its lead here
-                        q["_left"] = (int(q["due"]) - fake_tsf()) // 1000
-                    with fp.lock:
-                        fp.sound.append((sid, s0, pts, n, skip, pk, time.time()))
-                        fp.queries.append(("sound", q))
-                    if not fp.old and q.get("due"):                       # (rc7) a member
-                        left = (int(q["due"]) - fake_tsf()) // 1000 if fp.clock else 390
-                        if fp.clock and left < 0:                         # (rc9) as the panel
-                            return self.reply(503, "late: this sound is due in %+d ms" % left)
-                        return self.reply(200, "ok sound %d packets, due %+d ms; here: playing; "
-                                          "direct, via %s" % (n, left, q.get("via", "")))
-                    if not fp.old and q.get("direct") == "1":             # (rc7) the ingest
-                        return self.reply(200, "ok sound %d packets, due +400 ms; here: playing; "
-                                          "tsf %d, direct: nothing sent on" % (n, 10 ** 12 + pts))
-                    return self.reply(200, "ok sound %d packets, due +400 ms; here: playing; sent on" % n)
+                    return self.reply(*fp.take_sound(q, body))
                 if u.path != "/stream/frame":
                     return self.reply(404, "no")
                 if not self.tok_ok():
                     return self.reply(401, "token required - run 'http token' on the panel")
-                with fp.lock:
-                    k = len(fp.frames)
-                    w, h = int(q.get("w", 0)), int(q.get("h", 0))
-                    enc = q.get("e", "rle")
-                    dec = jpeg_decode if enc == "jpeg" else rle_decode if enc == "rle" else None
-                    px = dec(body, w, h) if dec and 1 <= w <= 512 and 1 <= h <= 64 else None
-                    ok = px is not None
-                    if fp.clock and q.get("due"):                       # (rc10) its lead here
-                        q["_left"] = (int(q["due"]) - fake_tsf()) // 1000
-                    fp.frames.append((w, h, int(q.get("pts", -1)), ok, enc, len(body)))
-                    fp.queries.append(("frame", q))
-                    if ok:
-                        fp.last = (w, h, px)
-                        fp.last_body = (enc, body)
-                    code = fp.refuse.get(k)
-                    stall = fp.stall.get(k, 0)
-                if stall or fp.delay:
-                    import time
-                    time.sleep(stall + fp.delay)
-                if code:
-                    return self.reply(code[0], code[1])
-                if not ok:
-                    return self.reply(400, "the body is not %s of exactly w x h pixels" %
-                                      ("a baseline JPEG" if enc == "jpeg" else "RLE"))
-                if not fp.old and q.get("due"):                           # (rc7) a member
-                    left = (int(q["due"]) - fake_tsf()) // 1000 if fp.clock else 390
-                    if fp.clock and left < 0:                             # (rc9) as the panel
-                        return self.reply(503, "late: due %+d ms here" % left)
-                    return self.reply(200, "ok seq %s, due %+d ms, %s %d B queued; direct, via %s" %
-                                      (q.get("seq"), left, enc, len(body), q.get("via", "")))
-                if not fp.old and q.get("direct") == "1":                 # (rc7) the ingest
-                    return self.reply(200, "ok seq %d, due +400 ms, tsf %d, %s %d B queued; direct: "
-                                      "nothing sent on" % (k + 1, 10 ** 12 + 1000 * int(q.get("pts", 0)),
-                                                           enc, len(body)))
-                self.reply(200, "ok seq %d, due +400 ms, %s %d B queued; last fan-out: unicast "
-                           "x1, %d ms, due %+d ms" % (k + 1, enc, len(body),
-                                                     420 if fp.late else 3,
-                                                     -20 if fp.late else 396))
+                self.reply(*fp.take_frame(q, body))
 
             def do_PUT(self):
                 n = int(self.headers.get("Content-Length", "0"))
@@ -331,6 +385,14 @@ class FakePanel:
                 self.reply(201, "stored %s %d B" % (name, n))
 
         class S(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                # (rc11) a panel's TCP window is 11.5 KB (sdkconfig: LWIP_TCP_WND): what
+                # it has not read stays with the sender. A socket of this computer
+                # would take megabytes of a stream nobody reads
+                import socket
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 5760)
+                super().server_bind()
+
             def handle_error(self, request, client_address):
                 import sys
                 if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
@@ -340,6 +402,83 @@ class FakePanel:
         self.srv = S(("127.0.0.1", port), H)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def take_sound(self, q, body):
+        """a bundle, as POST /stream/audio takes it (or a stream's record):
+        (code, text)"""
+        import time
+        fp = self
+        try:
+            sid, s0, pts, n = (int(q[k]) for k in ("sid", "s", "pts", "n"))
+            skip = int(q.get("skip", "0"))
+        except (KeyError, ValueError):
+            return 400, "sid, s, pts, n"
+        pk, i = [], 0
+        while i + 2 <= len(body) and len(pk) < 10:
+            ln = body[i] | body[i + 1] << 8
+            pk.append(body[i + 2:i + 2 + ln])
+            i += 2 + ln
+        if i != len(body) or len(pk) != n or any(len(x) < 1 or len(x) > 1275 or
+                                                 opus_samples(x) != 960 for x in pk):
+            with fp.lock:
+                fp.sound_bad += 1
+            return 400, "the body is not n Opus packets of 20 ms at 48 kHz"
+        if fp.clock and q.get("due"):                       # (rc10) its lead here
+            q["_left"] = (int(q["due"]) - fake_tsf()) // 1000
+        with fp.lock:
+            fp.sound.append((sid, s0, pts, n, skip, pk, time.time()))
+            fp.queries.append(("sound", q))
+        if not fp.old and q.get("due"):                       # (rc7) a member
+            left = (int(q["due"]) - fake_tsf()) // 1000 if fp.clock else 390
+            if fp.clock and left < 0:                         # (rc9) as the panel
+                return 503, "late: this sound is due in %+d ms" % left
+            return 200, "ok sound %d packets, due %+d ms; here: playing; direct, via %s" % (
+                n, left, q.get("via", ""))
+        if not fp.old and q.get("direct") == "1":             # (rc7) the ingest
+            return 200, "ok sound %d packets, due +400 ms; here: playing; tsf %d, direct: " \
+                "nothing sent on" % (n, 10 ** 12 + pts)
+        return 200, "ok sound %d packets, due +400 ms; here: playing; sent on" % n
+
+    def take_frame(self, q, body, slow=True):
+        """a frame, as POST /stream/frame takes it (or a stream's record):
+        (code, text). slow: the reply waits out stall[k] and delay (a
+        request's; a stream's lines are held by its own loop)"""
+        import time
+        fp = self
+        with fp.lock:
+            k = len(fp.frames)
+            w, h = int(q.get("w", 0)), int(q.get("h", 0))
+            enc = q.get("e", "rle")
+            dec = jpeg_decode if enc == "jpeg" else rle_decode if enc == "rle" else None
+            px = dec(body, w, h) if dec and 1 <= w <= 512 and 1 <= h <= 64 else None
+            ok = px is not None
+            if fp.clock and q.get("due"):                       # (rc10) its lead here
+                q["_left"] = (int(q["due"]) - fake_tsf()) // 1000
+            fp.frames.append((w, h, int(q.get("pts", -1)), ok, enc, len(body)))
+            fp.queries.append(("frame", q))
+            if ok:
+                fp.last = (w, h, px)
+                fp.last_body = (enc, body)
+            code = fp.refuse.get(k)
+            stall = fp.stall.get(k, 0)
+        if slow and (stall or fp.delay):
+            time.sleep(stall + fp.delay)
+        if code:
+            return code[0], code[1]
+        if not ok:
+            return 400, "the body is not %s of exactly w x h pixels" % (
+                "a baseline JPEG" if enc == "jpeg" else "RLE")
+        if not fp.old and q.get("due"):                           # (rc7) a member
+            left = (int(q["due"]) - fake_tsf()) // 1000 if fp.clock else 390
+            if fp.clock and left < 0:                             # (rc9) as the panel
+                return 503, "late: due %+d ms here" % left
+            return 200, "ok seq %s, due %+d ms, %s %d B queued; direct, via %s" % (
+                q.get("seq"), left, enc, len(body), q.get("via", ""))
+        if not fp.old and q.get("direct") == "1":                 # (rc7) the ingest
+            return 200, "ok seq %d, due +400 ms, tsf %d, %s %d B queued; direct: nothing sent " \
+                "on" % (k + 1, 10 ** 12 + 1000 * int(q.get("pts", 0)), enc, len(body))
+        return 200, "ok seq %d, due +400 ms, %s %d B queued; last fan-out: unicast x1, %d ms, " \
+            "due %+d ms" % (k + 1, enc, len(body), 420 if fp.late else 3, -20 if fp.late else 396)
 
     def stats(self):
         with self.lock:

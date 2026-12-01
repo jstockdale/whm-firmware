@@ -58,6 +58,8 @@ TASKS = [
     ("keys_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(keys_tx_task,\s*"whm_keys_tx",\s*(\w+)'),
     # 0.76.0-rc3: the live sender - a cast's fan-out, off httpd
     ("live_tx_task",    "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(live_tx_task,\s*"whm_live_tx",\s*(\w+)'),
+    # 0.76.0-rc11: the stream - a cast's records, taken off httpd (THE STREAM)
+    ("push_task",       "main/http_svc.c",   r'xTaskCreatePinnedToCoreWithCaps\(\s*push_task,\s*"push_rx",\s*(\w+)'),
     # 0.76.0-rc6: 'media txbench' - its sender and its second sender
     ("txb_task",        "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(txb_task,\s*"whm_txb",\s*(\w+)'),
     ("txb_helper",      "main/sync.c",       r'xTaskCreatePinnedToCoreWithCaps\(txb_helper,\s*"whm_txb2",\s*(\w+)'),

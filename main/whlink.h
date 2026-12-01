@@ -13,4 +13,7 @@ void whm_whlink_status_print(void);
 void whm_whlink_status_line(char *out, size_t cap);
 void whm_whlink_sas_result(bool match);
 void whm_whlink_forget(void);                 /* erase the bond    */
+/* (0.76.0-rc11) what Bluetooth does with the one radio now, for the air's
+   line: "off", "on, idle", "on, advertising" or "on, connected" */
+const char *whm_whlink_radio_state(void);
 void whm_whlink_feed(bool on);                /* whmcast tunnel out */       /* from the UI BOOT button  */

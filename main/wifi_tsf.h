@@ -22,6 +22,15 @@ esp_err_t whm_wifi_clear(void);
 bool    whm_wifi_is_sta(void);
 bool    whm_wifi_connected(void);
 void    whm_wifi_status_print(void);
+/* (0.76.0-rc11) THE AIR: what this panel's own transmissions did (the Wi-Fi
+   driver's per-frame result), the aggregation it runs with, and Bluetooth's
+   share of the radio - one line ("  air: ...") for 'wifi air', 'media
+   status' and GET /stream/status; 'wifi ampdu tx|rx on|off' (next boot);
+   'wifi stats' (the driver's own counters, to the console) */
+void    whm_wifi_air_line(void);
+void    whm_wifi_air_counts(uint32_t *ok, uint32_t *fail);
+int     whm_wifi_ampdu_cmd(int argc, char **argv);
+void    whm_wifi_driver_stats(void);
 int     whm_wifi_scan_print(void);          /* returns AP count, -1 on error */
 int64_t whm_wifi_tsf_now(void);
 const char *whm_wifi_ssid(void);

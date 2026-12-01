@@ -20,6 +20,7 @@ import re
 import collections
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 
@@ -758,6 +759,165 @@ try:
     check(c1 and 6000 <= c1 <= 6500 and l1 is not None and 14 <= l1 <= 16 and mb.cap is None,
           "(rc10) the byte cap from the link: 15 ms + 4 ms a KB at 20 fps - %s B (latency %.1f ms, "
           "%.0f B a ms); sizes that do not vary: no cap (%s)" % (c1, l1 or -1, b1 or -1, mb.cap))
+    # ---- (0.76.0-rc11) THE STREAM. The owner's rc9 and rc10 probes: the
+    # panels took the frames on time and their replies did not always come
+    # back - a lost one came again only when the panel's TCP timer fired,
+    # 1.0-1.5 s later, hold after hold, and whmcast waited for each. To
+    # panels that say "push 1" whmcast opens one upload each (POST
+    # /stream/push) and writes records into it; nothing is waited for
+    def reset_push(on=True):
+        for f in (one, two, three):
+            f.push, f.stall, f.delay, f.push_break = on, {}, 0.0, set()
+            f.rate, f.read_hold = 0, {}
+            with f.lock:
+                f.streams.clear(); f.ends.clear()
+    reset_push()
+    rc, out = direct_cast("--size", "192x64")
+    m = re.search(r"done - (\d+) sent, (\d+) accepted", out)
+    sent = int(m.group(1)) if m else -1
+    fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+    sq = {f.name: [q for k, q in f.queries if k == "sound"] for f in (one, two, three)}
+    shape = all(len(v) == sent and all(
+        q.get("_push") == "1" and q["w"] == "64" and q["h"] == "64" and q["via"] == "One" and
+        q["x"] == str(64 * i) and q["e"] == "jpeg" for q in v)
+        for i, v in enumerate(fq.values()))
+    same = all([(q["seq"], q["due"], q["pts"]) for q in v] ==
+               [(q["seq"], q["due"], q["pts"]) for q in fq["One"]] for v in fq.values())
+    last_due = max(int(q["due"]) for q in fq["One"]) if fq["One"] else 0
+    check(rc == 0 and "streams (one upload a panel, no reply waited for)" in out and m and
+          int(m.group(2)) == sent and shape and same and
+          all(len(f.streams) == 1 and f.streams[0]["ended"] == "the end" for f in (one, two, three)) and
+          all(len(v) >= 5 and all(q.get("_push") == "1" for q in v) for v in sq.values()),
+          "(rc11) the stream: to panels that say \"push 1\" whmcast opens one upload each and "
+          "writes its frames and sound as records - every panel its strip with whmcast's due, via "
+          "One, one seq (%d frames, %s bundles a panel, one stream each, ended tidily)" % (
+              sent, sorted({len(v) for v in sq.values()})))
+    check(all(len(f.ends) == 1 and last_due < f.ends[0] <= last_due + 200000 for f in (one, two, three))
+          and len({f.ends[0] for f in (one, two, three)}) == 1,
+          "(rc11) ...its last record says when the cast is over: one TSF for every panel, a frame "
+          "after the last one's due (%s ms after)" % sorted({(f.ends[0] - last_due) // 1000 if f.ends
+                                                            else None for f in (one, two, three)}))
+    lf = [leads(f, "frame") for f in (one, two, three)]
+    check(all(x is not None and 1200 <= x <= 1310 for x in lf) and
+          len(re.findall(r"streamed - \d+ records in 1 stream; a frame waited", out)) == 3 and
+          "due left as the panel took them" in out,
+          "(rc11) ...the frames reach every panel the lead ahead (%s ms), and each panel's line "
+          "says its stream's figures" % lf)
+    # THE STALL ITSELF: every panel's lines back held 1.5 s, three times -
+    # the request's way loses the frames behind each hold; the stream none
+    reset_push()
+    for f in (one, two, three):
+        f.stall = {3: 1.5, 12: 1.5, 21: 1.5}
+    rc, out = direct_cast("--size", "192x64")
+    m = re.search(r"done - (\d+) sent, (\d+) accepted", out)
+    got_s = {f.name: len([q for k, q in f.queries if k == "frame"]) for f in (one, two, three)}
+    ok_s = rc == 0 and m and all(v == int(m.group(1)) for v in got_s.values()) and \
+        "past due before they went" not in out
+    rc2, out2 = direct_cast("--size", "192x64", "--transport", "request")
+    m2 = re.search(r"done - (\d+) sent, (\d+) accepted", out2)
+    got_r = {f.name: len([q for k, q in f.queries if k == "frame"]) for f in (one, two, three)}
+    check(ok_s and m2 and "sends a request a frame (--transport request)" in out2 and
+          "past due before they went" in out2 and
+          all(v <= int(m2.group(1)) - 5 for v in got_r.values()),
+          "(rc11) the replies held 1.5 s, three times, on every panel: the stream brings every "
+          "frame to every panel (%s of %s, none past due); a request a frame (--transport request, "
+          "rc10's way) loses those behind each hold (%s of %s)" % (
+              got_s, m.group(1) if m else "?", got_r, m2.group(1) if m2 else "?"))
+    # a slow link (Two takes its stream's bytes at a rate: fake_panel.rate).
+    # 36 KB/s: the cast at quality 90 is 45 (the frames 28, the sound 17) -
+    # Two's quality comes down until it fits, and nothing is late
+    def slow_cast(rate):
+        reset_push()
+        two.rate = rate
+        rc, out = direct_cast("--size", "192x64", "--qmin", "40")
+        two.rate = 0
+        qs = dict((n, (int(lo), int(hi))) for n, lo, hi in
+                  re.findall(r"whmcast:   (\w+): .*?quality (\d+)\.\.(\d+)", out))
+        lt = [int(q["_left"]) for k, q in two.queries if k == "frame" and "_left" in q]
+        n3 = len([q for k, q in three.queries if k == "frame"])
+        m = re.search(r"done - (\d+) sent", out)
+        return rc, out, qs, lt, n3, int(m.group(1)) if m else -1
+    rc, out, qs, lt, n3, sent = slow_cast(36000)
+    check(rc == 0 and qs.get("Two", (90, 90))[0] <= 80 and qs.get("Three") == (90, 90) and
+          n3 == sent and len(lt) >= sent - 3 and sum(1 for x in lt if x < 0) <= 2,
+          "(rc11) a stream over a slow link (Two takes 36 KB a second; the cast at quality 90 is "
+          "45): Two's quality comes down until its frames fit (%s) and they reach it in time (%d "
+          "of %d, %d late, the least due left %s ms); Three unharmed (%d frames, quality %s)" % (
+              "%d..%d" % qs.get("Two", (0, 0)), len(lt), sent, sum(1 for x in lt if x < 0),
+              min(lt) if lt else "?", n3, "%d..%d" % qs.get("Three", (0, 0))))
+    # 24 KB/s: slower than the cast at any quality (the sound alone is 17).
+    # What cannot be there by its due is dropped in whmcast, where the due is
+    # watched - a frame or two get through late while the way there is still
+    # being learned from the panel's lines (the panel shows none of them)
+    rc, out, qs, lt, n3, sent = slow_cast(24000)
+    late = sum(1 for x in lt if x < 0)
+    check(rc == 0 and qs.get("Two", (90, 90))[0] <= 70 and qs.get("Three") == (90, 90) and
+          n3 == sent and lt and late * 4 <= len(lt) and min(lt) > -400 and len(lt) < sent and
+          re.search(r"Two \d+ frames, .*?past due before they went", out) is not None,
+          "(rc11) ...and over one too slow for the cast at any quality (24 KB a second; the sound "
+          "alone is 17): what cannot be there by its due is dropped here, not sent late (%d of "
+          "%d went, %d of those reached it late - under a quarter, the least due left %s ms); "
+          "quality %s; Three unharmed (%d frames)" % (
+              len(lt), sent, late, min(lt) if lt else "?", "%d..%d" % qs.get("Two", (0, 0)), n3))
+    # A STALL IS NOT A SLOW LINK (the review of 2026-12-01, F1): Two takes
+    # nothing for 1.2 s, once - the stream rides it out (the frames behind
+    # it arrive with less left, all in time), and every frame AFTER it goes
+    # as before: none dropped here, the quality where it was. rc11's first
+    # guard read the way there off the frames that had sat the stall out,
+    # and dropped the 1.5 s after it
+    reset_push()
+    two.read_hold = {8: 1.2}
+    rc, out = direct_cast("--size", "192x64")
+    two.read_hold = {}
+    qs = dict((n, (int(lo), int(hi))) for n, lo, hi in
+              re.findall(r"whmcast:   (\w+): .*?quality (\d+)\.\.(\d+)", out))
+    lt = [int(q["_left"]) for k, q in two.queries if k == "frame" and "_left" in q]
+    m = re.search(r"done - (\d+) sent", out)
+    sent = int(m.group(1)) if m else -1
+    check(rc == 0 and len(lt) >= sent - 1 and sum(1 for x in lt if x < 0) == 0 and
+          qs.get("Two") == (90, 90) and lt and min(lt) < 400 and lt[-1] > 1200 and
+          "long waits ridden out" in out,
+          "(rc11) a stall is not a slow link: Two takes nothing for 1.2 s - the frames behind it "
+          "arrive with less left (the least %s ms), none late, and those after it go as before "
+          "(%d of %d reached it, the last with %s ms left; quality %s, the stall counted and "
+          "ridden out)" % (min(lt) if lt else "?", len(lt), sent, lt[-1] if lt else "?",
+                           "%d..%d" % qs.get("Two", (0, 0))))
+    # a stream that breaks: a new one, the cast goes on
+    reset_push()
+    three.push_break = {10}
+    rc, out = direct_cast("--size", "192x64")
+    n3 = len([q for k, q in three.queries if k == "frame"])
+    m = re.search(r"done - (\d+) sent", out)
+    check(rc == 0 and m and len(three.streams) == 2 and n3 >= int(m.group(1)) - 3 and
+          len(one.streams) == 1 and re.search(r"Three: streamed - \d+ records in 2 streams", out),
+          "(rc11) Three's stream breaks at its 11th frame: whmcast opens another and the cast "
+          "goes on (%d of %s frames reached it, 2 streams; One's 1)" % (n3, m.group(1) if m else "?"))
+    # a panel before rc11: the requests' way for the fleet, and said
+    reset_push()
+    two.push = False
+    rc, out = direct_cast("--size", "192x64")
+    check(rc == 0 and "sends a request a frame (1 of 3 panels are before 0.76.0-rc11 (no stream))"
+          in out and not one.streams and not three.streams and
+          len([q for k, q in two.queries if k == "frame"]) >= 25,
+          "(rc11) a panel before rc11 in the fleet: a request a frame to every panel, as rc10, "
+          "and whmcast says why")
+    # the records themselves
+    r1 = wc.push_record("frame", "/stream/frame?w=64&h=64&pts=1500&e=jpeg&x=128&due=1000000123456"
+                        "&via=One&seq=77", b"abc")
+    r2 = wc.push_record("sound", "/stream/audio?sid=4000000000&s=96000&pts=2000000&n=10&skip=312"
+                        "&due=1000000999999&via=One", b"wxyz")
+    r3 = wc.push_record("frame", "/stream/frame?w=192&h=64&pts=0&e=rle&due=5&via=One&seq=1", b"")
+    check(len(r1) == 35 and r1[:4] == b"WP\x01\x00" and
+          struct.unpack_from("<IqIIHHHBB", r1, 4) == (3, 1000000123456, 77, 1500, 64, 64, 128, 1, 0)
+          and r1[32:] == b"abc" and
+          struct.unpack_from("<2sBBIqIHHq", r2) == (b"WP", 2, 0, 4, 1000000999999, 4000000000, 312,
+                                                   10, 96000) and
+          struct.unpack_from("<HB", r3, 28) == (0xFFFF, 0) and
+          wc.push_end(123) == b"WP\xff\x00" + bytes(4) + struct.pack("<q", 123) + bytes(16),
+          "(rc11) a record is its 32-byte header and its payload: a frame's (seq, pts, w, h, its "
+          "strip's column - 0xFFFF the whole frame - JPEG or RLE), a sound's (sid, skip, packets, "
+          "the first sample), the end's (when)")
+    reset_push(False)
     for f in (one, two, three):
         f.clock, f.strip = False, None
     for f in (one, two, three):

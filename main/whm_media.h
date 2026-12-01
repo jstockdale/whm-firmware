@@ -82,6 +82,10 @@ bool      whm_media_busy_name(const char *name);  /* that file is open */
 void whm_media_poll(void);                 /* every loop iteration */
 void whm_media_tick(int64_t tf);           /* P_MEDIA: draw grid line tf */
 void whm_media_after_present(void);        /* P_MEDIA: SD work after flip */
+bool whm_media_line_open(int64_t tf);      /* (rc11) live, and line tf has no
+                                              frame yet: look again AT it */
+bool whm_media_line_late(int64_t tf);      /* ...that look: true = a frame that
+                                              came inside the lead was drawn */
 
 /* ---- LIVE producers --------------------------------------------------- */
 typedef enum {
@@ -127,6 +131,13 @@ int  whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
 int  whm_media_live_direct(const char *via, uint32_t seq, uint8_t enc, uint16_t w,
                            uint16_t h, uint16_t x0, int64_t due, const uint8_t *data,
                            uint32_t len);
+/* (0.76.0-rc11) the video is drawn this long AHEAD of its line and flipped
+   AT it (ui.c, P_MEDIA; the walker's lead): the copy and the blit fit in
+   it, a decode does not - that is done after the flip before
+   (whm_media_after_present) */
+#define WHM_MEDIA_AHEAD_US 8000LL
+/* (0.76.0-rc11) the sender's end: the lane `via` idles at the TSF `at` */
+void whm_media_live_end(const char *via, int64_t at);
 void whm_media_note_direct(void);          /* the ingest: one sent on by its sender */
 void whm_media_status_text(void);          /* (rc8) 'media status' + 'media sound' */
 bool whm_media_live_ready(void);           /* ring allocated (asks if not) */
@@ -172,6 +183,12 @@ typedef struct {
     uint8_t  last_enc;              /* the last frame shown: its coding */
     uint32_t last_bytes;            /*   and size */
     uint32_t dec_us, dec_us_max;    /* its decode (+ dither): last, worst */
+    uint32_t dec_ahead, dec_online; /* (rc11) live frames shown from a decode
+                                       ahead of their line / decoded on it */
+    uint32_t line_late;             /* ...of those on it: complete inside the
+                                       draw's lead, taken by the second look */
+    uint32_t line_missed;           /* decoded ahead, but the decode ran past
+                                       the frame's line: shown one line late */
     uint32_t jpeg_n, rle_n;         /* frames shown, by coding */
     bool     dither;                /* 'media dither' */
     /* the ingest panel's own (zero elsewhere) */

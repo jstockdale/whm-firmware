@@ -512,6 +512,19 @@ esp_err_t esp_wifi_disconnect(void)
     return ESP_OK;
 }
 
+esp_err_t esp_wifi_set_tx_done_cb(wifi_tx_done_cb_t cb)
+{
+    (void)cb;
+    return ESP_OK;
+}
+
+esp_err_t esp_wifi_statis_dump(uint32_t modules)
+{
+    (void)modules;
+    printf("wifi: a virtual panel has no radio - no driver counters\n");
+    return ESP_OK;
+}
+
 esp_err_t esp_wifi_set_ps(wifi_ps_type_t type)
 {
     s_ps = type;

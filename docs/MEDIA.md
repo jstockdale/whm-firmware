@@ -673,6 +673,234 @@ under the 300 ms that re-anchors, slewing back at 0.5 ms a second. Now an
 anchor the sound sets is provisional, and the first frame sets it again
 when it is over 30 ms off (the sound's line moves once, at the start).
 
+### The stream (0.76.0-rc11)
+
+The owner, on rc10's probe: "why are the panels stalling. can we fix the
+stall mechanism itself?" – "Root cause our panel stalls and fix it. Fix any
+other video performance issues or rendering bugs."
+
+**The stall, hold by hold.** rc10's probe (`whm-probe-rc10-023729`) logged
+every request. Read one at a time, the holds are not the network holding
+everything: the panel took each frame on time – its reply says how much of
+the due was left – and the *reply* came 1.0–1.5 s later. Every hold ends on
+that panel's own 500 ms grid, its frames' connection and its sound's
+released in the same instant, about 1.45 s after it began, and each panel
+has its own grid. That is lwIP's retransmission timer: it counts a round
+trip in slow ticks of 500 ms, on a LAN every round trip is 0 ticks, so its
+estimate never leaves the start value of 3 ticks – what a panel sent and
+the air lost, it sent again 1.0–1.5 s later. whmcast's own retransmission
+count stayed at 0–3 through those casts: the loss was one way. Of a panel's
+packets to the computer 1–2% were lost in a good run and 10–25% in a bad
+one (the pings say the same); the other way 0–3%. And whmcast waited for
+every reply before it sent the next frame: a few frames, a lost reply,
+1.45 s, again. A cast of 400 frames drew 38. No lead covers holds that come
+back to back – the ring reaches 1.5 s ahead.
+
+Why the panels' packets are lost is not known yet (below, "The air"). The
+cast no longer depends on it.
+
+**One upload a panel.** `POST /stream/push?via=<the lane's name>` (the
+token) takes a cast's frames and sound as one long upload, record after
+record, and answers nothing a frame waits for. Its `Content-Length` is as
+long as the cast may be (whmcast: 1 GiB, then a new stream). A record is a
+32-byte header, little-endian, and its payload:
+
+    0  'W' 'P'    2  kind: 1 frame, 2 sound, 0 nothing, 255 the end
+    3  0          4  u32 payload bytes      8  i64 due (the TSF, us)
+    a frame:  16 u32 seq   20 u32 pts (ms)   24 u16 w   26 u16 h
+              28 u16 x (the strip's first column; 0xFFFF: the whole frame)
+              30 u8 1 JPEG / 0 RLE           31 0
+    a sound:  16 u32 sid   20 u16 skip   22 u16 packets
+              24 i64 the first sample's index
+    the end:  its due is the TSF at which the cast is over (0: not said)
+
+– what `POST /stream/frame` and `/stream/audio` take with `due`, `via` and
+`seq` (the sender keeps the clock, rc9), by the same checks, into the same
+lane. The reply starts once the first record's first byte is there and
+does not end while the stream is open:
+
+    whm-push 1 One strip 0
+    s 4711 f 120 0 0 0 0 0 l 4 1262 1281 a 40 0 0 t 1234567890123
+    ...
+    end the end
+
+`s`: the last frame's seq; `f`: frames taken, had already, late, ring
+full, bad, other (since the stream opened); `l`: the frames since the line
+before, the least due left among them (ms; a late frame's is negative),
+its mean; `a`: bundles taken, late, refused; `t`: the TSF. A line goes
+every 200 ms that something came, and only if the socket takes it at once
+– a line the air loses holds up no frame, and the counts are since the
+start, so the next line has them. `x <why>` says the lane refuses this
+sender (at most once a second); `end <why>` as it closes. What flows back
+besides is TCP's own acknowledgements, and those are cumulative: a lost
+one is covered by the next. A lost packet of the upload is the computer's
+to send again – Linux does within tens of ms, inside the lead.
+
+On the panel the stream runs on a task of its own (made at the first
+stream and kept; its stack is PSRAM's), reading the socket itself: the
+server's one task stays free for the status, the clock and every other
+request, and the server's own read is not used (it posts an event to the
+system's loop for every call, and warns on every timeout – this read times
+out by design, every 100 ms the sender is quiet). One stream a panel: the
+same client opening another ends the one before; another client is refused
+while a cast is on, as ever. A refused stream is answered and closed – its
+body is never read away, as a refused upload's is (a stream's sender does
+not stop to listen). `GET /stream/clock` says `push 1`.
+
+**whmcast.** To a fleet whose panels all say `push 1`, each panel's sender
+opens one upload and writes its frames and sound into it in the order they
+come:
+
+    whmcast: the cast goes stamped: whmcast keeps the clock (...; lead 1300 ms, the sound's
+    1300 - the panels' ring 34 frames, 1500 ms ahead, quality adapting per panel 35..90) and
+    streams (one upload a panel, no reply waited for) to One, Two, Three ...
+    whmcast:   One: streamed - 500 records in 1 stream; a frame waited 1 ms to go (p95 2,
+    worst 9), due left as the panel took them 1297 ms (its lines' least 1262), the way there
+    3 ms at most; quality 90..90 (mean 90); TCP: 0 retransmitted, round trip 0 ms (p95 0)
+
+- **What waits, waits in whmcast.** No record is begun while more than
+  4 KB is unsent in the socket (a panel's window is 11.5 KB: under 16 KB
+  is ever on its way), so a frame's due is still watched while it waits,
+  and one whose due passes is dropped, not sent. The mark is whmcast's own
+  (it asks the kernel what is unsent); the socket's send buffer is made
+  large and is never what a record waits on – with the kernel's own mark
+  (`TCP_NOTSENT_LOWAT`) a record begun under it waited there for its second
+  half, and was written whole after its due.
+- **The way there.** Two measures. The kernel's: the bytes this connection
+  has out and unsent, at the rate they have been leaving – known before a
+  record is written, and held against every record. The panel's: its lines
+  say how much of the due was left as it took the frames, whmcast knows how
+  far ahead each was written, the difference is the way there (a quarter
+  more; it fades 1–1.5 s after the last line) – held only against a record
+  that had to wait for the socket. A frame that cannot be there by its due
+  is dropped here rather than sent late.
+- **A stall is not a slow link.** A stall (a packet the air lost, a radio
+  away) acknowledges nothing for its length and then everything; a slow
+  link acknowledges all the time, slowly. Nothing acknowledged for 300 ms
+  while bytes are out is a stall: counted ("long waits ridden out"), and
+  it moves nothing – not the quality, not the way there (the frames that
+  sat it out arrive with little left: measured from them the way there
+  *is* the stall), not what the panel's lines say of those frames. Three
+  stalls in eight frames are the link's own way, and count as a slow
+  link's waits. rc11 as first written measured the way there off the
+  frames behind a stall and held it against an empty socket: after a 1.2 s
+  stall the stream had ridden out (every frame behind it in time), it
+  dropped the next 1.5 s of frames and took the quality from 90 to 35 (the
+  review of 2026-12-01, F1; `tools_test.py`, "a stall is not a slow link").
+- **The quality** follows how long a frame waited to go (over 90% of the
+  frame interval, and staying there), a frame dropped here, a frame the
+  panel took with under 40% of the lead left or found late: down 10; up 3
+  after a second of frames that went at once.
+- **A refusal.** A panel that has no stream (404) gets a request a frame;
+  400, 401 and 409 end the cast as a refused request does; 503 is tried
+  again, and after eight in a row (2 s and more) that panel gets requests.
+- **A write that moves nothing for 1 s**: the connection is dropped and a
+  new one opened; the panel ends the old stream as the new one arrives.
+- **The end.** The stream's last record says when the cast is over: a
+  frame after the last one's due (below).
+- **The first frame.** The cast's anchor is set as its first frame
+  arrives, not before the source was opened – ffmpeg's start-up made the
+  first frame "more than a frame behind", skipped, every cast.
+- `--transport request` is rc10's way (a request a frame) on an rc11
+  fleet; a fleet with a panel before rc11 goes that way by itself, and
+  whmcast says why.
+
+The stall, reproduced (`tools/vfleet/vfleet.py cast`, the last two checks):
+every virtual panel loses 15% of its TCP packets to the computer and
+resends no sooner than 1.5 s (no tail-loss probe, no RACK – lwIP has
+neither). The same clip, 15 fps, 120 frames: a request a frame draws 58–81
+a panel; the stream 119–120. At 30% loss: 400 of 400.
+
+**The panel's own resends.** For whatever a panel still sends and the air
+loses – an ssh line, a file's last piece, a status – lwIP's timer runs
+every 100 ms (it was 250) and its first timeout is 400 ms (1500): 2 ticks
+of 200 ms, 0.2–0.4 s on a new connection. A long-lived one resends later:
+a round trip of 20–40 ms crosses a tick boundary now and then, each such
+sample raises the estimate, and it settles at 3–5 ticks – 1.0 s at most
+(rc10, by the same count of its 500 ms ticks: 2.5 s). That is the
+connection a request a frame keeps open (`--transport request`, a panel
+before rc11), and ssh. `tools/gates/lwip_rto_model.py` runs the estimator
+on the build's values, both ways. Two things the shorter timer brings: a
+panel's own connection attempt (an OTA pull, a file from a peer) gives up
+after about 5 s, not 18 (ESP-IDF's lwIP does not back off a SYN); and a
+client that stops reading what a panel sends it is dropped after about
+3 minutes, not 7.5.
+
+**The end on the show clock.** The owner: "the panels start and stop
+showing our pattern at slightly different times". A panel starts on its
+first frame's due – one instant on every panel that has it by then; a held
+reply cost a panel its first second. It went back to its pattern 3 s after
+its last frame *arrived*, on its own uptime. Now the lane is fresh until
+3 s after its last frame's *due* – one instant on every panel that took
+it – and a sender that knows its cast is over says when: the stream's last
+record, a frame after the last due, and every panel goes back at that TSF
+(on the virtual fleet: the three consoles in the same millisecond). Both
+are the cast's: gone when the lane changes hands, and an end is dropped by
+the first frame that completes after it (a new cast).
+
+**Decoded ahead of its line.** Until rc11 a live frame was decoded when
+its line came: the panel waited for the line, decoded (a strip 8–18 ms, a
+whole frame up to 52 on the bench), drew and flipped – each panel that
+long after the line, by its own strip's decode, and the picture that long
+behind the sound. The walker and the fire have long been drawn ahead and
+flipped *at* the line. Now, after each flip, the next frame the draw will
+take – the earliest due after the one on show – is decoded into a buffer
+of its own, if it will be done before that frame's draw begins (a third
+more than the last decode, and 1.5 ms); the draw that picks that frame
+copies it; and the video is drawn 8 ms ahead of its line and flipped at
+it. A frame that could not be decoded ahead (60 fps; a decode longer than
+the gap) is decoded on its line as before, begun 8 ms sooner.
+
+Three things keep that no worse than rc10 where the time is short (the
+first full gate run, and the review of 2026-12-01, F2):
+
+- *The line's second look.* The draw runs 8 ms before its line; a frame
+  that completes in those 8 ms (a fan-out's last fragment, a record after
+  a stall) would be passed over – rc10 looked *at* the line. When the first
+  look finds no frame for the line, the display task waits for the line
+  and looks once more; such a frame is decoded on its line. (The video
+  harness's bench-air: a 49 KB RLE frame's last fragment reaches Three
+  0–8 ms before its line – Three drew 0 of 22 without the second look.)
+- *The video's own frame wait.* The walker's wait skips a line whose lead
+  has begun: its frame is 8 ms of drawing made for that line. The video's
+  takes the first line after now – woken the lead before it, or at once.
+  A decode ahead that ran into the next line's lead (a frame far slower
+  than the one before it: a cut) would otherwise skip the very line its
+  frame is due on: 30 fps at decodes of 6 and 20 ms in turn showed every
+  other frame.
+- *A line late, once.* A frame whose decode ahead ran past its line itself
+  is shown on the next line if no frame is due there – rc10 would have
+  flipped it a whole decode late.
+
+`media status` counts all of it:
+
+           lines: 2778 decoded ahead of their line, 1 on it (1 of those came in the
+           last 8 ms before it); 0 a line late (their decode ahead ran past it)
+
+**The air.** What a panel's own transmissions did was nowhere on the
+panel. The Wi-Fi driver reports the frames it is done with – sent (the
+access point acknowledged it) or failed (its retries ran out) – and rc11
+counts them: `wifi air`, and the `air:` line of `media status` and `GET
+/stream/status`. (The hook is the driver's private one,
+`esp_wifi_set_tx_done_cb`; read from the library's code it is called for
+frames with one flag set, and which frames those are is not documented –
+the review of 2026-12-01, F8. The probe holds the count against a known
+number: a panel that answered N pings must have counted N transmissions
+at least.)
+
+      air: tx 48211 sent, 37 failed; ampdu tx on rx on; bluetooth off; rssi -50
+
+`wifi ampdu tx|rx on|off` (saved, from the next boot) turns the
+aggregation off for a test; `wifi stats` prints the driver's own counters
+(its buffers' failed allocations, its queues' retries and age-outs) to the
+console. The Wi-Fi buffers are back to Espressif's rule – no fewer static
+receive buffers than the block-ack window: 6 (they were 4, cut in the RAM audit of
+September); the dynamic ones and the transmit cache 32 (16). `ble` says `OFF`
+first when Bluetooth was never started – the owner's fleet since
+0.74.2-rc4; its "idle | window closed" read as a radio on and quiet.
+`tools/whm_watch.py` reads the new lines (`TX-FAILED n` beside a second;
+the totals in its summary and JSON).
+
 ### The frames
 
 - **JPEG** (`e=jpeg`): baseline (SOF0/SOF1), 8 bits, 1 or 3 components,

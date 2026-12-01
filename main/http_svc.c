@@ -1018,6 +1018,24 @@ static void rle_air_tail(void)
 
 /* the casting client: one at a time, until it idles (like the lane) */
 static struct { uint8_t a[16]; int64_t last_us; bool have; } s_cast;
+/* (rc11) the stream's task notes it too (THE STREAM, below): one lock */
+static portMUX_TYPE s_cast_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool cast_other(const uint8_t key[16], int64_t up)
+{
+    portENTER_CRITICAL(&s_cast_mux);
+    bool o = s_cast.have && memcmp(key, s_cast.a, 16) &&
+             up - s_cast.last_us < WHM_LIVE_IDLE_MS * 1000LL;
+    portEXIT_CRITICAL(&s_cast_mux);
+    return o;
+}
+static void cast_note(const uint8_t key[16], int64_t up)
+{
+    portENTER_CRITICAL(&s_cast_mux);
+    memcpy(s_cast.a, key, 16);
+    s_cast.last_us = up;
+    s_cast.have = true;
+    portEXIT_CRITICAL(&s_cast_mux);
+}
 static void peer_key(httpd_req_t *r, uint8_t key[16])
 {
     memset(key, 0, 16);
@@ -1199,7 +1217,7 @@ static esp_err_t h_status(httpd_req_t *req)
     if (!f) return send_code(req, "503 Service Unavailable", "no memory");
     FILE *old = stdout;
     stdout = f;
-    whm_media_status_text();
+    whm_media_status_text();             /* (rc11) the stream's line in it */
     fflush(f);
     stdout = old;
     long n = ftell(f);
@@ -1228,8 +1246,9 @@ static esp_err_t h_clock(httpd_req_t *req)
     /* (0.76.0-rc10) and what the sender may fill: the ring's slots (a
        frame holds one from its arrival until the next is shown) and the
        furthest ahead a due may be - whmcast sets its lead from them */
+    /* (0.76.0-rc11) and that it takes a stream (POST /stream/push) */
     char b[96];
-    snprintf(b, sizeof(b), "tsf %lld\nslots %d\nahead %d\n", (long long)t,
+    snprintf(b, sizeof(b), "tsf %lld\nslots %d\nahead %d\npush 1\n", (long long)t,
              WHM_LIVE_SLOTS, WHM_LIVE_AHEAD_MS);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, b);
@@ -1323,8 +1342,7 @@ static esp_err_t h_frame(httpd_req_t *req)
     uint8_t key[16];
     peer_key(req, key);
     int64_t up = esp_timer_get_time();
-    if (s_cast.have && memcmp(key, s_cast.a, 16) &&
-        up - s_cast.last_us < WHM_LIVE_IDLE_MS * 1000LL)
+    if (cast_other(key, up))
         return refuse(req, "409 Conflict", "another client is casting to "
                       "this panel (it frees after 3 s idle)");
     if (member && !via_known(via))           /* (rc7) */
@@ -1392,9 +1410,7 @@ static esp_err_t h_frame(httpd_req_t *req)
                 return send_code(req, "503 Service Unavailable", msg);
             }
         }
-        memcpy(s_cast.a, key, 16);
-        s_cast.last_us = up;
-        s_cast.have = true;
+        cast_note(key, up);
         whm_media_note_upload(enc, (uint32_t)len, (uint32_t)(u1 - u0), 0);
         snprintf(msg, sizeof(msg), "ok seq %lu, due +%d ms, %s %lu B %s; direct, "
                  "via %s\n", (unsigned long)dseq,
@@ -1441,9 +1457,7 @@ static esp_err_t h_frame(httpd_req_t *req)
                  rc == WHM_LV_E_NORING ? "no ring" : "clock");
         return send_code(req, "503 Service Unavailable", msg);
     }
-    memcpy(s_cast.a, key, 16);
-    s_cast.last_us = up;
-    s_cast.have = true;
+    cast_note(key, up);
     whm_media_note_upload(enc, (uint32_t)len, (uint32_t)(u1 - u0), wait_us);
     if (dflag) {                             /* (rc7) the sender sends it on */
         whm_sync_live_drop(slot);
@@ -1557,8 +1571,7 @@ static esp_err_t h_audio(httpd_req_t *req)
     uint8_t key[16];
     peer_key(req, key);
     int64_t up = esp_timer_get_time();
-    if (s_cast.have && memcmp(key, s_cast.a, 16) &&
-        up - s_cast.last_us < WHM_LIVE_IDLE_MS * 1000LL)
+    if (cast_other(key, up))
         return refuse(req, "409 Conflict", "another client is casting to "
                       "this panel (it frees after 3 s idle)");
     if (member && !via_known(via))           /* (rc7) */
@@ -1603,9 +1616,7 @@ static esp_err_t h_audio(httpd_req_t *req)
                  (int)(LA_MIN_LEAD_US / 1000));
         return send_code(req, "503 Service Unavailable", msg);
     }
-    memcpy(s_cast.a, key, 16);
-    s_cast.last_us = up;
-    s_cast.have = true;
+    cast_note(key, up);
     whm_la_rx(me, (uint32_t)sid, s0, due, (uint16_t)skip, s_ab, (int)len,
               (int)npk);                    /* this panel's own copy */
     int dg = member || dflag ? 0 :          /* (rc7) direct: nothing sent on */
@@ -1626,6 +1637,544 @@ static esp_err_t h_audio(httpd_req_t *req)
              as.state == 3 ? as.busy : "", as.state == 3 ? ")" : "", tail);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, msg);
+}
+
+/* ---- (0.76.0-rc11) THE STREAM: POST /stream/push?via=<the lane's name>
+   (the token) - a cast's frames and sound to this panel as ONE long upload,
+   record after record, and nothing waited for.
+
+   THE STALL IT ENDS (the owner's rc9 and rc10 probes; AUDIT, "0.76.0-rc11").
+   Until rc11 every frame and bundle was a request of its own, and whmcast
+   sent the next when the reply to the last had come. The panel took the
+   frame on time (its reply said the due left); the reply itself did not
+   always arrive - on the bench 1-2% of the panel's packets to the computer
+   are lost in a good run and 10-25% in a bad one, the other direction 0-3%
+   - and a lost reply is sent again only when lwIP's retransmission timer
+   fires: 1.0-1.5 s (three 500 ms ticks). Every hold in the probes' logs
+   ends on that panel's own 500 ms grid, its frames' and its sound's
+   connection released in the same instant, ~1.45 s after it began: a few
+   frames, a lost reply, 1.45 s, again - a cast of 400 frames drew 38. No
+   lead covers holds that come back to back (the ring's reach is 1.5 s).
+   Here the panel answers nothing a frame waits for: what flows back is
+   TCP's own ACKs (cumulative - a lost one is covered by the next) and a
+   line of counters five times a second, written only if the socket takes
+   it at once. A lost packet of the upload is the sender's to resend, and
+   Linux does in tens of ms - inside the lead.
+
+   The request: Content-Length as large as the cast may be (whmcast: 1 GiB,
+   then a new stream); the body is records, each a 32-byte header (little-
+   endian) and its payload:
+       0  'W' 'P'      2  kind (1 frame, 2 sound, 0 nothing, 255 the end -
+                          its due the TSF at which the cast is over)
+       3  0            4  u32 payload bytes       8  i64 due (the TSF, us)
+     a frame:  16 u32 seq   20 u32 pts (ms)   24 u16 w   26 u16 h
+               28 u16 x (the strip's first column; 0xFFFF: the whole frame)
+               30 u8 1 JPEG / 0 RLE          31 0
+     a sound:  16 u32 sid   20 u16 skip   22 u16 packets   24 i64 s (the
+               first sample's index)
+   - what POST /stream/frame and /stream/audio take with due, via and seq
+   (the sender keeps the clock: rc9), by the same checks, into the same
+   lane. The reply starts at once and never ends while the stream is open:
+   "whm-push 1 <name> strip <n>", then every 200 ms that something came
+       s <last seq> f <taken> <had already> <late> <ring full> <bad>
+         <other> l <frames since the line before, taken or late> <their
+         least due left, ms - a late one's is negative> <its mean> a
+         <bundles taken> <late> <bad> t <the TSF now>
+   (counts since the stream opened), "x <why>" when the lane refuses this sender (at most one a
+   second), and "end <why>" as it closes. One stream a panel: the same
+   client opening another ends the one before (its connection broke); any
+   other client is refused while a cast is on, as ever. It runs on a task
+   of its own (a PSRAM stack, as /fw's; made once and kept): the server's
+   one task stays free for the status, the clock and every other request. */
+#define PUSH_HDR      32
+#define PUSH_STACK    5120
+#define PUSH_IDLE_US  5000000LL        /* nothing whole this long: it ends */
+#define PUSH_TICK_US  200000LL         /* the counters' line */
+enum { PK_NOP = 0, PK_FRAME = 1, PK_SOUND = 2, PK_END = 255 };
+typedef struct {
+    uint32_t f_ok, f_dup, f_late, f_full, f_bad, f_other;
+    uint32_t a_ok, a_late, a_bad, a_other;
+    uint32_t seq, recs;
+    uint64_t bytes;
+} push_cnt_t;
+typedef struct { httpd_req_t *r; char via[16]; uint8_t key[16]; } push_job_t;
+static portMUX_TYPE s_push_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    bool open, stop;
+    uint32_t streams;                   /* opened since boot */
+    push_cnt_t c;                       /* the open one's, or the last's */
+    char who[20], why[40];
+} s_push;
+/* the stream's own buffer (PSRAM): a bundle's payload, and where a payload
+   that is not kept is read away. Never the server's drain buffer - that is
+   the server task's, and it writes a status into it meanwhile */
+EXT_RAM_BSS_ATTR static uint8_t s_push_buf[WHM_LA_BODY_MAX];
+
+static uint32_t rd32(const uint8_t *p)
+{ return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static int64_t rd64(const uint8_t *p)
+{ return (int64_t)((uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32); }
+
+typedef struct {
+    httpd_req_t *r;
+    int fd;
+    char via[16];
+    uint8_t key[16];
+    push_cnt_t c;
+    int64_t last_rec_us, last_line_us, last_x_us;
+    int32_t left_min;
+    int64_t left_sum;
+    uint32_t left_n;
+    bool dirty;
+    char ob[320];                       /* lines the socket has not taken */
+    int ob_n;
+    uint8_t pre[128];                   /* what the server read past the headers */
+    int pre_n, pre_off;
+    const char *end;                    /* why it ends (NULL: it goes on) */
+} push_t;
+
+/* the lines back: only what the socket takes now - never waited for */
+static void push_flush(push_t *p)
+{
+    while (p->ob_n > 0) {
+        int n = send(p->fd, p->ob, (size_t)p->ob_n, MSG_DONTWAIT);
+        if (n <= 0) return;             /* full, or gone: the reads will say */
+        memmove(p->ob, p->ob + n, (size_t)(p->ob_n - n));
+        p->ob_n -= n;
+    }
+}
+static void push_say(push_t *p, const char *line)
+{
+    int n = (int)strlen(line);
+    push_flush(p);
+    if (n > (int)sizeof(p->ob) - p->ob_n) return;   /* the counts are since
+                                           the start: the next line has them */
+    memcpy(p->ob + p->ob_n, line, (size_t)n);
+    p->ob_n += n;
+    push_flush(p);
+}
+static void push_tick(push_t *p, bool force)
+{
+    int64_t up = esp_timer_get_time();
+    portENTER_CRITICAL(&s_push_mux);
+    s_push.c = p->c;
+    bool stop = s_push.stop;
+    portEXIT_CRITICAL(&s_push_mux);
+    if (stop && !p->end) p->end = "a new stream took its place";
+    if (!p->end && up - p->last_rec_us > PUSH_IDLE_US) p->end = "idle";
+    if (!force && (!p->dirty || up - p->last_line_us < PUSH_TICK_US)) {
+        push_flush(p);
+        return;
+    }
+    char l[200];
+    snprintf(l, sizeof(l), "s %lu f %lu %lu %lu %lu %lu %lu l %lu %ld %ld a %lu %lu %lu t "
+             "%lld\n", (unsigned long)p->c.seq, (unsigned long)p->c.f_ok,
+             (unsigned long)p->c.f_dup, (unsigned long)p->c.f_late,
+             (unsigned long)p->c.f_full, (unsigned long)p->c.f_bad,
+             (unsigned long)p->c.f_other, (unsigned long)p->left_n,
+             (long)(p->left_n ? p->left_min : 0),
+             (long)(p->left_n ? p->left_sum / p->left_n : 0),
+             (unsigned long)p->c.a_ok, (unsigned long)p->c.a_late,
+             (unsigned long)(p->c.a_bad + p->c.a_other),
+             (long long)whm_wifi_tsf_now());
+    push_say(p, l);
+    p->last_line_us = up;
+    p->left_n = 0;
+    p->left_sum = 0;
+    p->dirty = false;
+}
+/* the lane refuses this sender: said at most once a second */
+static void push_x(push_t *p, const char *why)
+{
+    int64_t up = esp_timer_get_time();
+    if (p->last_x_us && up - p->last_x_us < 1000000LL) return;
+    p->last_x_us = up;
+    char l[160];
+    snprintf(l, sizeof(l), "x %.150s\n", why);
+    push_say(p, l);
+}
+/* THE SOCKET ITSELF, not httpd_req_recv: the server's read posts an event
+   to the system's event loop for every call (IDF 5.5: an allocation and a
+   queue send each, no way to turn it off) and logs a warning for every
+   read that times out - and this one times out by design, every 100 ms the
+   sender is quiet, to look at the counters' line and the end. What the
+   server had read past the headers (its parser reads in blocks of 128
+   bytes; it calls a POST's handler once the body's first byte is there) is
+   taken from it once, at the start (push_task), and served first.
+   > 0: bytes; 0: the sender closed; -1: nothing yet; -2: it broke */
+static int push_recv(push_t *p, uint8_t *buf, size_t want)
+{
+    if (p->pre_off < p->pre_n) {
+        size_t n = (size_t)(p->pre_n - p->pre_off);
+        if (n > want) n = want;
+        memcpy(buf, p->pre + p->pre_off, n);
+        p->pre_off += (int)n;
+        return (int)n;
+    }
+    int n = recv(p->fd, buf, want, 0);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? -1 : -2;
+    return n;
+}
+/* len bytes into buf (NULL: read and dropped); false: the stream is over
+   (p->end says why). The socket's read waits 100 ms at most, so the
+   counters' line and the end are looked at between */
+static bool push_rd(push_t *p, uint8_t *buf, size_t len)
+{
+    size_t got = 0;
+    while (got < len) {
+        size_t want = len - got;
+        if (!buf && want > sizeof(s_push_buf)) want = sizeof(s_push_buf);
+        int n = push_recv(p, buf ? buf + got : s_push_buf, want);
+        if (n == -1) {
+            push_tick(p, false);
+            if (p->end) return false;
+            continue;
+        }
+        if (n <= 0) { p->end = n == 0 ? "the sender closed" : "the connection broke"; return false; }
+        got += (size_t)n;
+        if (got < len) {                /* a long payload: look between */
+            push_tick(p, false);
+            if (p->end) return false;
+        }
+    }
+    return true;
+}
+/* a frame's record: h_frame's checks for a frame with due, via and seq */
+static bool push_frame(push_t *p, const uint8_t *h, uint32_t len, int64_t due)
+{
+    uint32_t seq = rd32(h + 16);
+    uint16_t w = rd16(h + 24), hh = rd16(h + 26), x = rd16(h + 28);
+    uint8_t enc = h[30] == 1 ? WHM_LIVE_ENC_JPEG : WHM_LIVE_ENC_RLE;
+    bool whole = x == 0xFFFF;
+    const char *x_why = NULL;
+    bool bad = h[30] > 1 || !seq || due <= 0 || w < 1 || w > WHM_MEDIA_MAX_W ||
+               hh < 1 || hh > WHM_MEDIA_MAX_H ||
+               (!whole && (uint32_t)x + w > WHM_MEDIA_MAX_W) ||
+               len > whm_media_frame_max(enc, w, hh);
+    if (!bad && !whole) {
+        const long xoff = (long)whm_ui_strip_idx() * 64;
+        if (x > xoff || (long)x + w <= xoff) x_why = "409 strip mismatch: this "
+            "panel does not show those columns";
+    }
+    if (!bad && !x_why && whm_wifi_tsf_now() <= 0)
+        x_why = "503 no show clock (TSF) on this panel - is it on Wi-Fi?";
+    int slot = -1;
+    uint8_t *buf = bad || x_why ? NULL : whm_sync_live_take(200, &slot);
+    int64_t u0 = esp_timer_get_time();
+    if (!push_rd(p, buf, len)) {        /* its payload, whatever became of it */
+        whm_sync_live_drop(slot);
+        return false;
+    }
+    int64_t u1 = esp_timer_get_time();
+    p->c.seq = seq;
+    if (bad) { p->c.f_bad++; return true; }
+    if (x_why) { p->c.f_other++; push_x(p, x_why); return true; }
+    if (!buf) { p->c.f_other++; push_x(p, "503 no buffer for the frame (PSRAM)"); return true; }
+    if (!whm_media_frame_check(enc, buf, len, w, hh)) {
+        whm_sync_live_drop(slot);
+        p->c.f_bad++;
+        return true;
+    }
+    for (int k = 0; k < 50 && !whm_media_live_ready(); k++)
+        vTaskDelay(pdMS_TO_TICKS(10));       /* the UI task allocates it */
+    if (!whm_media_live_ready()) {
+        whm_sync_live_drop(slot);
+        p->c.f_other++;
+        push_x(p, "503 live ring not ready (PSRAM)");
+        return true;
+    }
+    int rc = whm_media_live_direct(p->via, seq, enc, w, hh, whole ? 0 : x, due,
+                                   buf, len);
+    whm_sync_live_drop(slot);
+    if (rc >= 0 || rc == WHM_LV_E_LATE) {   /* how far ahead it came (late: behind) -
+                                           the sender's measure of the way here */
+        int32_t left = (int32_t)((due - whm_wifi_tsf_now()) / 1000);
+        if (!p->left_n || left < p->left_min) p->left_min = left;
+        p->left_sum += left;
+        p->left_n++;
+    }
+    if (rc == WHM_LV_E_DUP) p->c.f_dup++;
+    else if (rc == WHM_LV_E_LATE) p->c.f_late++;
+    else if (rc == WHM_LV_E_FULL) p->c.f_full++;
+    else if (rc == WHM_LV_E_SHAPE || rc == WHM_LV_E_MISMATCH) p->c.f_bad++;
+    else if (rc < 0) {
+        p->c.f_other++;
+        push_x(p, rc == WHM_LV_E_MUTED ? "409 stopped on this panel ('media "
+               "live' there, or pause 3 s)" :
+               rc == WHM_LV_E_SENDER || rc == WHM_LV_E_OTHER ? "409 another "
+               "panel is casting to the fleet - wait until it idles 3 s (one lane)" :
+               rc == WHM_LV_E_AHEAD ? "503 too far ahead: a due past this "
+               "panel's reach" : "503 frame not queued (no ring, or the clock)");
+    } else {
+        p->c.f_ok++;
+        whm_media_note_upload(enc, len, (uint32_t)(u1 - u0), 0);
+    }
+    if (rc >= 0 || rc == WHM_LV_E_DUP || rc == WHM_LV_E_LATE) cast_note(p->key, esp_timer_get_time());
+    return true;
+}
+/* a sound's record: h_audio's checks for a bundle with due and via */
+static bool push_sound(push_t *p, const uint8_t *h, uint32_t len, int64_t due)
+{
+    uint8_t *s_pb = s_push_buf;
+    uint32_t sid = rd32(h + 16);
+    uint16_t skip = rd16(h + 20), npk = rd16(h + 22);
+    int64_t s0 = rd64(h + 24);
+    if (!push_rd(p, s_pb, len)) return false;          /* len <= its size: run() */
+    if (due <= 0 || s0 < 0 || s0 > (1LL << 52) || npk < 1 || npk > WHM_LA_POST_MAX ||
+        skip > WHM_LA_SKIP_MAX || !whm_la_bundle_ok(s_pb, (int)len, (int)npk)) {
+        p->c.a_bad++;
+        return true;
+    }
+    int64_t now = whm_wifi_tsf_now();
+    int g = whm_media_live_audio_gate(p->via);
+    if (g || now <= 0) {
+        p->c.a_other++;
+        push_x(p, now <= 0 ? "503 no show clock (TSF) on this panel" :
+               g == WHM_LV_E_MUTED ? "409 stopped on this panel ('media live' "
+               "there, or pause 3 s)" : "409 another panel is casting to the "
+               "fleet - wait until it idles 3 s (one lane)");
+        return true;
+    }
+    if (due < now || due > now + WHM_LIVE_AHEAD_MS * 1000LL) {
+        p->c.a_late++;                  /* already due, or past the slots' reach */
+        return true;
+    }
+    whm_la_rx(p->via, sid, s0, due, skip, s_pb, (int)len, (int)npk);
+    p->c.a_ok++;
+    cast_note(p->key, esp_timer_get_time());
+    return true;
+}
+/* one stream, start to end - on THE task (push_task): the one task that
+   ever touches s_p */
+static void push_complete_work(void *arg)     /* on the server's task */
+{
+    httpd_req_async_handler_complete((httpd_req_t *)arg);
+}
+static void push_run(const push_job_t *j)
+{
+    EXT_RAM_BSS_ATTR static push_t s_p;
+    push_t *p = &s_p;
+    memset(p, 0, sizeof(*p));
+    p->r = j->r;
+    p->fd = httpd_req_to_sockfd(j->r);
+    memcpy(p->via, j->via, sizeof(p->via));
+    memcpy(p->key, j->key, sizeof(p->key));
+    httpd_handle_t hd = p->r->handle;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 }, tv0 = { 0 };
+    socklen_t tl = sizeof(tv0);
+    getsockopt(p->fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, &tl);
+    setsockopt(p->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    p->last_rec_us = esp_timer_get_time();
+    {   /* the server's own buffer, once (push_recv) */
+        int n = httpd_req_recv(p->r, (char *)p->pre, sizeof(p->pre));
+        p->pre_n = n > 0 ? n : 0;
+    }
+    char l[120];
+    snprintf(l, sizeof(l), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+             "Connection: close\r\n\r\nwhm-push 1 %s strip %u\n",
+             whm_sync_node_name(), (unsigned)whm_ui_strip_idx());
+    push_say(p, l);
+    uint8_t h[PUSH_HDR];
+    while (!p->end) {
+        if (!push_rd(p, h, PUSH_HDR)) break;
+        uint32_t len = rd32(h + 4);
+        if (h[0] != 'W' || h[1] != 'P' || h[3] ||
+            (h[2] == PK_FRAME ? !len || len > WHM_MEDIA_FRAME_MAX :
+             h[2] == PK_SOUND ? !len || len > WHM_LA_BODY_MAX :
+             h[2] == PK_NOP || h[2] == PK_END ? len != 0 : true)) {
+            p->end = "not a record (the stream is out of step)";
+            break;
+        }
+        p->c.recs++;
+        p->c.bytes += PUSH_HDR + len;
+        p->last_rec_us = esp_timer_get_time();
+        if (h[2] == PK_END) {           /* its due: when the cast is over on
+                                           every panel (0: not said) */
+            whm_media_live_end(p->via, rd64(h + 8));
+            p->end = "the end";
+            break;
+        }
+        if (h[2] == PK_FRAME && !push_frame(p, h, len, rd64(h + 8))) break;
+        if (h[2] == PK_SOUND && !push_sound(p, h, len, rd64(h + 8))) break;
+        p->last_rec_us = esp_timer_get_time();
+        p->dirty = true;
+        push_tick(p, false);
+    }
+    push_tick(p, true);
+    snprintf(l, sizeof(l), "end %.100s\n", p->end ? p->end : "?");
+    push_say(p, l);
+    bool tidy = p->end && !strcmp(p->end, "the end");
+    char who[20];
+    peer_str(p->r, who, sizeof(who));
+    printf("push: %s's stream ended (%s) - %lu frames taken, %lu late, %lu had "
+           "already, %lu refused; %lu bundles\n", who, p->end ? p->end : "?",
+           (unsigned long)p->c.f_ok, (unsigned long)p->c.f_late,
+           (unsigned long)p->c.f_dup,
+           (unsigned long)(p->c.f_full + p->c.f_bad + p->c.f_other),
+           (unsigned long)p->c.a_ok);
+    /* a sender that is still there and still sending (it lost step, or went
+       quiet) gets the last lines: FIN first, then read away until it closes
+       (1.5 s) - a close with unread bytes is a reset. Not one that is gone,
+       or whose next stream waits for this one's end (h_push) */
+    bool gone = p->end && (!strcmp(p->end, "the sender closed") ||
+                           !strcmp(p->end, "the connection broke") ||
+                           !strcmp(p->end, "a new stream took its place"));
+    if (!tidy && !gone) {
+        shutdown(p->fd, SHUT_WR);
+        int64_t until = esp_timer_get_time() + 1500000;
+        while (esp_timer_get_time() < until) {
+            int n = recv(p->fd, s_push_buf, sizeof(s_push_buf), 0);
+            if (n == 0) break;
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+        }
+    }
+    setsockopt(p->fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+    int fd = p->fd;
+    httpd_req_t *r = p->r;
+    /* the body's rest is no request: the session is closed, and only then
+       is the request given back - both as the server task's own work, in
+       that order. Given back from here at once, the server could look at
+       the socket again (a sender still flushing records) before the close
+       it had queued came up behind an older message: records read as a
+       request, the session deleted, its slot taken by a new connection -
+       and the close, late, deleting that one (the review of 2026-12-01,
+       F7: needs an OTA pull's message in the queue at a stream's end) */
+    (void)httpd_sess_trigger_close(hd, fd);
+    if (httpd_queue_work(hd, push_complete_work, r) != ESP_OK)
+        httpd_req_async_handler_complete(r);
+    portENTER_CRITICAL(&s_push_mux);          /* the last thing: the next one may
+                                                 start (h_push waits for this) */
+    s_push.c = p->c;
+    strlcpy(s_push.why, p->end ? p->end : "?", sizeof(s_push.why));
+    s_push.open = false;
+    s_push.stop = false;
+    portEXIT_CRITICAL(&s_push_mux);
+}
+/* THE task: made at the first stream and kept (its stack is PSRAM's; a
+   task that deletes itself needs a helper task from internal RAM each time
+   - IDF aborts if it cannot make one - and a stream opens on every cast).
+   It sleeps until h_push leaves it a stream (s_push_job) */
+static TaskHandle_t s_push_th;
+static push_job_t s_push_job;
+static bool s_push_job_set;
+static void push_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        push_job_t j;
+        bool have;
+        portENTER_CRITICAL(&s_push_mux);
+        have = s_push_job_set;
+        j = s_push_job;
+        s_push_job_set = false;
+        portEXIT_CRITICAL(&s_push_mux);
+        if (have) push_run(&j);
+    }
+}
+/* a stream refused: the answer and the close - its body is never read away
+   (refuse() reads a refused upload's body, up to 64 MiB and 60 s, so the
+   client gets the reason instead of a reset: a stream's sender does not
+   stop to listen, and one that named a Content-Length under 64 MiB would
+   have held the server's only task for the minute, every 0.25 s again -
+   the review of 2026-12-01, F3. whmcast names 1 GiB) */
+static esp_err_t push_refuse(httpd_req_t *r, const char *status, const char *msg)
+{
+    httpd_resp_set_hdr(r, "Connection", "close");
+    send_code(r, status, msg);
+    linger_close(r);
+    return ESP_FAIL;                       /* httpd closes the session */
+}
+
+static esp_err_t h_push(httpd_req_t *req)
+{
+    stream_nodelay(req);
+    if (!tok_ok(req))
+        return push_refuse(req, "401 Unauthorized", TOK_REFUSAL);
+    char q[96], via[16] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK || !via_get(q, via))
+        return push_refuse(req, "400 Bad Request", "a stream takes via (the lane's "
+                      "name: a panel of the fleet)");
+    if (req->content_len < PUSH_HDR)
+        return push_refuse(req, "400 Bad Request", "a stream's Content-Length is as "
+                      "long as the cast may be (records: docs/MEDIA.md)");
+    if (!via_known(via))
+        return push_refuse(req, "409 Conflict", VIA_UNKNOWN);
+    uint8_t key[16];
+    peer_key(req, key);
+    int64_t up = esp_timer_get_time();
+    if (cast_other(key, up))
+        return push_refuse(req, "409 Conflict", "another client is casting to "
+                      "this panel (it frees after 3 s idle)");
+    /* one stream: this sender's last one ends (its connection broke, or it
+       opened the next before the Content-Length ran out) */
+    bool mine = false;
+    for (int k = 0; k < 150 && !mine; k++) {
+        portENTER_CRITICAL(&s_push_mux);
+        if (!s_push.open) { s_push.open = mine = true; s_push.stop = false; }
+        else s_push.stop = true;
+        portEXIT_CRITICAL(&s_push_mux);
+        if (!mine) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!mine)
+        return push_refuse(req, "503 Service Unavailable", "the stream before has "
+                      "not ended (1.5 s) - retry");
+    if (!s_push_th && xTaskCreatePinnedToCoreWithCaps(
+            push_task, "push_rx", PUSH_STACK, NULL, 5, &s_push_th, tskNO_AFFINITY,
+            MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_push_th = NULL;
+        portENTER_CRITICAL(&s_push_mux);
+        s_push.open = false;
+        portEXIT_CRITICAL(&s_push_mux);
+        return push_refuse(req, "503 Service Unavailable", "no memory for the "
+                      "stream's task");
+    }
+    httpd_req_t *copy = NULL;
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
+        portENTER_CRITICAL(&s_push_mux);
+        s_push.open = false;
+        portEXIT_CRITICAL(&s_push_mux);
+        return push_refuse(req, "503 Service Unavailable", "no memory for the stream");
+    }
+    char who[20];
+    peer_str(req, who, sizeof(who));
+    portENTER_CRITICAL(&s_push_mux);
+    s_push.streams++;
+    memset(&s_push.c, 0, sizeof(s_push.c));
+    s_push.why[0] = 0;
+    strlcpy(s_push.who, who, sizeof(s_push.who));
+    s_push_job.r = copy;
+    memcpy(s_push_job.via, via, sizeof(s_push_job.via));
+    memcpy(s_push_job.key, key, sizeof(s_push_job.key));
+    s_push_job_set = true;
+    portEXIT_CRITICAL(&s_push_mux);
+    xTaskNotifyGive(s_push_th);
+    return ESP_OK;                   /* the stream's task answers */
+}
+/* 'media status' and GET /stream/status: the stream's line */
+void whm_http_push_status_text(void)
+{
+    push_cnt_t c;
+    bool open;
+    uint32_t n;
+    char who[20], why[40];
+    portENTER_CRITICAL(&s_push_mux);
+    c = s_push.c; open = s_push.open; n = s_push.streams;
+    strlcpy(who, s_push.who, sizeof(who));
+    strlcpy(why, s_push.why, sizeof(why));
+    portEXIT_CRITICAL(&s_push_mux);
+    whm_wifi_air_line();                 /* this panel's transmissions */
+    if (!n) { printf("  push: no stream yet (POST /stream/push)\n"); return; }
+    printf("  push: %s from %s, streams %lu, records %lu (%llu KB): frames %lu "
+           "taken, %lu had already, %lu late, %lu ring full, %lu bad, %lu other; "
+           "bundles %lu taken, %lu late, %lu refused%s%s\n", open ? "open" : "closed",
+           who, (unsigned long)n, (unsigned long)c.recs,
+           (unsigned long long)(c.bytes / 1024), (unsigned long)c.f_ok,
+           (unsigned long)c.f_dup, (unsigned long)c.f_late, (unsigned long)c.f_full,
+           (unsigned long)c.f_bad, (unsigned long)c.f_other, (unsigned long)c.a_ok,
+           (unsigned long)c.a_late, (unsigned long)(c.a_bad + c.a_other),
+           why[0] ? "; ended: " : "", why);
 }
 
 /* ---- upload: PUT /media/<name> with the write token (0.74.2; 0.74.1 used
@@ -2212,7 +2761,8 @@ esp_err_t whm_http_start(void)
     if (s_srv) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    cfg.max_uri_handlers = 14;            /* 11 since rc4; (rc7) 12; (rc8) 13; (rc9) 14, full */
+    cfg.max_uri_handlers = 15;            /* 11 since rc4; (rc7) 12; (rc8) 13; (rc9) 14;
+                                             (rc11) 15, full */
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     /* 6 KB (0.74.2; 4 KB before): h_upload's worst path mounts the card
        under upload_busy -> whm_mp3_scan, and h_media and h_root measured
@@ -2260,6 +2810,9 @@ esp_err_t whm_http_start(void)
     httpd_uri_t u14 = { .uri = "/stream/clock", .method = HTTP_GET,
                         .handler = h_clock };          /* (rc9) the sender's clock */
     httpd_register_uri_handler(s_srv, &u14);
+    httpd_uri_t u15 = { .uri = "/stream/push", .method = HTTP_POST,
+                        .handler = h_push };           /* (rc11) the stream */
+    httpd_register_uri_handler(s_srv, &u15);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }

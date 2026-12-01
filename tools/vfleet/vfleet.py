@@ -1684,9 +1684,11 @@ def _media_counts(p):
     dn = re.search(r"direct: (\d+) of them stamped here", t)
     di = re.search(r"direct: (\d+) of them sent here", t)
     fan = re.search(r"^fan-out: (\d+) sent", t, re.M)
+    ln = re.search(r"lines: (\d+) decoded ahead of their line, (\d+) on it", t)   # (rc11)
     return {"shown": int(r.group(2)) if r else -1, "pk_in": int(pk.group(1)) if pk else 0,
             "dn": int(dn.group(1)) if dn else 0, "di": int(di.group(1)) if di else 0,
-            "fan": int(fan.group(1)) if fan else 0}
+            "fan": int(fan.group(1)) if fan else 0,
+            "ahead": int(ln.group(1)) if ln else 0, "online": int(ln.group(2)) if ln else 0}
 
 
 def cmd_cast(a):
@@ -1780,6 +1782,28 @@ def cmd_cast(a):
                       "strips: (rc10) every panel said its ring (34 frames, 1500 ms ahead) and "
                       "whmcast's lead fits it: %d ms at %d fps" % (lw, a.fps))
             if mode in ("direct", "strips"):     # (rc9) stamped by whmcast
+                # (rc11) THE STREAM: one upload a panel; its last record ends
+                # the cast on every panel at one TSF; frames decoded ahead
+                ends = []
+                for p in fleet.panels:
+                    with p.lk:
+                        e = [t for t, x in p.lines if "cast ended (its sender said when)" in x]
+                    ends.append(e[-1] if e else None)
+                spread = max(ends) - min(ends) if all(x is not None for x in ends) else None
+                check("streams (one upload a panel, no reply waited for)" in out and
+                      len(re.findall(r"streamed - \d+ records in 1 stream;", out)) == len(fleet.panels),
+                      "%s: (rc11) whmcast streams - one upload a panel, and each panel's line "
+                      "says its stream's figures" % mode)
+                check(spread is not None and spread < 0.06,
+                      "%s: (rc11) the cast ended on every panel at the sender's word, together "
+                      "(their consoles said so within %s ms of each other)" % (
+                          mode, "?" if spread is None else "%.0f" % (spread * 1000)))
+                tot_sh = sum(d[p.name]["shown"] for p in fleet.panels)
+                tot_ah = sum(d[p.name]["ahead"] for p in fleet.panels)
+                tot_on = sum(d[p.name]["online"] for p in fleet.panels)
+                check(tot_ah + tot_on == tot_sh and tot_ah >= 0.8 * tot_sh,
+                      "%s: (rc11) the frames were decoded ahead of their line (%d of %d shown; %d "
+                      "on their line)" % (mode, tot_ah, tot_sh, tot_on))
                 check("stamped: whmcast keeps the clock" in out and "sent to One" in out and
                       (("each its own strip (One 0, Two 1, Three 2)" in out) == (mode == "strips")),
                       "%s: whmcast says so%s, and what each panel took" % (
@@ -1802,6 +1826,90 @@ def cmd_cast(a):
                 check("relayed (--relay" in out and d[one.name]["fan"] >= acc * 0.9 and
                       d[one.name]["dn"] == 0 and all(d[p.name]["di"] == 0 for p in mem),
                       "relayed: One fanned them out, nothing direct")
+        # ---- (rc11) THE STALL, REPRODUCED. The owner's bench: of a panel's
+        # packets to the computer 10-25% were lost in a bad run, and what a
+        # panel sent and lost it sent again only when lwIP's timer fired,
+        # 1.0-1.5 s later. Here every panel's network drops 15% of its TCP
+        # packets to the computer and resends on a timer no shorter than
+        # 1.5 s (no tail-loss probe, no RACK: lwIP has neither). A request a
+        # frame (rc10's way) loses the frames behind each held reply; the
+        # stream, on the same link, brings every one.
+        def pns(p, *cmd):
+            return subprocess.run(["nsenter", "--net=/proc/%d/ns/net" % p.holder.pid, "--"] +
+                                  list(cmd), capture_output=True, text=True)
+
+        def lossy(on, up=False):
+            ok = True
+            for p in fleet.panels:
+                pns(p, "iptables", "-F", "OUTPUT")
+                pns(p, "iptables", "-F", "INPUT")
+                if on and up:                 # ...and 3% of what the computer sends it
+                    ok &= pns(p, "iptables", "-A", "INPUT", "-p", "tcp", "-m", "statistic",
+                              "--mode", "random", "--probability", "0.03", "-j", "DROP").returncode == 0
+                if on:
+                    ok &= pns(p, "iptables", "-A", "OUTPUT", "-p", "tcp", "-m", "statistic",
+                              "--mode", "random", "--probability", "0.15", "-j", "DROP").returncode == 0
+                    ok &= pns(p, "ip", "route", "change", SUBNET + ".0/24", "dev", "wlan0",
+                              "rto_min", "1500ms").returncode == 0
+                    pns(p, "sysctl", "-qw", "net.ipv4.tcp_early_retrans=0", "net.ipv4.tcp_recovery=0")
+                else:
+                    pns(p, "ip", "route", "change", SUBNET + ".0/24", "dev", "wlan0")
+                    pns(p, "sysctl", "-qw", "net.ipv4.tcp_early_retrans=3", "net.ipv4.tcp_recovery=1")
+            return ok
+        if shutil.which("iptables") is None or not lossy(True):
+            lossy(False)
+            say("SKIP  the stall, reproduced: this machine cannot drop a share of a panel's packets "
+                "(iptables with the statistic match, ip route rto_min) - not run")
+        else:
+            drew = {}
+            try:
+                for tr in ("request", "stream", "stream-up"):
+                    if tr == "stream-up" and not lossy(True, up=True):
+                        say("SKIP  the upload's own loss: no INPUT rule here - not run")
+                        break
+                    before = {p.name: _media_counts(p) for p in fleet.panels}
+                    cmd = [sys.executable, "-I", os.path.join(REPO, "tools", "whmcast.py"), "--host",
+                           one.ip, "--file", clip, "--size", "192x64", "--fps", str(a.fps),
+                           "--transport", tr.split("-")[0]]
+                    r = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                                       timeout=a.secs + 90)
+                    with open(os.path.join(fleet.run_dir, "whmcast-lossy-%s.txt" % tr), "w") as f:
+                        f.write(r.stdout + r.stderr)
+                    time.sleep(5)
+                    after = {p.name: _media_counts(p) for p in fleet.panels}
+                    drew[tr] = {p.name: after[p.name]["shown"] - before[p.name]["shown"]
+                                for p in fleet.panels}
+                    m = re.search(r"done - (\d+) sent", r.stdout + r.stderr)
+                    drew[tr]["sent"] = int(m.group(1)) if m else 0
+                    say("lossy, --transport %s: sent %d; drew %s" % (tr, drew[tr]["sent"], ", ".join(
+                        "%s %d" % (p.name, drew[tr][p.name]) for p in fleet.panels)))
+            finally:
+                lossy(False)
+            n = a.fps * a.secs
+            rq, st = drew.get("request", {}), drew.get("stream", {})
+            check(rq.get("sent", 0) >= 0.9 * n and
+                  min(rq.get(p.name, n) for p in fleet.panels) <= 0.85 * n,
+                  "(rc11) the stall, reproduced: every panel loses 15%% of its packets back and "
+                  "resends after 1.5 s - a request a frame (rc10's way) loses the frames behind "
+                  "each held reply (drew %s of %d)" % (", ".join(
+                      "%s %d" % (p.name, rq.get(p.name, -1)) for p in fleet.panels), n))
+            check(st.get("sent", 0) >= 0.9 * n and
+                  all(st.get(p.name, 0) >= 0.97 * st["sent"] for p in fleet.panels),
+                  "(rc11) ...and the stream, on the same link, brings every frame to every panel "
+                  "(drew %s of %d sent)" % (", ".join(
+                      "%s %d" % (p.name, st.get(p.name, -1)) for p in fleet.panels), st.get("sent", 0)))
+            su = drew.get("stream-up")
+            if su:
+                # (the review of 2026-12-01, F9: only the panels' packets were
+                # dropped - the upload's own loss, which the stream leans on
+                # this computer's TCP to repair, was never exercised)
+                check(su.get("sent", 0) >= 0.9 * n and
+                      all(su.get(p.name, 0) >= 0.95 * su["sent"] for p in fleet.panels),
+                      "(rc11) ...and with 3%% of the upload lost as well (this computer's packets "
+                      "to the panels: its TCP resends in tens of ms), the stream still brings the "
+                      "frames (drew %s of %d sent)" % (", ".join(
+                          "%s %d" % (p.name, su.get(p.name, -1)) for p in fleet.panels),
+                          su.get("sent", 0)))
     finally:
         snapshot(fleet, os.path.join(fleet.run_dir, "end.png"))
         fleet.stop()

@@ -146,6 +146,19 @@ static uint32_t s_gen = 1;            /* lane generation: bumps on reset */
 static char s_from[16];               /* the sender holding the lane */
 static int64_t s_last_up;             /* uptime of its last accepted frag */
 static int64_t s_ready_up;            /* ...of its last COMPLETE frame */
+/* (0.76.0-rc11) THE END ON THE SHOW CLOCK. Until rc11 the lane went idle -
+   the panel back to its pattern - 3 s after its last frame ARRIVED: on each
+   panel's own uptime, so panels whose last frames came at different moments
+   (a held connection, a frame one of them never got) went back at different
+   moments (the owner: "the panels start and stop showing our pattern at
+   slightly different times"). Now the lane is fresh until 3 s after its
+   last frame's DUE - one instant on every panel that took that frame - and
+   a sender that knows its cast is over says when (whm_media_live_end: the
+   stream's last record): every panel goes back at that TSF. Both are the
+   CAST's: gone when the lane changes hands, the end with the first frame
+   that completes after it. */
+static int64_t s_last_due;            /* the latest due of a complete frame */
+static int64_t s_end_at;              /* the sender's end (a TSF); 0: none */
 static char s_mute[16];               /* 'media stop'ped: ignored till idle */
 static char s_other[16];              /* the ingest a local cast lost to */
 static int64_t s_mute_up;
@@ -318,32 +331,49 @@ static bool dither_ok(void)
    frame, a strip's own for one sent to this panel alone: this panel's
    columns are then at xoff - x0 in it (the dither stays on the canvas's
    columns, so the panels' patterns meet as before) */
-static bool show_frame(uint8_t enc, const uint8_t *p, uint32_t len,
-                       uint16_t w, uint16_t h, uint16_t x0)
+/* (0.76.0-rc11) the decode alone, into `out` (64 x 64 RGB): a frame's own
+   work, wherever it is done - on its line (show_frame) or ahead of it
+   (live_predecode). count: this is the draw - a frame that will not decode
+   is counted, one that does is counted as shown, by its coding (not for
+   the try ahead: the draw that copies it counts it, once) */
+static void st_shown(uint8_t enc, uint32_t len)      /* under LOCK: a frame shown */
 {
-    int64_t t0 = esp_timer_get_time();
-    int32_t xoff = (int32_t)whm_ui_strip_idx() * 64;
-    if (enc == WHM_LIVE_ENC_JPEG) {
-        if (whm_jpeg_crop(p, len, w, h, xoff - x0, s_dec) != 0) {
-            LOCK();
-            st_drop(WHM_LV_E_DECODE);
-            UNLOCK();
-            return false;
-        }
-    } else {
-        decode_crop(p, len, w, h, xoff - x0, s_dec);
-    }
-    if (s_dither && dither_ok()) whm_color_dither64(s_dec, xoff);
-    memcpy(s_cache, s_dec, sizeof(s_dec));
-    uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
-    LOCK();
-    s_st.dec_us = us;
-    if (us > s_st.dec_us_max) s_st.dec_us_max = us;
     s_st.last_enc = enc;
     s_st.last_bytes = len;
     if (enc == WHM_LIVE_ENC_JPEG) s_st.jpeg_n++;
     else s_st.rle_n++;
+}
+static bool decode_to(uint8_t *out, uint8_t enc, const uint8_t *p, uint32_t len,
+                      uint16_t w, uint16_t h, uint16_t x0, bool count)
+{
+    int64_t t0 = esp_timer_get_time();
+    int32_t xoff = (int32_t)whm_ui_strip_idx() * 64;
+    if (enc == WHM_LIVE_ENC_JPEG) {
+        if (whm_jpeg_crop(p, len, w, h, xoff - x0, out) != 0) {
+            if (count) {
+                LOCK();
+                st_drop(WHM_LV_E_DECODE);
+                UNLOCK();
+            }
+            return false;
+        }
+    } else {
+        decode_crop(p, len, w, h, xoff - x0, out);
+    }
+    if (s_dither && dither_ok()) whm_color_dither64(out, xoff);
+    uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    LOCK();
+    s_st.dec_us = us;
+    if (us > s_st.dec_us_max) s_st.dec_us_max = us;
+    if (count) st_shown(enc, len);
     UNLOCK();
+    return true;
+}
+static bool show_frame(uint8_t enc, const uint8_t *p, uint32_t len,
+                       uint16_t w, uint16_t h, uint16_t x0)
+{
+    if (!decode_to(s_dec, enc, p, len, w, h, x0, true)) return false;
+    memcpy(s_cache, s_dec, sizeof(s_dec));
     return true;
 }
 
@@ -489,11 +519,14 @@ static void file_draw(int64_t tf)
     p->shown = (int32_t)fi;
 }
 
+static void live_predecode(void);       /* (rc11) below, with the live lane */
+
 /* after the flip: read the next frame (or index ahead) so that the grid
    line it falls due on draws from RAM, not from the card */
 void whm_media_after_present(void)
 {
     fp_t *p = &s_fp;
+    if (s_state == MS_LIVE) { live_predecode(); return; }   /* (rc11) */
     if (s_state != MS_FILE || !p->f || p->ended || p->failed) return;
     int64_t t = whm_wifi_tsf_now();
     if (t <= 0) return;                     /* no show clock: holding */
@@ -652,6 +685,8 @@ static int lv_put(const char *from, uint32_t seq, uint8_t enc, uint32_t fi0,
             }
             strlcpy(s_from, from, sizeof(s_from));   /* the lane changes */
             s_gen++;                                 /* hands: old frames go */
+            s_last_due = 0;       /* (rc11) ...and the old cast's last due and */
+            s_end_at = 0;         /* its end: they were that sender's */
         }
         gen = s_gen;
         for (int i = 0; i < WHM_LIVE_SLOTS; i++) {
@@ -726,6 +761,12 @@ static int lv_put(const char *from, uint32_t seq, uint8_t enc, uint32_t fi0,
             s->st = LS_READY;
             s_st.frames_ready++;
             s_ready_up = esp_timer_get_time();
+            if (s->due > s_last_due) s_last_due = s->due;      /* (rc11) */
+            s_end_at = 0;         /* an end is its stream's LAST record: a frame
+                                     complete after it is a later cast's, and
+                                     the end said before is not that cast's
+                                     (the audit's simulation: a new cast that
+                                     stalled across the old end was cut there) */
             rc = WHM_LV_COMPLETE;
         }
     }
@@ -773,6 +814,16 @@ int whm_media_live_direct(const char *via, uint32_t seq, uint8_t enc, uint16_t w
         UNLOCK();
     }
     return rc;
+}
+/* (0.76.0-rc11) the sender's end: the lane `via` goes idle at the TSF `at`
+   on every panel told so (the stream's last record) - unless a frame
+   completes after this (a later cast: lv_put) */
+void whm_media_live_end(const char *via, int64_t at)
+{
+    if (!via || !via[0] || at <= 0) return;
+    LOCK();
+    if (!strncmp(s_from, via, 16) && s_last_due && at >= s_last_due) s_end_at = at;
+    UNLOCK();
 }
 void whm_media_note_direct(void)
 {
@@ -958,19 +1009,117 @@ int whm_media_live_audio_gate(const char *from)
    line has passed (this panel was not drawing media then) is skipped,
    never drawn late: every panel draws a frame on its due line or not at
    all. */
-static void live_draw(int64_t tf)
+/* (0.76.0-rc11) DECODED AHEAD OF ITS LINE. Until rc11 a live frame was
+   decoded when its line came: the panel waited for the line, decoded (a
+   strip 8-18 ms, a whole frame up to 52: AUDIT), drew and flipped - each
+   panel that much after the line, by its own strip's decode time, and the
+   picture that much behind the sound. The walker and the fire have long
+   drawn ahead and flipped AT the line (FS-5); the video did not (the
+   decode audit of 2026-12-01). A frame sits in the ring 0.6-1.3 s before
+   its due, so there is time: after each flip the next frame to show - the
+   earliest due after the one on show - is decoded into s_pre, and the draw
+   that picks that same frame (its slot, generation, seq and due: producers
+   never rewrite a complete frame, and a slot of this generation is not
+   taken back before it is due) copies it. Anything else - a frame that
+   came too late to be decoded ahead, one skipped to - is decoded on its
+   line, as before. The UI task's alone. */
+EXT_RAM_BSS_ATTR static uint8_t s_pre[64 * 64 * 3];
+static struct {
+    bool ok;                 /* s_pre holds this frame, decoded */
+    bool tried;              /* ...or it would not decode: not tried again */
+    int slot;
+    uint32_t gen, seq;
+    int64_t due;
+} s_prek;
+
+static void live_predecode(void)
 {
+    int64_t t = whm_wifi_tsf_now();
+    if (t <= 0 || !s_arena) return;
     int best = -1;
+    int64_t bd = 0;
+    uint32_t gen = 0, seq = 0, total = 0;
+    uint16_t w = 0, h = 0, x0 = 0;
+    uint8_t enc = 0;
+    LOCK();
+    for (int i = 0; i < WHM_LIVE_SLOTS; i++) {
+        lv_slot_t *s = &s_sl[i];
+        if (s->st != LS_READY || s->gen != s_gen || s->due <= s_shown_due)
+            continue;
+        if (best < 0 || s->due < bd) { best = i; bd = s->due; }   /* THE next
+                                           one the draw takes - never the one
+                                           after it: a frame due just after a
+                                           line is drawn on the next line, a
+                                           whole line later, and the frame
+                                           after it decoded in its place would
+                                           be decoded for nothing, each line */
+    }
+    if (best >= 0) {
+        lv_slot_t *s = &s_sl[best];
+        gen = s->gen; seq = s->seq; total = s->total;
+        w = s->w; h = s->h; x0 = s->x0; enc = s->enc;
+    }
+    uint32_t last_us = s_st.dec_us;
+    UNLOCK();
+    if (best < 0) return;
+    if ((s_prek.ok || s_prek.tried) && s_prek.slot == best && s_prek.gen == gen &&
+        s_prek.seq == seq && s_prek.due == bd) return;       /* done already */
+    /* only if it will be done before that frame's draw begins - its line
+       (the first on or after its due) less the lead: a decode still running
+       then makes the frame later than decoding it on its line would - a 60
+       fps cast's next frame is one line away. A third more than the last
+       decode and 1.5 ms, 5.5 ms at least */
+    int64_t need = (int64_t)(last_us < 3000 ? 3000 : last_us) * 4 / 3 + 1500;
+    if (grid_ceil(bd) - WHM_MEDIA_AHEAD_US - t < need) return;
+    s_prek.ok = s_prek.tried = false;
+    bool ok = decode_to(s_pre, enc, s_arena + (size_t)best * WHM_MEDIA_FRAME_MAX,
+                        total, w, h, x0, false);
+    LOCK();                  /* still that frame? (the lane may have closed) */
+    lv_slot_t *s = &s_sl[best];
+    bool same = s->st == LS_READY && s->gen == gen && s->seq == seq && s->due == bd;
+    UNLOCK();
+    if (!same) return;
+    s_prek.slot = best; s_prek.gen = gen; s_prek.seq = seq; s_prek.due = bd;
+    s_prek.ok = ok;
+    s_prek.tried = !ok;
+}
+
+static bool live_draw(int64_t tf)
+{
+    int best = -1, missed = -1;
     int64_t bd = 0;
     LOCK();
     for (int i = 0; i < WHM_LIVE_SLOTS; i++) {
         lv_slot_t *s = &s_sl[i];
         if (s->st != LS_READY || s->gen != s_gen || s->due > tf) continue;
         if (s->due <= s_shown_due || s->due <= tf - GRID_US) {
+            /* (rc11) ...but one: the frame decoded ahead whose line the
+               decode itself ran past (a frame far slower to decode than
+               the one before it - a cut - or the task held off its core:
+               the loop woke after that line). rc10 decoded on the line and
+               flipped that late; dropped, it would be lost to a decode that
+               was done. Shown on this line, one late, if no frame is due
+               on it (the review of 2026-12-01, F2) */
+            if (s->due > s_shown_due && s->due > tf - 2 * GRID_US && s_prek.ok &&
+                s_prek.slot == i && s_prek.gen == s->gen && s_prek.seq == s->seq &&
+                s_prek.due == s->due) {
+                missed = i;
+                continue;
+            }
             if (!s->writers) { s->st = LS_FREE; s_st.frames_skipped++; }
             continue;
         }
         if (best < 0 || s->due > bd) { best = i; bd = s->due; }
+    }
+    if (missed >= 0) {
+        if (best < 0) {
+            best = missed;
+            bd = s_sl[missed].due;
+            s_st.line_missed++;
+        } else if (!s_sl[missed].writers) {
+            s_sl[missed].st = LS_FREE;
+            s_st.frames_skipped++;
+        }
     }
     if (best >= 0) {
         for (int i = 0; i < WHM_LIVE_SLOTS; i++) {   /* superseded */
@@ -984,17 +1133,28 @@ static void live_draw(int64_t tf)
         s_sl[best].st = LS_SHOW;
     }
     UNLOCK();
-    if (best < 0) return;
+    if (best < 0) return false;
     lv_slot_t *s = &s_sl[best];
-    bool ok = show_frame(s->enc, s_arena + (size_t)best * WHM_MEDIA_FRAME_MAX,
-                         s->total, s->w, s->h, s->x0);
+    bool ok, ahead = s_prek.ok && s_prek.slot == best && s_prek.gen == s->gen &&
+                     s_prek.seq == s->seq && s_prek.due == s->due;
+    if (ahead) {                          /* (rc11) decoded ahead: a copy */
+        memcpy(s_cache, s_pre, sizeof(s_pre));
+        ok = true;
+    } else {
+        ok = show_frame(s->enc, s_arena + (size_t)best * WHM_MEDIA_FRAME_MAX,
+                        s->total, s->w, s->h, s->x0);
+    }
+    s_prek.ok = s_prek.tried = false;
     if (ok) s_cache_ok = true;            /* a frame that would not decode:
                                              the last one stays up */
     s_shown_due = bd;
     LOCK();
     s->st = LS_FREE;
     if (ok) s_st.frames_shown++;
+    if (ok && ahead) { s_st.dec_ahead++; st_shown(s->enc, s->total); }
+    else if (ok) s_st.dec_online++;
     UNLOCK();
+    return true;
 }
 
 /* UI task: is there something to show within ENGAGE_LEAD_US? */
@@ -1022,6 +1182,8 @@ static void lane_close(bool mute)
     }
     s_from[0] = 0;
     s_ready_up = 0;
+    s_last_due = 0;
+    s_end_at = 0;
     s_arm_until = 0;
     s_gen++;
     for (int i = 0; i < WHM_LIVE_SLOTS; i++)
@@ -1128,12 +1290,36 @@ void whm_media_poll(void)
         engage();                             /* asked for: up at once */
     }
     /* 2. a live sender took the lane */
-    bool fresh;
+    bool fresh, ended = false;
     char who[16];
+    const int64_t t = whm_wifi_tsf_now();     /* read before the lock (rc2) */
     LOCK();         /* fresh = complete frames, not a lone fragment */
-    fresh = s_from[0] && s_ready_up && up - s_ready_up < WHM_LIVE_IDLE_MS * 1000LL;
+    fresh = s_from[0] && s_ready_up &&
+            (up - s_ready_up < WHM_LIVE_IDLE_MS * 1000LL ||
+             /* (rc11) ...or within 3 s of the last one's due: the same
+                instant on every panel (no TSF now: the uptime alone) */
+             (t > 0 && s_last_due && t < s_last_due + WHM_LIVE_IDLE_MS * 1000LL));
+    if (fresh && s_end_at && t > 0 && t >= s_end_at) {
+        fresh = false;                        /* (rc11) the sender's end */
+        ended = true;
+    }
     strlcpy(who, s_from, sizeof(who));
     UNLOCK();
+    if (ended && s_state == MS_LIVE) {
+        printf("media: %s's cast ended (its sender said when)\n", who);
+        lane_close(false);
+        disengage();
+        s_state = MS_OFF;
+    } else if (ended) {                       /* not on show (stopped by hand):
+                                                 the end is spent all the same -
+                                                 kept, it would close a 'media
+                                                 live' armed within 3 s of it */
+        LOCK();
+        s_ready_up = 0;
+        s_last_due = 0;
+        s_end_at = 0;
+        UNLOCK();
+    }
     if (fresh) s_arm_until = 0;               /* armed until a sender came */
     if (fresh && s_state != MS_LIVE) {
         if (s_state == MS_FILE) {
@@ -1144,7 +1330,6 @@ void whm_media_poll(void)
     }
     /* 3. the pattern goes up just before there is something to show: the
           screen stays until the downbeat / the first frame's due line */
-    int64_t t = whm_wifi_tsf_now();
     if (s_state != MS_OFF && !s_engaged && t > 0 && due_soon(t)) engage();
     /* 4. the clock jumped (a router reboot): nothing on the old timeline
           can fall due on the new one. A DROPOUT is not a jump (0.74.2,
@@ -1221,6 +1406,31 @@ void whm_media_tick(int64_t tf)
     }
     if (s_cache_ok) whm_display_blit_rgb888(0, 0, 64, 64, s_cache);
     else whm_display_clear();
+}
+
+/* (0.76.0-rc11) THE LINE'S SECOND LOOK. The draw now runs
+   WHM_MEDIA_AHEAD_US before its line; a frame that completes in that last
+   stretch (a fan-out's last fragment, a stream's record after a hold) was
+   drawn by rc10 - which looked AT the line - and would be skipped here,
+   its line passed by the next look (the video harness's bench-air: every
+   frame of Three's, complete 0-8 ms before its line). So when the first
+   look found no frame for the line, the display task waits for the line
+   and looks once more: such a frame is decoded on its line, as rc10 drew
+   every frame; any other line costs a scan of the slots. */
+bool whm_media_line_open(int64_t tf)
+{
+    if (s_state != MS_LIVE || !s_arena) return false;
+    if (s_shown_due > tf - GRID_US) return false;      /* this line has its frame */
+    int64_t now = whm_wifi_tsf_now();
+    return now > 0 && tf > now - 200000 && tf < now + 200000;
+}
+
+bool whm_media_line_late(int64_t tf)
+{
+    if (!whm_media_line_open(tf) || !live_draw(tf)) return false;
+    if (s_cache_ok) whm_display_blit_rgb888(0, 0, 64, 64, s_cache);
+    LOCK(); s_st.line_late++; UNLOCK();
+    return true;
 }
 
 /* --------------------------------------------------- request posting */
@@ -1327,6 +1537,14 @@ static void status_print(void)
            s_dither ? (s_dither_ok == 0 ? "on, but off: the driver's colour table "
                        "is not the one it assumes" : "on") : "off");
     printf("       drops: decode %lu\n", (unsigned long)s.drop[12]);
+    /* (rc11) where the live frames were decoded: ahead of their line (drawn
+       and flipped ON it), or on it (flipped a decode late) */
+    printf("       lines: %lu decoded ahead of their line, %lu on it (%lu of "
+           "those came in the last %d ms before it); %lu a line late (their "
+           "decode ahead ran past it)\n",
+           (unsigned long)s.dec_ahead, (unsigned long)s.dec_online,
+           (unsigned long)s.line_late, (int)(WHM_MEDIA_AHEAD_US / 1000),
+           (unsigned long)s.line_missed);
     if (s.up_n) {                         /* the ingest panel's own */
         char to[24];
         if (s.fan_peers > 0)
@@ -1373,9 +1591,14 @@ static void status_print(void)
 
 /* (0.76.0-rc8) 'media status' and 'media sound', printed to this task's
    stdout - GET /stream/status (http_svc.c) takes them over HTTP */
+/* (0.76.0-rc11) the stream's line (http_svc.c; nothing where the server is
+   not built in - the harnesses) */
+__attribute__((weak)) void whm_http_push_status_text(void) { }
+
 void whm_media_status_text(void)
 {
     status_print();
+    whm_http_push_status_text();
     whm_la_sound_line();
 }
 
@@ -1387,7 +1610,11 @@ int whm_media_cmd(int argc, char **argv)
         whm_media_list();
         return 0;
     }
-    if (!strcmp(v, "status")) { status_print(); return 0; }
+    if (!strcmp(v, "status")) {
+        status_print();
+        whm_http_push_status_text();     /* (rc11) */
+        return 0;
+    }
     /* (0.76.0-rc6) the sound in one line ('fleet media sound': every
        panel's together), this panel's trim, and the transport bench */
     if (!strcmp(v, "sound")) { whm_la_sound_line(); return 0; }

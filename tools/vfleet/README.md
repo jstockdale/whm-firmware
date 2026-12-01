@@ -22,7 +22,13 @@ the HUB75 glass, the SD card, the sensors, the speaker).
                                                   # whmcast, strips and whole, whm_watch.py
                                                   # beside the first; then --clock ingest,
                                                   # rc8's way; then relayed; rc10: every panel
-                                                  # says its ring, whmcast's lead fits it)
+                                                  # says its ring, whmcast's lead fits it;
+                                                  # rc11: streamed, ended together, decoded
+                                                  # ahead; then THE STALL, REPRODUCED - every
+                                                  # panel loses 15% of its packets back and
+                                                  # resends after 1.5 s: a request a frame
+                                                  # loses frames, the stream none - and with
+                                                  # 3% of the upload lost as well)
     python3 tools/vfleet/vfleet.py cover          # the coverage of the runs so far
     python3 tools/vfleet/vfleet.py reset          # forget the panels
 

@@ -523,6 +523,38 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        KB); One's `ssh` says `wolfSSL allocates there (rc10)`.
     d. The page through `--serve` (1000 ms) with the watcher beside: no
        cut over a second while the pings show no hold.
+18. (0.76.0-rc11) The stream. Three panels on rc11 and rc11's whmcast
+    and watcher (`whm_rc11_update.sh`). `whm_probe_rc11.sh` (~10 min):
+    this computer's link (Wi-Fi or wired; no network name is read), 20 s
+    with nothing casting (pings 5 a second to the router and every panel,
+    the panels' own counters, this computer's), then the same clip a
+    request a frame (rc10's way) and streamed, twice each, turn about;
+    still, moving, busy, noise and cut clips streamed; busy at 30 fps -
+    each watched by whm_watch.py and pinged; One's `wifi stats` before
+    and after each; ssh on every panel; a table and what the numbers say.
+    a. The fix. PASS: the streamed runs (B1, B2) draw 97% of their frames
+       or more on every panel while the requests' runs (A1, A2) lose
+       frames in the same minutes - or both hold (a quiet stretch: run it
+       again when the picture stalls). whmcast says `streams (one upload
+       a panel, no reply waited for)`; FAIL if a streamed run cuts for
+       seconds while its pings are clean (record `waited` and `the way
+       there` from its line).
+    b. The end. Every panel goes back to its pattern in the same frame as
+       a cast ends (by eye, or a phone's slow motion): `media: One's cast
+       ended (its sender said when)` on One's console.
+    c. The decode. `media status` on every panel: `lines: N decoded ahead
+       of their line, M on it` - N all but a few at 20 fps; a clap
+       (BENCH 12d) lands with its picture, not a decode after it.
+    d. The air. The table's `txfail` per panel and the pings: record
+       them. The counter itself is held against the pings (a panel that
+       answered N pings counted N transmissions at least) - if the probe
+       says it undercounts, its failed share is a floor, not the figure.
+    e. Once more with this computer on a cable (or the router's 5 GHz
+       band): the two tables side by side say whether the loss is on this
+       computer's Wi-Fi leg or at the panels.
+    f. Optional, after a-e: `AB_AMPDU_PANEL=Two` in the probe - two more
+       casts with Two's aggregation off (it is rebooted twice and put
+       back). Compare Two's pings lost and `txfail` with and without.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after
@@ -536,7 +568,9 @@ panel's `media status` after each cast of 14c, and the relayed row;
 15c, and One's `ssh` status at the end; (rc9) the probe's folder (the
 table, every `watch-*` and `cast-*` file, `ssh-*.txt`) and the
 watcher's summary from 16d; (rc10) the probe's folder with its `ping-*`
-files, and One's `status brief` before and after the ssh step.
+files, and One's `status brief` before and after the ssh step; (rc11) the
+probe's folder from each run of 18 (as you are; on a cable), and whether
+the panels went back to their pattern together.
 
 ## T16 – the walker to the pixel (0.74.2, two panels, ~20 min)
 Both panels on 0.74.2; `fleet pattern walker`; `walk diag` on both (the

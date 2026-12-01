@@ -713,6 +713,15 @@ void whm_whlink_init(void)
     }
 }
 
+/* (0.76.0-rc11) for the air's line (wifi_tsf.c): the radio is one, shared
+   with Wi-Fi by time slices - what Bluetooth takes of it depends on this */
+const char *whm_whlink_radio_state(void)
+{
+    if (!s_wl_up) return "off";
+    if (s_conn != BLE_HS_CONN_HANDLE_NONE) return "on, connected";
+    return s_synced && ble_gap_adv_active() ? "on, advertising" : "on, idle";
+}
+
 void whm_whlink_pair_window(uint32_t secs)
 {
     s_adv_until = esp_timer_get_time() + (int64_t)secs * 1000000;
@@ -747,6 +756,14 @@ void whm_whlink_off(void)
 
 void whm_whlink_status_print(void)
 {
+    /* (0.76.0-rc11) said first, when it is so: until rc11 a panel whose
+       Bluetooth was never started ('ble disable', as the owner's fleet since
+       0.74.2-rc4) answered "idle | window closed" - read as a radio that is
+       on and quiet, in the middle of a hunt for lost packets */
+    if (!s_wl_up)
+        printf("whlink: OFF - Bluetooth is not running on this panel ('ble "
+               "enable', then a reboot, turns it on); the lines below are what "
+               "is saved\n");
     printf("whlink: %s%s%s | window %s | mtu pref 517\n",
            s_conn != BLE_HS_CONN_HANDLE_NONE ? "connected"
                                              : "idle",

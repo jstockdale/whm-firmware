@@ -49,6 +49,19 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=12
 CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
 CONFIG_LWIP_TCP_SACK_OUT=y
 
+# ---- (0.76.0-rc11) THE PANEL'S OWN RESENDS: lwIP's TCP timer every 100 ms
+# (it was 250) and its first retransmission timeout 400 ms (it was 1500).
+# lwIP counts a connection's round trips in its slow ticks (two timer
+# intervals: 500 ms), and on a LAN every round trip is 0 ticks: its estimate
+# never leaves the start value, RTO_TIME / the slow tick = 3 ticks - what
+# the panel sent and the air lost (a reply, the last piece of a file, an ssh
+# line) it sent again 1.0-1.5 s later. The owner's rc10 probe: every held
+# reply ended on its panel's 500 ms grid, ~1.45 s after it began (AUDIT,
+# "0.76.0-rc11"). Now 2 ticks of 200 ms: 0.2-0.4 s. (The cast itself no
+# longer waits for a reply: POST /stream/push, http_svc.c.)
+CONFIG_LWIP_TCP_TMR_INTERVAL=100
+CONFIG_LWIP_TCP_RTO_TIME=400
+
 # ---- (0.76.0-rc8) THE SOCKETS: 16 (IDF's default 10). Held from boot: the
 # web server's 3 (its listener and two control sockets), the fleet's UDP
 # socket, ssh's listener and the DJ's - 6, so 4 were left for everything
@@ -113,3 +126,22 @@ CONFIG_ESP_TIMER_TASK_STACK_SIZE=2816
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2816
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+
+# ---- (0.76.0-rc11) THE WI-FI BUFFERS, by the book. "RAM diet" r1/r2 cut the
+# driver's receive buffers to 4 static and 16 dynamic and its transmit cache
+# to 16 when a chime died at 7 KB of internal RAM; the leaks that starved it
+# are long fixed (rc10: 38 KB at worst, mid-cast, ssh in). Espressif's own
+# rule (esp_wifi/Kconfig, the static RX buffers' help): no fewer static
+# buffers than the block-ack window - ours is 6 - "for better throughput
+# and compatibility with both stations and APs"; their memory-saving
+# profile for an S3 with octal PSRAM is 6 static, 32 dynamic. A transmit
+# the driver has no buffer for is REFUSED, and lwIP sends a TCP segment so
+# refused again only when its timer fires (wlanif.c: "the stack doesn't
+# retry"); a ping's answer or a datagram is gone. Whether these limits cost
+# the fleet packets is what rc11's probe measures ('wifi stats', the
+# buffers' fail columns; 'wifi air') - the radio research of 2026-12-01
+# ranks them third of seven. Cost: 2 static buffers, 3.2 KB of internal
+# RAM; the dynamic ones and the cache are PSRAM's.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=32

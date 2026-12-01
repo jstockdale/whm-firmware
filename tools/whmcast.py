@@ -252,6 +252,15 @@ RING_SLOTS = 34                   # (rc10) a panel's ring when it does not say (
 AHEAD_MS = 1500                   #   WHM_LIVE_SLOTS, WHM_LIVE_AHEAD_MS); rc10's GET
                                   #   /stream/clock says both
 CLOCK = "sender"                  # (rc9) --clock: sender (stamped here) or ingest (rc8)
+STREAM = True                     # (rc11) --transport: stream (one upload a panel, nothing
+                                  # waited for) or request (rc10: a request a frame)
+PUSH_LEN = 1 << 30                # (rc11) a stream's Content-Length; then a new stream
+PUSH_LOWAT = 4096                 # (rc11) no more than this unsent in the socket before a
+                                  # record goes in: what waits, waits here, where its due
+                                  # is watched (a panel's window is 11.5 KB: with this,
+                                  # under 16 KB is ever on its way)
+PUSH_STALL_S = 1.0                # (rc11) a write that moves nothing this long: reconnect
+PUSH_SNDBUF = 262144              # the socket's send buffer: never what a record waits on
 ADAPT = True                      # (rc9) --adapt: each panel's JPEG quality follows its link
 QMIN = 35                         # (rc9) --qmin: the least quality adapting goes to
 LOG = None                        # (rc9) --log: a CSV row a panel a frame/bundle
@@ -265,7 +274,8 @@ LOG = None                        # (rc9) --log: a CSV row a panel a frame/bundl
 TCP_INFO = getattr(socket, "TCP_INFO", None) if sys.platform.startswith("linux") else None
 
 
-def tcp_info(sock):
+def tcp_info(sock, full=False):
+    """full: (rc11) and what the socket holds unsent (notsent, bytes)"""
     if TCP_INFO is None or sock is None:
         return None
     try:
@@ -280,6 +290,13 @@ def tcp_info(sock):
          "retrans": u("=I", b, 100)[0]}
     if len(b) >= 184:
         d["rwnd_limited_ms"] = u("=Q", b, 176)[0] / 1000.0
+    if full and len(b) >= 148:
+        d["notsent"] = u("=I", b, 144)[0]
+        # sent and not yet acknowledged (segments x the segment size: at
+        # most that), and the rate the far end has been taking them at
+        d["unacked"] = u("=I", b, 24)[0] * u("=I", b, 16)[0]
+        d["rate"] = u("=Q", b, 160)[0] if len(b) >= 168 else 0
+        d["acked"] = u("=Q", b, 120)[0] if len(b) >= 128 else 0
     return d
 
 
@@ -373,6 +390,48 @@ class Clock:
             min(x[2] for x in s) * 500, len(s), (self.rate / 1e6 - 1) * 1e6)
 
 
+# ---- (0.76.0-rc11) THE STREAM. Until rc11 every frame and bundle was a
+# request, and the next went when the reply to the last had come. The
+# owner's rc9 and rc10 probes: the panels took the frames on time, and their
+# replies did not always arrive - of a panel's packets to the computer 1-2%
+# were lost in a good run, 10-25% in a bad one (the other way 0-3%) - and a
+# lost reply came again only when the panel's TCP timer fired, 1.0-1.5 s
+# later (every hold in the logs ends on its panel's own 500 ms grid). A cast
+# of 400 frames drew 38. Now, to a panel that says "push 1" (GET
+# /stream/clock, rc11), each Member opens ONE upload - POST /stream/push -
+# and writes its frames and sound into it record after record (a 32-byte
+# header, the payload: http_svc.c, THE STREAM). Nothing is waited for: what
+# comes back is TCP's ACKs and a line of counters five times a second. A
+# lost packet of the upload is Linux's to resend - tens of ms, inside the
+# lead. What cannot go in time waits HERE, not in the socket (no record goes
+# in while more than PUSH_LOWAT is unsent), so its due is still watched and
+# a late frame is dropped instead of sent.
+def push_record(kind, path, body):
+    """the record for a frame or bundle whose request would have been
+    POST <path> with <body> (stamped: due, via and seq in the path)"""
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+
+    def g(k, d=0):
+        return int(q[k][0]) if k in q else d
+    if kind == "frame":
+        h = struct.pack("<2sBBIqIIHHHBB", b"WP", 1, 0, len(body), g("due"), g("seq"),
+                        g("pts") & 0xFFFFFFFF, g("w"), g("h"), g("x", 0xFFFF),
+                        1 if q.get("e", ["rle"])[0] == "jpeg" else 0, 0)
+    else:
+        h = struct.pack("<2sBBIqIHHq", b"WP", 2, 0, len(body), g("due"), g("sid"),
+                        g("skip"), g("n"), g("s"))
+    return h + body
+
+
+def push_end(at_tsf=0):
+    """the stream's last record: the cast is over at this TSF (0: not said)"""
+    return struct.pack("<2sBBIq16x", b"WP", 255, 0, 0, int(at_tsf))
+
+
+PUSH_S = re.compile(r"^s (\d+) f (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) l (\d+) (-?\d+) (-?\d+) "
+                    r"a (\d+) (\d+) (\d+) t (-?\d+)$")
+
+
 class Member:
     """(rc7) one panel whmcast sends to itself: frames and sound, each on a
     connection and a thread of its own. (rc8) A frame or bundle waits only
@@ -409,7 +468,32 @@ class Member:
         self.lat_ms, self.bw = None, None          # the fit: ms + bytes / (bytes a ms)
         self.holds, self.hold_seq = 0, -1
         self.tcp = {k: {"retrans": 0, "rtt": [], "rwnd_ms": 0.0} for k in self.q}
+        # (rc11) the stream: its queue (frames and sound, in the order they came),
+        # its socket, what the panel's lines said
+        self.stream = False                       # Fleet.probe: the panel said "push 1"
+        self.sq = collections.deque()
+        self.sock, self.s_gen, self.s_bytes, self.s_open_t = None, 0, 0, 0.0
+        self.s_cur = {"kind": None}               # the open stream's counts, as last said
+        self.s_base = collections.Counter()       # the streams' before it
+        self.s_hello, self.s_end, self.s_refused = "", "", ""
+        self.s_503 = 0                    # opens refused 503, in a row
+        self.s_status, self.s_fb = 0, None        # its HTTP status; (least left, late) unread
+        self.s_n = collections.Counter()          # written, streams, stalls, refused opens
+        self.s_lag = []                           # ms from put() to written, the last 4096
+        self.s_left_least, self.s_late_seen = None, 0
+        self.drain_max = 0.0              # (rc11) ms: the most the connection held ahead of a record
+        self.s_ack = [None, 0, 0.0]       # the socket, its bytes acknowledged, when that last moved
+        self.s_idle_ms = 0.0              # the longest it stood still with bytes out (this record)
+        self.heldq = collections.deque(maxlen=8)   # the last frames: held by a stall?
+        self.lag_avg = 0.0
+        # (rc11) THE WAY THERE: how long a frame takes from its last byte here to
+        # the panel's taking it - the lead it was written with less the due left
+        # the panel says it took it with
+        self.s_wr = collections.deque(maxlen=512)   # (seq, ms ahead of its due as written)
+        self.s_seq0 = 0                           # the last seq the line before spoke of
+        self.transit_ms, self.transit_t, self.transit_max = 0.0, 0.0, 0.0
         self.th = [threading.Thread(target=self.run, args=(k,), daemon=True) for k in self.q]
+        self.th.append(threading.Thread(target=self.run_stream, daemon=True))
         for t in self.th:
             t.start()
 
@@ -417,6 +501,13 @@ class Member:
         """deadline: time.monotonic() after which it is no use to the panel"""
         with self.cv:
             if self.dead:
+                return
+            if self.stream:                       # (rc11) a record of the one upload
+                while len(self.sq) >= 2 * self.QCAP:
+                    self.n[self.sq.popleft()[0]]["drop"] += 1
+                self.sq.append((kind, push_record(kind, path, body), deadline, meta,
+                                time.monotonic()))
+                self.cv.notify_all()
                 return
             q = self.q[kind]
             while len(q) >= self.QCAP:
@@ -585,13 +676,446 @@ class Member:
             if back and self.fleet:              # outside the lock: it takes the others'
                 self.fleet.fail(back)
 
-    def close(self, wait=2.0):
+    # ---- (rc11) the stream ----
+    def s_close(self, why=""):
+        """the stream's socket closed here; its counts go to the base"""
+        with self.cv:
+            sk, self.sock = self.sock, None
+            self.s_gen += 1
+            c = self.s_cur
+            if c.get("kind"):
+                for k in ("f_ok", "f_dup", "f_late", "f_full", "f_bad", "f_other",
+                          "a_ok", "a_late", "a_bad"):
+                    self.s_base[k] += c.get(k, 0)
+            self.s_cur = {"kind": None}
+            if why:
+                self.last = why
+            self.cv.notify_all()
+        if sk:
+            try:
+                sk.close()
+            except OSError:
+                pass
+
+    def s_counts(self):
+        """the panel's counts into n (under cv): the base and the open stream's"""
+        c, b = self.s_cur, self.s_base
+        g = lambda k: b[k] + (c.get(k, 0) if c.get("kind") else 0)   # noqa: E731
+        f, a = self.n["frame"], self.n["sound"]
+        f["ok"], f["late"] = g("f_ok") + g("f_dup"), g("f_late")
+        f["bad"] = g("f_full") + g("f_bad") + g("f_other")
+        a["ok"], a["late"], a["bad"] = g("a_ok"), g("a_late"), g("a_bad")
+
+    def s_reader(self, sk, gen):
+        """the panel's lines: its status, then its counters, until it closes"""
+        buf, head, refused = b"", True, 0
+        try:
+            while not refused:
+                try:
+                    d = sk.recv(4096)
+                except socket.timeout:            # the socket's timeout is the writer's
+                    with self.cv:
+                        if gen != self.s_gen:
+                            return
+                    continue
+                if not d:
+                    break
+                buf += d
+                while b"\n" in buf:
+                    ln, buf = buf.split(b"\n", 1)
+                    ln = ln.decode("utf-8", "replace").rstrip("\r")
+                    with self.cv:
+                        if gen != self.s_gen:
+                            return
+                        if head:                  # the status line, the headers, a blank
+                            if ln.startswith("HTTP/"):
+                                st = ln.split(" ", 2)
+                                self.s_status = int(st[1]) if len(st) > 1 and st[1].isdigit() else 0
+                            elif not ln:
+                                head = False
+                            self.cv.notify_all()
+                            continue
+                        if self.s_status != 200:  # a refusal's body: its reason
+                            self.s_refused = "HTTP %d %s" % (self.s_status, ln)
+                            refused = self.s_status
+                            break
+                        m = PUSH_S.match(ln)
+                        if m:
+                            v = [int(x) for x in m.groups()]
+                            late0 = self.s_base["f_late"] + (self.s_cur.get("f_late", 0)
+                                                             if self.s_cur.get("kind") else 0)
+                            c = dict(zip(("seq", "f_ok", "f_dup", "f_late", "f_full", "f_bad",
+                                          "f_other", "l_n", "l_min", "l_mean", "a_ok",
+                                          "a_late", "a_bad", "tsf"), v), kind="s")
+                            self.s_cur = c
+                            self.s_counts()
+                            if c["l_n"]:          # frames taken since the line before
+                                lf = self.left["frame"]
+                                lf.append(c["l_mean"])
+                                if len(lf) > 4096:
+                                    del lf[:1024]
+                                if self.s_left_least is None or c["l_min"] < self.s_left_least:
+                                    self.s_left_least = c["l_min"]
+                                # the way there: these frames were written
+                                # so far ahead, and taken with that much left
+                                # (not those that sat out a stall: theirs
+                                # is the stall's length, not the link's)
+                                wr = [a for q, a in self.s_wr
+                                      if self.s_seq0 < q <= c["seq"] and q > self.hold_seq]
+                                if wr:
+                                    self.transit_ms = max(0.0, sum(wr) / len(wr) - c["l_mean"])
+                                    self.transit_t = time.monotonic()
+                                    self.transit_max = max(self.transit_max, self.transit_ms)
+                            # (what a line says of frames that sat out a
+                            # stall is the stall's, not the link's: no
+                            # word for the quality)
+                            clean = self.s_seq0 >= self.hold_seq
+                            self.s_seq0 = c["seq"]
+                            late = self.n["frame"]["late"] - late0
+                            if (c["l_n"] or late) and clean:
+                                self.s_fb = (c["l_min"] if c["l_n"] else None, late)
+                            log_row(self.name, "panel", {"k": c["f_ok"], "seq": c["seq"]},
+                                    "taken %d late %d other %d" % (
+                                        c["f_ok"] + c["f_dup"], c["f_late"],
+                                        c["f_full"] + c["f_bad"] + c["f_other"]),
+                                    None, c["l_min"] if c["l_n"] else None, None, None)
+                        elif ln.startswith("whm-push "):
+                            self.s_hello = ln
+                            self.s_503 = 0
+                        elif ln.startswith("x "):
+                            self.last = ln[2:]
+                            self.why[" ".join(ln[2:].split()[:5])[:48]] += 1
+                        elif ln.startswith("end "):
+                            self.s_end = ln[4:]
+                        self.cv.notify_all()
+        except OSError:
+            pass
+        with self.cv:
+            mine = gen == self.s_gen
+            if mine and not refused and self.s_status not in (0, 200):
+                refused = self.s_status           # a refusal's reason may end without a line end
+                self.s_refused = "HTTP %d %s" % (refused, buf.decode("utf-8", "replace").strip())
+        if mine and refused:
+            self.s_refuse(refused)
+        elif mine:
+            self.s_close()
+
+    def s_connect(self):
+        """open the upload; False: not now (its reason in last)"""
+        if time.monotonic() - self.s_open_t < 0.25:   # not a storm of them
+            return False
+        self.s_open_t = time.monotonic()
+        try:
+            host, _, port = addr_of(self.addr).partition(":")
+            sk = socket.create_connection((host, int(port or 80)), timeout=2)
+            sk.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                # room for a record whatever is still unacknowledged: the
+                # kernel's own send buffer starts at 16 KB, its bookkeeping
+                # twice the bytes, and a write begun into a full one waits
+                # for acknowledgements with no due watched (the slow-link
+                # test: a frame written whole 0.2 s after its due). What may
+                # wait is decided before a record is begun (s_write), by
+                # what is unsent - never by this buffer
+                sk.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, PUSH_SNDBUF)
+            except OSError:
+                pass
+            if sys.platform.startswith("linux"):  # TCP_THIN_LINEAR_TIMEOUTS: a stream of
+                try:                              # few packets resends on a steady timer,
+                    sk.setsockopt(socket.IPPROTO_TCP, 16, 1)   # not a doubling one
+                except OSError:
+                    pass
+            # (not TCP_NOTSENT_LOWAT: with it the kernel takes no byte past
+            # the mark, and a record begun under it waited there for its
+            # second half - 0.5 s on the slow-link test, written whole after
+            # its due. The mark is kept here, before a record is begun)
+            sk.sendall(("POST /stream/push?via=%s HTTP/1.1\r\nHost: %s\r\n%sContent-Type: "
+                        "application/octet-stream\r\nContent-Length: %d\r\n\r\n" % (
+                            self.fleet.me if self.fleet else self.name, self.addr, "".join(
+                                "%s: %s\r\n" % kv for kv in auth(self.tok).items()),
+                            PUSH_LEN)).encode())
+            sk.settimeout(0.1)                    # a write's step, a read's look
+        except (OSError, ValueError) as e:
+            self.last = "the stream did not open: %s" % e
+            self.s_n["refused"] += 1
+            return False
+        with self.cv:
+            self.s_gen += 1
+            gen = self.s_gen
+            self.sock, self.s_bytes, self.s_status = sk, 0, 0
+            self.s_hello = self.s_end = self.s_refused = ""
+            self.s_cur = {"kind": None}
+            self.s_n["streams"] += 1
+            threading.Thread(target=self.s_reader, args=(sk, gen), daemon=True).start()
+        # no wait for its answer: the panel's server calls the handler when the
+        # body's first byte is there, so the first record goes with the
+        # request - a refusal comes to the reader (s_refuse), as it comes
+        return True
+
+    def s_refuse(self, st):
+        """the panel refused the stream: 404 - it has none (before rc11): the
+        requests' way from here; 400/401/409 - nothing will change that: the
+        cast ends as a refused request ends it; 503 - again later, and after
+        eight in a row the requests' way"""
+        why = self.s_refused or "HTTP %d" % st
+        self.s_n["refused"] += 1
+        self.s_close("%s refused the stream: %s" % (self.name, why))
+        self.why["%s %s" % (st, " ".join(why.split()[2:6])[:44])] += 1
+        back = ""
+        with self.cv:
+            self.s_503 = self.s_503 + 1 if st == 503 else 0
+            if st == 404 or self.s_503 >= 8:
+                # (503, eight opens running - 2 s and more: the panel cannot
+                # make its stream now - no memory for its task; until rc11's
+                # review this was tried again every 0.25 s for ever)
+                if st != 404:
+                    print("whmcast: %s refuses the stream (%s) - a request a frame to it from "
+                          "here" % (self.name, why), file=sys.stderr)
+                self.stream = False
+                for kind, rec, dl, meta, _ in self.sq:
+                    self.n[kind]["drop"] += 1
+                self.sq.clear()
+            elif st in (400, 401, 409):   # nothing here will change that (409: the via
+                if not self.dead:         # names no panel, or another client is casting -
+                    self.dead = back = self.last   # as a refused request ends the cast)
+                self.sq.clear()
+        if back and self.fleet:
+            self.fleet.fail(back)
+        return False
+
+    def s_guard(self):
+        """(rc11) seconds a record needs to get there, as the panel's lines
+        last showed (a quarter more); known for a second after a line, then
+        fading over half a second - with nothing written nothing is on its
+        way, and the next record is the measure again. What the socket and
+        the panel's window hold is ahead of every record written: a frame
+        that cannot be there by its due is dropped here, not sent late"""
+        age = time.monotonic() - self.transit_t
+        tr = self.transit_ms * (1.0 if age < 1.0 else max(0.0, 1.0 - (age - 1.0) / 0.5))
+        return 1.25 * tr / 1000.0
+
+    def s_poll(self, sk):
+        """the socket's TCP_INFO - and (rc11) STALL OR SLOW LINK: how long
+        nothing was acknowledged while bytes were out. A stall (the air
+        lost a packet, the panel's or this computer's radio was away)
+        acknowledges nothing for its length and then everything; a link
+        slower than the cast acknowledges all the time, slowly. rc11's
+        first stream told them apart as rc10 did a request - a wait over
+        HOLD_MS and 6 x the usual - and a slow link's first long wait, the
+        usual still short, read as a stall: the quality stayed up and every
+        frame after it was dropped past due (the tools test's slow link)."""
+        ti = tcp_info(sk, full=True)
+        if not ti:
+            return None
+        now, a = time.monotonic(), self.s_ack
+        if a[0] is not sk or ti["acked"] != a[1] or not (ti["unacked"] or ti["notsent"]):
+            a[0], a[1], a[2] = sk, ti["acked"], now
+        else:
+            self.s_idle_ms = max(self.s_idle_ms, (now - a[2]) * 1000.0)
+        return ti
+
+    @staticmethod
+    def s_drain(ti):
+        """(rc11) seconds until what this connection already carries is
+        there: the bytes sent and not acknowledged and those not sent yet,
+        at the rate the kernel has seen the far end take them (TCP_INFO's
+        delivery rate). The panel's lines say the same a way's length
+        later (s_guard): on a link slower than the cast this is known at
+        once, before the first frame that cannot make it is written."""
+        rate, ahead = ti.get("rate", 0), ti.get("unacked", 0) + ti.get("notsent", 0)
+        return min(5.0, ahead / float(rate)) if rate > 0 and ahead > 0 else 0.0
+
+    def s_write(self, rec, deadline, guard=True):
+        """the record into the socket, whole or not at all: "sent", "past
+        due" (it waited for the socket until its due passed, or what is
+        already on its way will not be there before it - guard: not
+        started), "stalled" (nothing moved for PUSH_STALL_S: the connection
+        is dropped, a new one next) or "broke" """
+        sk = self.sock
+        if sk is None:
+            return "broke"
+        # what the socket has not sent yet: wait for it here, the due watched
+        waited = False                    # this record had to wait for the socket
+        while True:
+            ti = self.s_poll(sk)
+            if not ti:
+                break
+            # will it be there by its due? What the kernel still holds of
+            # this connection, at the rate it leaves (s_drain) - and, only
+            # for a record that had to wait for the socket, the way there the
+            # panel's lines showed (s_guard). Never the lines' alone: the frames that sat
+            # out a stall arrive with little left, the way there measured
+            # from them IS the stall, and guarding an empty socket with it
+            # dropped every frame for 1.5 s after a 1.2 s stall the stream
+            # itself had ridden out - and stepped the quality down for each
+            # (the review of 2026-12-01, F1)
+            backed = ti.get("notsent", 0) > PUSH_LOWAT
+            waited = waited or backed
+            drain = self.s_drain(ti)
+            self.drain_max = max(self.drain_max, drain * 1000.0)
+            if guard and time.monotonic() + (max(self.s_guard(), drain) if waited else drain) \
+                    > deadline:
+                return "past due"
+            if not backed:
+                break
+            if not guard and time.monotonic() > deadline:
+                return "past due"
+            if self.sock is not sk:
+                return "broke"
+            time.sleep(0.002)
+        mv, last = memoryview(rec), time.monotonic()
+        try:
+            while mv:
+                try:
+                    n = sk.send(mv)
+                except socket.timeout:
+                    n = 0
+                if n:
+                    mv, last = mv[n:], time.monotonic()
+                elif time.monotonic() - last > PUSH_STALL_S:
+                    self.s_n["stalls"] += 1
+                    self.s_close("%s's stream stalled %.1f s - a new connection" % (
+                        self.name, PUSH_STALL_S))
+                    return "stalled"
+                if self.sock is not sk:
+                    return "broke"
+        except OSError as e:
+            self.s_close("%s's stream broke: %s" % (self.name, e))
+            return "broke"
+        self.s_bytes += len(rec)
+        return "sent"
+
+    def adapt_stream(self, lag_ms, dropped=False, seq=None, fb=None, idle_ms=0.0):
+        """(rc11) the adaptive quality for a stream. There is no reply to
+        time: the signal is how long a frame waited to go - from put() to
+        its last byte in the socket, which takes no record while more than
+        PUSH_LOWAT is unsent, so a link slower than the cast shows as lag -
+        and what the panel says of the frames it took (fb: the least due
+        left since its line before, the frames it found late). Down 10 when
+        a frame went past due here, or the lag is over 90% of the interval
+        and stays there (its average too), or the panel took a frame with
+        under 40% of the lead left, or found one late; up 3 after a second
+        of frames that went at once. One step a frame coded after the last
+        step, as ever; a wait in which nothing was acknowledged for HOLD_MS
+        (s_poll) is a stall, not a slow link: counted, and it - and the
+        frames coded before it ended - move nothing. Stalls on three of
+        eight frames are the link's own way: from the third they count as
+        a slow link's waits."""
+        fl = self.fleet
+        if not (ADAPT and fl and fl.adapt_on):
+            return
+        iv = 1000.0 / max(1.0, fl.fps)
+        lead = fl.lead_ms
+        held = idle_ms > self.HOLD_MS     # nothing acknowledged that long: a stall -
+        often = sum(self.heldq) >= 2      # unless it is the third in eight frames:
+        self.heldq.append(held)           # then that is how this link goes, and
+        if held and not often:            # smaller frames are what gets through it
+            self.holds += 1
+            self.hold_seq = fl.seq
+            return
+        if lag_ms is not None:
+            self.lag_avg = 0.8 * self.lag_avg + 0.2 * lag_ms
+        if seq is not None and seq <= self.hold_seq:
+            return
+        slow = lag_ms is not None and lag_ms > 0.9 * iv and self.lag_avg > 0.9 * iv
+        short = fb is not None and ((fb[0] is not None and fb[0] < 0.4 * lead) or fb[1] > 0)
+        if dropped or slow or short:
+            self.good = 0
+            if seq is None or seq >= self.seq_step:
+                self.qual = max(QMIN, self.qual - 10)
+                self.seq_step = fl.seq + 1
+        elif lag_ms is not None:
+            self.good += 1
+            if self.good >= max(5, int(fl.fps)) and lag_ms < 0.5 * iv:
+                self.qual = min(self.qmax, self.qual + 3)
+                self.good = 0
+        self.qlo, self.qhi = min(self.qlo, self.qual), max(self.qhi, self.qual)
+
+    def run_stream(self):
+        while True:
+            with self.cv:
+                while not self.sq and not self.stop_:
+                    self.cv.wait()
+                if self.stop_ and not self.sq:
+                    return
+                kind, rec, deadline, meta, t_put = self.sq.popleft()
+                fb, self.s_fb = self.s_fb, None
+                self.busy += 1
+            self.s_idle_ms = 0.0
+            if self.sock is not None:
+                self.s_poll(self.sock)
+            seq = (meta or {}).get("seq")
+            st = "past due"
+            if time.monotonic() <= deadline:
+                if self.sock is None and not self.s_connect():
+                    st = "no stream"
+                else:
+                    if self.s_bytes + len(rec) > PUSH_LEN - 64:   # the length ran out
+                        sk0 = self.sock
+                        if self.s_write(push_end(0), time.monotonic() + 1, guard=False) == "sent":
+                            # ...and the panel's "end" waited for (1 s): the
+                            # next stream ends this one where it stands, and
+                            # its last frames would be lost with it
+                            with self.cv:
+                                until = time.monotonic() + 1.0
+                                while not self.s_end and self.sock is sk0 and \
+                                        time.monotonic() < until:
+                                    self.cv.wait(0.05)
+                        self.s_close()
+                        st = "no stream" if not self.s_connect() else ""
+                    if st != "no stream":
+                        st = self.s_write(rec, deadline)
+            ms = (time.monotonic() - t_put) * 1000.0
+            ti = tcp_info(self.sock) if self.sock is not None and TCP_INFO is not None else None
+            with self.cv:
+                self.busy -= 1
+                if st == "sent":
+                    self.s_n["written"] += 1
+                    if kind == "frame" and seq is not None:
+                        self.s_wr.append((seq, (deadline + DUE_MARGIN - time.monotonic()) * 1000.0))
+                    lg = self.s_lag
+                    lg.append(ms)
+                    if len(lg) > 4096:
+                        del lg[:1024]
+                    if kind == "frame":
+                        up = self.up[kind]
+                        up.append(ms)
+                        if len(up) > 4096:
+                            del up[:1024]
+                else:
+                    self.n[kind]["drop"] += 1
+                    self.s_n[st] += 1
+                tc = self.tcp[kind]
+                if ti:
+                    tc["retrans"] = max(tc["retrans"], ti["retrans"])
+                    tc["rtt"].append(ti["rtt_ms"])
+                    if len(tc["rtt"]) > 4096:
+                        del tc["rtt"][:1024]
+                self.cv.notify_all()
+            if kind == "frame":
+                self.adapt_stream(ms if st == "sent" else None, dropped=st != "sent", seq=seq,
+                                  fb=fb, idle_ms=self.s_idle_ms)
+            elif fb is not None:
+                with self.cv:
+                    if self.s_fb is None:
+                        self.s_fb = fb            # a frame's to use: kept for it
+            log_row(self.name, kind, meta, st, round(ms, 1), None, len(rec) - 32, ti)
+
+    def close(self, wait=2.0, end_at=0):
         end = time.monotonic() + wait
         with self.cv:
-            while (any(self.q.values()) or self.busy) and time.monotonic() < end:
+            while (any(self.q.values()) or self.sq or self.busy) and time.monotonic() < end:
                 self.cv.wait(0.05)
             self.stop_ = True
             self.cv.notify_all()
+            sk = self.sock if not (self.sq or self.busy) else None   # its writer is done
+        if sk is not None:                        # (rc11) the stream's end: when the cast
+            if self.s_write(push_end(end_at), time.monotonic() + 1.0, guard=False) == "sent":   # is over
+                with self.cv:
+                    until = time.monotonic() + 1.5
+                    while not self.s_end and self.sock is sk and time.monotonic() < until:
+                        self.cv.wait(0.05)
+        self.s_close()
 
     @staticmethod
     def _pct(v, q):
@@ -601,13 +1125,16 @@ class Member:
     def summary(self):
         f, s = self.n["frame"], self.n["sound"]
         out = "%s %d frames" % (self.name, f["ok"])
-        for k, what in (("late", "late"), ("drop", "past due before they went"), ("bad", "refused")):
+        # (a stream's drops are also those its connection took with it)
+        gone = self.s_n["no stream"] + self.s_n["broke"] + self.s_n["stalled"]
+        drop = "not sent (past due, or their stream was down)" if gone else \
+            "past due before they went"
+        for k, what in (("late", "late"), ("drop", drop), ("bad", "refused")):
             if f[k]:
                 out += ", %d %s" % (f[k], what)
         if s["ok"] or s["late"] or s["bad"] or s["drop"]:
             out += " and %d bundles%s" % (s["ok"], "".join(
-                ", %d %s" % (s[k], w) for k, w in (("late", "late"),
-                                                    ("drop", "past due before they went"),
+                ", %d %s" % (s[k], w) for k, w in (("late", "late"), ("drop", drop),
                                                     ("bad", "refused")) if s[k]))
         return out
 
@@ -619,13 +1146,29 @@ class Member:
             sup = list(self.up["sound"])
             tf, ts = self.tcp["frame"], self.tcp["sound"]
             rtt = list(tf["rtt"]) + list(ts["rtt"])
-        if not up and not sup:
+        if self.s_n["streams"]:                   # (rc11) a stream's figures
+            sn = self.s_n
+            out = "%s: streamed - %d records in %d stream%s%s; a frame waited %.0f ms to go " \
+                "(p95 %.0f, worst %.0f)" % (
+                    self.name, sn["written"], sn["streams"], "" if sn["streams"] == 1 else "s",
+                    "".join(", %d %s" % (sn[k], w) for k, w in (
+                        ("stalled", "stalled (a new connection each)"), ("broke", "lost as one broke"),
+                        ("no stream", "with no stream open"), ("refused", "opens refused"))
+                        if sn[k]),
+                    self._pct(up, 0.5), self._pct(up, 0.95), max(up) if up else 0)
+            if lf:
+                out += ", due left as the panel took them %d ms (its lines' least %d), the way " \
+                    "there %.0f ms at most" % (
+                        self._pct(lf, 0.5), self.s_left_least if self.s_left_least is not None
+                        else min(lf), self.transit_max)
+        elif not up and not sup:
             return ""
-        out = "%s: a frame's upload %.0f ms (p95 %.0f, worst %.0f)" % (
-            self.name, self._pct(up, 0.5), self._pct(up, 0.95), max(up) if up else 0)
-        if lf:
-            out += ", due left as it took it %d ms (p5 %d, least %d)" % (
-                self._pct(lf, 0.5), self._pct(lf, 0.05), min(lf))
+        else:
+            out = "%s: a frame's upload %.0f ms (p95 %.0f, worst %.0f)" % (
+                self.name, self._pct(up, 0.5), self._pct(up, 0.95), max(up) if up else 0)
+            if lf:
+                out += ", due left as it took it %d ms (p5 %d, least %d)" % (
+                    self._pct(lf, 0.5), self._pct(lf, 0.05), min(lf))
         if sup:
             out += "; a bundle's %.0f ms (p95 %.0f, worst %.0f)" % (
                 self._pct(sup, 0.5), self._pct(sup, 0.95), max(sup))
@@ -633,7 +1176,9 @@ class Member:
             out += "; quality %d..%d (mean %.0f)%s%s" % (
                 self.qlo, self.qhi, self.qsum / self.qn,
                 ", %d frames coded again under the cap" % self.shrunk if self.shrunk else "",
-                ", %d held replies ridden out (rc10: not taken for a slow link)" % self.holds
+                ", %d %s" % (self.holds, "long waits ridden out (not taken for a slow link)"
+                             if self.s_n["streams"] else
+                             "held replies ridden out (rc10: not taken for a slow link)")
                 if self.holds else "")
         if rtt:
             out += "; TCP: %d retransmitted, round trip %.0f ms (p95 %.0f)%s" % (
@@ -663,6 +1208,8 @@ def log_row(name, kind, meta, status, ms, left, nbytes, ti):
         return
     m = meta or {}
     with _LOG_LK:
+        if _LOG_W[0] is None:             # closed since (a panel's reader, still on its line)
+            return
         _LOG_W[0][1].writerow([round(time.time(), 3), name, kind, m.get("k", ""), m.get("pts", ""),
                                m.get("seq", ""), m.get("q", ""), nbytes if nbytes is not None else
                                m.get("bytes", ""), status, "" if ms is None else ms,
@@ -672,9 +1219,10 @@ def log_row(name, kind, meta, status, ms, left, nbytes, ti):
 
 
 def log_close():
-    if _LOG_W[0]:
-        _LOG_W[0][0].close()
-        _LOG_W[0] = None
+    with _LOG_LK:
+        if _LOG_W[0]:
+            _LOG_W[0][0].close()
+            _LOG_W[0] = None
 
 
 class Fleet:
@@ -699,6 +1247,7 @@ class Fleet:
         self.sound_lead_ms = SOUND_LEAD_MS
         self.adapt_on = ADAPT
         self.anchor, self.seq = None, int.from_bytes(os.urandom(3), "little") + 1
+        self.streams, self.why_stream, self.last_due = False, "", 0     # (rc11)
         self.page = {"pts_v": None, "pts_a": None, "t": 0.0, "slew": 0.0, "n": 0}
         if want:
             self.probe()
@@ -752,10 +1301,11 @@ class Fleet:
         # (rc9) STAMPED: every panel answers GET /stream/clock (rc9 and later)
         if CLOCK == "sender":
             addrs = [self.host] + [a for _, a in peers]
-            ok = True
+            ok, push = True, 0
             for a in addrs:                      # (rc10) and what each panel's ring holds
                 st, txt = Panel(a, timeout=3).req("GET", "/stream/clock", headers=auth(self.tok))
                 ok &= st == 200
+                push += bool(st == 200 and re.search(r"^push 1$", txt or "", re.M))   # (rc11)
                 ms = re.search(r"^slots (\d+)$", txt or "", re.M)
                 ma = re.search(r"^ahead (\d+)$", txt or "", re.M)
                 if st == 200 and ms and ma:
@@ -772,6 +1322,12 @@ class Fleet:
             self.clock, self.stamped = clk, True
             self.ingest = Member(self.me, addr_of(self.host), self.tok, self, self.strip, self.qmax)
             self.all = [self.ingest] + self.members
+            # (rc11) THE STREAM, when every panel takes one (rc11 and later)
+            self.streams = STREAM and push == len(addrs)
+            self.why_stream = "" if self.streams else "--transport request" if not STREAM else \
+                "%d of %d panels are before 0.76.0-rc11 (no stream)" % (len(addrs) - push, len(addrs))
+            for mb in self.all:
+                mb.stream = self.streams
             self.lead_ms = self.fit_lead(self.fps, LEAD_MS)
             self.sound_lead_ms = max(200, min(SOUND_LEAD_MS, self.ahead_ms - 200))
 
@@ -791,12 +1347,14 @@ class Fleet:
     def say(self):
         if self.stamped:
             return "stamped: whmcast keeps the clock (%s; lead %d ms, the sound's %d - the " \
-                "panels' ring %d frames, %d ms ahead%s%s) and sends to %s%s" % (
+                "panels' ring %d frames, %d ms ahead%s%s) and %s to %s%s" % (
                 self.clock.say(), self.lead_ms, self.sound_lead_ms, self.slots, self.ahead_ms,
                 "" if self.ring_said == len(self.all) else " (rc9's: %d of %d panels said)" % (
                     self.ring_said, len(self.all)),
                 ", quality adapting per panel %d..%d" % (
                     QMIN, self.qmax) if self.adapt_on else "",
+                "streams (one upload a panel, no reply waited for)" if self.streams else
+                "sends a request a frame (%s)" % self.why_stream,
                 ", ".join(m.name for m in self.all),
                 "; each its own strip (%s)" % ", ".join(
                     "%s %d" % (m.name, m.strip) for m in self.all) if self.strips else "")
@@ -831,6 +1389,7 @@ class Fleet:
             with mb.cv:
                 for k in mb.q:
                     mb.q[k].clear()
+                mb.sq.clear()
                 mb.cv.notify_all()
 
     @staticmethod
@@ -876,6 +1435,7 @@ class Fleet:
         whole frame, at its quality); due: the TSF it is drawn at"""
         seq = self.next_seq()
         dl = self.clock.mono(due) - DUE_MARGIN
+        self.last_due = max(self.last_due, due)
         for mb, (path, body, q) in per.items():
             mt = dict(meta, seq=seq, q=q, bytes=len(body))
             mb.note_q(q)
@@ -911,10 +1471,12 @@ class Fleet:
         lead = self.lead_ms * 1000
         re_ = self.anchor is None or t - g["t"] > 3.0 or \
             (last is not None and (pts_us < last or pts_us - last > 1000000))
+        fix = False
         if not re_ and not audio:
             obs = self.anchor + pts_us - now          # the lead this frame has
             if abs(obs - lead) > (30000 if g.get("prov") else 300000):
                 re_ = True                            # (rc10) the sound's anchor: provisional
+                fix = bool(g.get("prov"))             # (rc11) ...set right once: this one stands
             elif g["t"]:
                 step = max(-500.0, min(500.0, (lead - obs) * 0.05)) * min(1.0, t - g["t"])
                 self.anchor += int(step)
@@ -923,7 +1485,15 @@ class Fleet:
             g["pts_v"] = g["pts_a"] = None
             g["n"] += 1
         if not audio:
-            g["prov"] = False                         # a frame has set it, or found it right
+            # (rc11) a cast's FIRST frame is provisional too: it is the page's
+            # slowest (its connection made, the coder started - 20-60 ms on
+            # the test bench, more on a loaded one), every frame after it
+            # came that much further ahead, and the slew takes 20 s over it.
+            # Until rc11 the requests' own delay hid it (the page test: a
+            # 1000 ms lead measured 1017-1061 at the panels once the stream
+            # took that delay away). The next frame sets it right if it is
+            # over 30 ms off, and that anchor stands
+            g["prov"] = re_ and not fix
         elif re_:
             g["prov"] = True                          # the sound set it: until a frame comes
         if audio:
@@ -934,8 +1504,18 @@ class Fleet:
         return self.anchor + pts_us
 
     def close(self, wait=2.0):
-        for mb in {id(m): m for m in self.members + self.all}.values():
-            mb.close(wait)
+        """(rc11) a stream's last record says when the cast is over: a frame
+        after the last one's due - every panel goes back to its pattern at
+        that instant (until rc11 each went 3 s after its own last frame
+        came). The panels close one beside the other, not one after another."""
+        end_at = self.last_due + int(1e6 / max(1.0, self.fps)) if self.streams and \
+            self.last_due else 0
+        mbs = list({id(m): m for m in self.members + self.all}.values())
+        ths = [threading.Thread(target=mb.close, args=(wait, end_at), daemon=True) for mb in mbs]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join(wait + 4)
         if self.clock:
             self.clock.stop()
 
@@ -1020,7 +1600,10 @@ def cast_stamped(p, fleet, frames, w, h, fps, tok, codec, quality, snd_src, host
     there."""
     clk = fleet.clock
     lead = fleet.lead_ms * 1000
-    fleet.anchor = clk.now() + lead
+    # (rc11) the anchor is set as the first frame arrives, not before the
+    # source was opened: ffmpeg's start-up used to make the first frame "more
+    # than a frame behind" - skipped, every cast ("1 skipped (late)")
+    fleet.anchor = None
     snd = None
     if snd_src:
         snd = Sound(host, tok, snd_src[0], snd_src[1], time.monotonic(), fleet)
@@ -1029,6 +1612,8 @@ def cast_stamped(p, fleet, frames, w, h, fps, tok, codec, quality, snd_src, host
     said = time.monotonic()
     for raw in frames:
         pts = int(k * 1000 / fps)
+        if fleet.anchor is None:
+            fleet.anchor = clk.now() + lead - pts * 1000
         due = fleet.anchor + pts * 1000
         if not fleet.stamped:                    # a panel refused: relayed from here
             path, body = strip_frame(raw, w, h, 0, codec, quality, pts, whole=True)
@@ -1215,6 +1800,9 @@ class Sound(threading.Thread):
                 pk.append(x)
             if not pk:
                 return
+            while fl.anchor is None:              # (rc11) set by the cast's first frame
+                if self.stop_.wait(0.005):
+                    return
             due = fl.anchor + j * 20000
             wait = clk.mono(due - lead) - time.monotonic()
             if wait > 0 and self.stop_.wait(wait):
@@ -1955,7 +2543,7 @@ def upload(hosts, files, tokens):
 
 
 def main():
-    global WHOLE, CLOCK, LEAD_MS, PAGE_LEAD_MS, ADAPT, QMIN
+    global WHOLE, CLOCK, LEAD_MS, PAGE_LEAD_MS, ADAPT, QMIN, STREAM
     ap = argparse.ArgumentParser(description="live-cast, serve the cast page, upload (docs/MEDIA.md)")
     ap.add_argument("--host", default="one.local", help="panel (comma list for --upload)")
     ap.add_argument("--size", default="128x64")
@@ -1992,12 +2580,17 @@ def main():
                     help="(rc9) stamped: each panel's JPEG quality follows its link (default on; "
                          "--quality is the most it goes to)")
     ap.add_argument("--qmin", type=int, default=35, help="(rc9) the least quality --adapt goes to")
+    ap.add_argument("--transport", choices=("stream", "request"), default="stream",
+                    help="(rc11) stamped: stream - one upload a panel, its frames and sound "
+                         "record after record, no reply waited for (the default with a "
+                         "0.76.0-rc11 fleet); request - a request a frame, rc10's way")
     ap.add_argument("--log", metavar="CSV", help="(rc9) a row for every frame and bundle to every "
                     "panel: its quality, size, upload, the due left, TCP's round trip")
     a = ap.parse_args()
     WHOLE = a.whole
     CLOCK = a.clock
     ADAPT = a.adapt == "on"
+    STREAM = a.transport == "stream"
     if a.lead:
         if not 200 <= a.lead <= LEAD_MAX_MS:
             ap.error("--lead must be 200..%d" % LEAD_MAX_MS)

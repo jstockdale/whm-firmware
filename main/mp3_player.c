@@ -1130,10 +1130,20 @@ void whm_la_rx(const char *from, uint32_t sid, int64_t idx, int64_t due,
         s_la.state = 3;
         return;
     }
+    /* (0.76.0-rc11) the claim under the lock: three tasks call this now
+       (the sync receiver, the server, the stream's - http_svc.c), and two
+       bundles arriving together both passed the test above - two pumps on
+       one DAC (the decode audit of 2026-12-01) */
+    portENTER_CRITICAL(&s_la_mux);
+    bool mine = !s_la.on && !s_la.pump_live;
+    if (mine) {
+        s_la.on = true;
+        s_la.pump_live = true;
+    }
+    portEXIT_CRITICAL(&s_la_mux);
+    if (!mine) return;
     s_la.busy[0] = 0;
     s_la.state = 1;
-    s_la.on = true;
-    s_la.pump_live = true;
     /* a PSRAM stack: decode, the engine, I2S - no flash operation
        (tools/gates/psram_stack_check.py) */
     if (xTaskCreatePinnedToCoreWithCaps(la_pump_task, "la_pump", LA_PUMP_STACK,

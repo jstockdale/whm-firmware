@@ -76,6 +76,18 @@ PAT = {
     "af": (r"allocations failed: (\d+) internal, (\d+) PSRAM", (int, int)),
     "rewhy": (r"re-anchored: start (\d+), pts back (\d+), pts jump (\d+), the sender late (\d+), "
               r"early (\d+); late stamps ridden out (\d+)(?:, pts jumps kept (\d+))?", (int,) * 7),
+    # (0.76.0-rc11) where the live frames were decoded; the panel's own
+    # transmissions (the Wi-Fi driver's result for every frame it sent),
+    # its aggregation and Bluetooth; the stream (POST /stream/push) - its
+    # counts are since that stream opened, not since boot
+    "lines": (r"lines: (\d+) decoded ahead of their line, (\d+) on it"
+              r"(?: \((\d+) of those came in the last \d+ ms before it\); (\d+) a line late)?",
+              (int,) * 4),
+    "air": (r"air: tx (\d+) sent, (\d+) failed[^;]*; ampdu tx (\w+) rx (\w+)[^;]*; "
+            r"bluetooth ([\w, ]+);", (int, int, str, str, str)),
+    "push": (r"push: (\w+) from \S+, streams (\d+), records (\d+) \((\d+) KB\): frames (\d+) "
+             r"taken, (\d+) had already, (\d+) late, (\d+) ring full, (\d+) bad, (\d+) other; "
+             r"bundles (\d+) taken, (\d+) late, (\d+) refused", (str,) + (int,) * 12),
 }
 NAMES = {
     "state": ["state"], "lane": ["sender", "ring", "lead_ms", "reanchors"],
@@ -91,6 +103,10 @@ NAMES = {
     "panel": ["up_s", "ram_free", "ram_least", "ram_big", "psram_kb", "rssi"],
     "af": ["af_int", "af_ps"],
     "rewhy": ["re_start", "re_back", "re_jump", "re_late", "re_early", "late_kept", "jump_kept"],
+    "lines": ["dec_ahead", "dec_online", "line_late", "line_missed"],
+    "air": ["tx_ok", "tx_fail", "ampdu_tx", "ampdu_rx", "bluetooth"],
+    "push": ["push", "push_streams", "push_recs", "push_kb", "pf_ok", "pf_dup", "pf_late",
+             "pf_full", "pf_bad", "pf_other", "pa_ok", "pa_late", "pa_refused"],
 }
 COLS = [c for k in PAT for c in NAMES[k]]
 COUNTERS = ["frags", "ready", "shown", "skipped", "d_shape", "d_clock", "d_late", "d_ahead",
@@ -98,7 +114,10 @@ COUNTERS = ["frags", "ready", "shown", "skipped", "d_shape", "d_clock", "d_late"
             "d_decode", "in_n", "pk_in", "pk_played", "pk_concealed", "pk_late", "pk_twice",
             "pk_refused", "dry", "rearms", "reanchors", "af_int", "af_ps",
             # (rc9) why the ingest re-anchored, and what it rode out
-            "re_start", "re_back", "re_jump", "re_late", "re_early", "late_kept", "jump_kept"]
+            "re_start", "re_back", "re_jump", "re_late", "re_early", "late_kept", "jump_kept",
+            # (rc11) the decode ahead; the panel's transmissions; streams opened
+            "dec_ahead", "dec_online", "tx_ok", "tx_fail", "push_streams", "line_late",
+            "line_missed"]
 REWHY = [("re_start", "start"), ("re_back", "pts back"), ("re_jump", "pts jump"),
          ("re_late", "the sender late"), ("re_early", "early"),
          ("late_kept", "late stamps ridden out"), ("jump_kept", "pts jumps kept")]
@@ -265,6 +284,18 @@ def main():
             if dd.get("reanchors", 0):
                 tt["re"] = tt.get("re", 0) + dd["reanchors"]
                 s += " RE-ANCHORED"
+            # (rc11) the panel's own transmissions that failed at the radio
+            # (its retries ran out); frames decoded on their line (late by
+            # the decode); a new stream opened mid-cast (the one before broke)
+            for k in ("tx_ok", "tx_fail", "dec_ahead", "dec_online", "push_streams",
+                      "line_late", "line_missed"):
+                if dd.get(k, 0) > 0:
+                    tt[k] = tt.get(k, 0) + dd[k]
+            if dd.get("tx_fail", 0) > 0:
+                s += " TX-FAILED %d" % dd["tx_fail"]
+            if "bluetooth" in d:
+                tt["radio"] = "ampdu tx %s rx %s, bluetooth %s" % (
+                    d.get("ampdu_tx"), d.get("ampdu_rx"), d.get("bluetooth"))
             for k, _ in REWHY:                    # (rc9) why, and what it rode out
                 if dd.get(k, 0) > 0:
                     tt.setdefault("rw", {})[k] = tt.get("rw", {}).get(k, 0) + dd[k]
@@ -382,7 +413,13 @@ def main():
                  "upload_worst_ms": tt["inw"], "answer_p95_ms": round(pct(tt["lat"], 0.95), 1),
                  "unanswered": tt["fail"], "ram_least": tt.get("ram_least"),
                  "alloc_failed": tt.get("af", 0), "reanchors": tt.get("re", 0),
-                 "reanchor_why": dict(tt.get("rw", {}))}
+                 "reanchor_why": dict(tt.get("rw", {})),
+                 # (rc11)
+                 "tx_sent": tt.get("tx_ok", 0), "tx_failed": tt.get("tx_fail", 0),
+                 "decoded_ahead": tt.get("dec_ahead", 0), "decoded_on_line": tt.get("dec_online", 0),
+                 "streams_opened": tt.get("push_streams", 0), "radio": tt.get("radio"),
+                 "complete_in_the_lead": tt.get("line_late", 0),
+                 "a_line_late": tt.get("line_missed", 0)}
         out.append("  %-6s sent %d, drew %d; lost %s; %.0f of %.0f s cut%s%s" % (
             n, round(tt["exp"]), tt["shown"], lost or "none", tt["cut_s"], tt["secs"],
             ", %.0f s off" % tt["off_s"] if tt["off_s"] else "",
@@ -403,6 +440,17 @@ def main():
                            tt.get("af", 0), tt.get("re", 0),
                            " (%s)" % ", ".join("%s %d" % (w, tt["rw"][k]) for k, w in REWHY
                                                if tt["rw"].get(k)) if tt.get("rw") else ""))
+        if "radio" in tt:                 # (rc11)
+            tx = tt.get("tx_ok", 0) + tt.get("tx_fail", 0)
+            out.append("         the air: its own transmissions %d, %d failed at the radio%s; %s; "
+                       "frames decoded ahead of their line %d, on it %d (%d complete in the "
+                       "draw's lead), a line late %d; streams opened %d" % (
+                           tx, tt.get("tx_fail", 0),
+                           " (%.2f%%)" % (100.0 * tt.get("tx_fail", 0) / tx) if tx else
+                           " (none counted: no driver callback?)", tt["radio"],
+                           tt.get("dec_ahead", 0), tt.get("dec_online", 0),
+                           tt.get("line_late", 0), tt.get("line_missed", 0),
+                           tt.get("push_streams", 0)))
     if a.summary:                          # the files first: a Ctrl-C may have taken the
         with open(a.summary, "w") as f:    # pipe this prints to (tee without -i)
             f.write("\n".join(out) + "\n")

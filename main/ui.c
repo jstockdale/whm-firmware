@@ -6709,6 +6709,8 @@ _Static_assert(FIRE_AHEAD_US + UI_SPLICE_HOLD_US + 1000 <= FRAME_US,
                "the fire's lead leaves no room for the splice hold");
 _Static_assert(UI_AHEAD_US + UI_SPLICE_HOLD_US + 1000 <= FRAME_US,
                "the walker's lead leaves no room for the splice hold");
+_Static_assert(WHM_MEDIA_AHEAD_US + UI_SPLICE_HOLD_US + 1000 <= FRAME_US,
+               "the video's lead (rc11) leaves no room for the splice hold");
 static bool s_fw_tsf;              /* the clock the last frame wait used */
 static int64_t s_fw_ahead = UI_AHEAD_US;   /* and its lead (rc2: the fire's
                                               is longer) */
@@ -7378,6 +7380,45 @@ void whm_ui_overlay(const char *msg, bool span, uint8_t size,
 }
 
 bool whm_ui_overlay_active(void) { return s_ovl.on; }
+
+/* (0.76.0-rc11) THE VIDEO'S FRAME WAIT: the first line after now, woken
+   WHM_MEDIA_AHEAD_US before it - or at once when less than that is left.
+   The walker's wait (ui_frame_wait_ex) skips a line whose lead has begun:
+   its frame is 8 ms of drawing made for one line. The video's draw is a
+   copy when its frame was decoded ahead, and a decode ahead that ran into
+   the next line's lead would, with the walker's rule, skip the very line
+   its frame is due on - the frame dropped, decoded and all (the review of
+   2026-12-01, F2: 30 fps at decodes of 6 and 20 ms in turn showed every
+   other frame). rc10 took every line it woke before; so does this. */
+static int64_t ui_media_wait(void)
+{
+    int64_t t = whm_wifi_tsf_now();
+    if (t <= 0) t = esp_timer_get_time();
+    int64_t left = (t / FRAME_US + 1) * FRAME_US - t;         /* 1..FRAME_US */
+    int64_t a = left > WHM_MEDIA_AHEAD_US + 500 ? WHM_MEDIA_AHEAD_US
+              : left > 500 ? left - 500 : 0;
+    return ui_frame_wait_ex(1, a);
+}
+
+/* (0.76.0-rc11) P_MEDIA's draw for line tf, WHM_MEDIA_AHEAD_US before it:
+   the frame due on it (decoded ahead: a copy) and the blit - and THE LINE'S
+   SECOND LOOK (whm_media.c): with no frame for this line yet, one may still
+   complete inside the lead, so wait for the line (asleep; the wait is not
+   the draw's time: s_fw_woke moves with it) and look again, as rc10 looked
+   AT the line. The video harness's loop calls this too. */
+static void ui_media_draw(int64_t tf)
+{
+    whm_media_tick(tf);
+    if (!whm_media_line_open(tf)) return;
+    int64_t w0 = esp_timer_get_time();
+    int64_t left = tf - whm_wifi_tsf_now();
+    if (left > 0 && left <= WHM_MEDIA_AHEAD_US + 1000) {
+        ui_nap_until(w0 + left, UI_NAP_SPIN_US);
+        while (esp_timer_get_time() < w0 + left) esp_rom_delay_us(100);
+    }
+    s_fw_woke += esp_timer_get_time() - w0;
+    whm_media_line_late(tf);
+}
 
 static void ui_overlay_draw(int64_t tf);   /* defined just below */
 static void ui_present_ex(int64_t t, bool at_line)
@@ -9289,10 +9330,18 @@ void whm_ui_task(void *arg)
                 continue;
             }
             if (p == P_MEDIA) {
-                int64_t tf = ui_frame_wait_div(1);
-                whm_media_tick(tf);          /* redraws its frame EVERY line */
-                ui_present(tf);
-                whm_media_after_present();   /* SD reads after the flip */
+                /* (0.76.0-rc11) as the walker and the fire: drawn AHEAD of
+                   its line and flipped AT it. Until rc11 the video waited
+                   for the line and then drew - a live frame's decode (8-18
+                   ms a strip) and the blit came after the line, on each
+                   panel by its own amount; now the next frame is decoded
+                   after the flip before (whm_media_after_present), and what
+                   is left in the lead is a copy and the blit */
+                int64_t tf = ui_media_wait();
+                ui_media_draw(tf);           /* redraws its frame EVERY line */
+                ui_present_ex(tf, true);
+                whm_media_after_present();   /* SD reads, and the next live
+                                                frame's decode, after the flip */
                 continue;
             }
             if (p == P_FIRE) {
