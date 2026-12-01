@@ -76,6 +76,8 @@ typedef struct hv_req {
 typedef struct { const uint8_t *b; uint32_t size, image_len; int no_map; } hv_fw_t;
 extern hv_fw_t hv_fw;
 extern int64_t hv_send_us;
+extern int64_t hv_recv_us, hv_recv_air_us;   /* (0.76.0-rc7) the upload's time */
+void      hv_recv_chunk(int u);
 hv_req_t *hv_httpd_wait(int u);           /* the httpd task blocks here */
 void      hv_httpd_done(hv_req_t *r);
 void      hv_nodelay(int u, int fd);         /* (rc4) TCP_NODELAY set on fd */

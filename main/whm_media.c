@@ -705,6 +705,33 @@ int whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
                   data, len);
 }
 
+/* (0.76.0-rc7) THE DIRECT LANE (http_svc.c): a whole frame from the sender
+   itself, stamped by the ingest `via` - into the ring exactly as the
+   ingest's fragments would have put it (its name the lane's sender, its
+   seq and due), so the lane's rules (one sender, its mute, the tie-break)
+   and the drawing on the due line are the relayed frame's */
+int whm_media_live_direct(const char *via, uint32_t seq, uint8_t enc, uint16_t w,
+                          uint16_t h, int64_t due, const uint8_t *data, uint32_t len)
+{
+    char f16[16];
+    strlcpy(f16, via ? via : "", sizeof(f16));
+    if (!f16[0] || !data || !len || len > WHM_MEDIA_FRAME_MAX) return WHM_LV_E_SHAPE;
+    uint32_t fn = (len + WHM_LIVE_FRAG_PAY - 1) / WHM_LIVE_FRAG_PAY;
+    int rc = lv_put(f16, seq, enc, 0, fn, fn, w, h, len, due, data, len);
+    if (rc >= 0) {
+        LOCK();
+        s_st.direct_in++;
+        UNLOCK();
+    }
+    return rc;
+}
+void whm_media_note_direct(void)
+{
+    LOCK();
+    s_st.direct_n++;
+    UNLOCK();
+}
+
 /* (rc3) the ingest's numbers, for 'media status' (assignments only) */
 void whm_media_note_upload(uint8_t enc, uint32_t bytes, uint32_t us,
                            uint32_t wait_us)
@@ -1220,20 +1247,30 @@ static void status_print(void)
                (unsigned long)s.up_n, s.up_enc == WHM_LIVE_ENC_JPEG ? "jpeg" : "rle",
                (unsigned long)s.up_bytes, s.up_us / 1000.0, s.up_us_max / 1000.0,
                s.up_wait_us / 1000.0, s.up_wait_us_max / 1000.0);
-        printf("fan-out: %lu sent, the last in %.1f ms (worst %.1f) - %lu fragments "
-               "to %s, %lu waits for Wi-Fi buffers in all; due %+ld ms as the last "
-               "fragment went (worst %+ld); %lu not sent (due passed in the queue)\n",
-               (unsigned long)s.fan_n, s.fan_us / 1000.0, s.fan_us_max / 1000.0,
-               (unsigned long)s.fan_frags, to, (unsigned long)s.fan_nomem,
-               (long)s.fan_margin_ms, (long)s.fan_margin_min_ms,
-               (unsigned long)s.fan_late);
-        /* (rc4) where the last one's time went */
-        printf("         the last's time: seals %.1f ms, sendto %.1f ms (the slowest "
-               "%.1f, the slowest ever %.1f), pauses %.1f ms, the sound's "
-               "datagrams between %.1f ms\n",
-               s.fan_split.seal_us / 1000.0, s.fan_split.send_us / 1000.0,
-               s.fan_split.send_max_us / 1000.0, s.fan_send_max_us / 1000.0,
-               s.fan_split.nap_us / 1000.0, s.fan_split.aud_us / 1000.0);
+        /* (rc7) the direct lane: this panel the clock, the sender the
+           fan-out (a panel the sender sends to counts its uploads above) */
+        if (s.direct_n)
+            printf("        direct: %lu of them stamped here and sent to every panel by "
+                   "the sender - nothing fanned out\n", (unsigned long)s.direct_n);
+        if (s.direct_in)
+            printf("        direct: %lu of them sent here by the sender, stamped by the "
+                   "ingest\n", (unsigned long)s.direct_in);
+        if (s.fan_n) {                    /* (rc7) none on the direct lane */
+            printf("fan-out: %lu sent, the last in %.1f ms (worst %.1f) - %lu fragments "
+                   "to %s, %lu waits for Wi-Fi buffers in all; due %+ld ms as the last "
+                   "fragment went (worst %+ld); %lu not sent (due passed in the queue)\n",
+                   (unsigned long)s.fan_n, s.fan_us / 1000.0, s.fan_us_max / 1000.0,
+                   (unsigned long)s.fan_frags, to, (unsigned long)s.fan_nomem,
+                   (long)s.fan_margin_ms, (long)s.fan_margin_min_ms,
+                   (unsigned long)s.fan_late);
+            /* (rc4) where the last one's time went */
+            printf("         the last's time: seals %.1f ms, sendto %.1f ms (the slowest "
+                   "%.1f, the slowest ever %.1f), pauses %.1f ms, the sound's "
+                   "datagrams between %.1f ms\n",
+                   s.fan_split.seal_us / 1000.0, s.fan_split.send_us / 1000.0,
+                   s.fan_split.send_max_us / 1000.0, s.fan_send_max_us / 1000.0,
+                   s.fan_split.nap_us / 1000.0, s.fan_split.aud_us / 1000.0);
+        }
     }
     whm_la_status_print();               /* (rc4) the cast's sound */
     printf("upload: PUT /media/<f> with the write token ('http token')\n");

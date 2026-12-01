@@ -1079,6 +1079,86 @@ static bool tok_ok(httpd_req_t *r)
 #define TOK_REFUSAL "token required - run 'http token' on the panel (USB, " \
     "or: ssh <panel> http token) and send 'Authorization: Bearer <token>'"
 
+/* (0.76.0-rc7) THE DIRECT LANE. The owner: "Can we do the fan-out ourselves
+   and send each frame data directly to each panel rather than relaying it
+   through the anchor?" - "it makes no sense to relay the frame content".
+   Until rc7 the ingest took a frame over TCP and sent it on as UDP
+   datagrams to every other panel, ~6 ms a datagram on the bench (a 9.6 KB
+   frame to two peers ~90 ms): the cast's pace. Now the sender (whmcast;
+   its --serve proxy for the page) sends every frame and sound bundle to
+   every panel itself, and the ingest is only the clock:
+     - to the ingest, &direct=1: it stamps the due as ever (one lane, one
+       clock), takes its own copy and sends nothing on; its reply carries
+       the due as a TSF ("tsf <us>") and the frame's seq;
+     - to every other panel, &due=<that tsf>&via=<the ingest's name>&seq=
+       <its seq> (a frame) or &due=&via= (a bundle): the panel takes it as
+       the ingest's lane would have brought it - the same due, the same
+       seq, from the same sender (so 'media stop' there, the lane's one
+       sender and its tie-break hold as before) - and sends nothing on.
+   Every panel answers GET /stream/peers (the token): its name, firmware
+   and the fresh peers' names and addresses - the sender's list, and its
+   check that every panel takes direct frames (an older one answers 404:
+   the sender relays then). */
+static bool q_ll(const char *q, const char *k, long long *out)
+{
+    char v[24];
+    if (httpd_query_key_value(q, k, v, sizeof(v)) != ESP_OK || !v[0]) return false;
+    char *e = NULL;
+    long long x = strtoll(v, &e, 10);
+    if (!e || *e) return false;
+    *out = x;
+    return true;
+}
+/* a panel's name as the lane carries it: 1..15 of A-Z a-z 0-9 _ - . */
+static bool via_get(const char *q, char out[16])
+{
+    if (httpd_query_key_value(q, "via", out, 16) != ESP_OK || !out[0]) return false;
+    for (const char *c = out; *c; c++)
+        if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-' && *c != '.') return false;
+    return true;
+}
+/* a direct frame's ingest is a panel this one hears now (a fresh peer):
+   never this panel, never a name a client made up - the lane's sender is
+   a panel of the fleet, as a relayed frame's is. (A name only the plain
+   announce added counts too, as for the relay's unicast: the token is
+   the gate; this keeps a token holder from inventing a lower name that
+   would win the lane's tie-break.) */
+static bool via_known(const char *via)
+{
+    if (!strncmp(via, whm_sync_node_name(), 16)) return false;
+    whm_sync_upeer_t pe[8];
+    int n = whm_sync_upeers(pe, 8);
+    for (int i = 0; i < n; i++)
+        if (!strncmp(pe[i].name, via, 16)) return true;
+    return false;
+}
+#define VIA_UNKNOWN "via names no panel this one hears now (its fresh " \
+    "peers: 'sync status' there) - the sender sends through the ingest then"
+/* GET /stream/peers - who this panel is and whom it would send to */
+static esp_err_t h_peers(httpd_req_t *req)
+{
+    stream_nodelay(req);
+    if (!tok_ok(req))
+        return refuse(req, "401 Unauthorized", TOK_REFUSAL);
+    char *b = drain_buf();
+    if (!b) return send_code(req, "503 Service Unavailable", "no memory");
+    whm_sync_upeer_t pe[8];
+    int n = whm_sync_upeers(pe, 8), o = 0;
+    o += snprintf(b + o, DRAIN_BUF - o, "me %s\nfw %s\n", whm_sync_node_name(),
+                  WHM_VERSION_STR);
+    for (int i = 0; i < n && o < DRAIN_BUF - 64; i++) {
+        uint8_t a[4];
+        memcpy(a, &pe[i].ip, 4);
+        char nm[17];
+        memcpy(nm, pe[i].name, 16);
+        nm[16] = 0;
+        o += snprintf(b + o, DRAIN_BUF - o, "peer %s %u.%u.%u.%u %lu\n", nm, a[0], a[1],
+                      a[2], a[3], (unsigned long)pe[i].age_ms);
+    }
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_send(req, b, o);
+}
+
 /* POST /stream/frame?w=&h=&pts=[&e=jpeg|rle] - one live frame (docs/
    MEDIA.md). (0.76.0-rc3) e=jpeg: a baseline JPEG of exactly w x h
    (whm_jpeg.h); e=rle, or no e: row-bounded RLE as before. The frame is
@@ -1092,11 +1172,16 @@ static esp_err_t h_frame(httpd_req_t *req)
     stream_nodelay(req);                 /* every reply, refusals too */
     if (!tok_ok(req))
         return refuse(req, "401 Unauthorized", TOK_REFUSAL);
-    char q[96], v[16];
+    char q[224], v[16];
     long w = 128, hh = 64;
     long long pts = -1;
     uint8_t enc = WHM_LIVE_ENC_RLE;
     bool enc_bad = false;
+    /* (rc7) the direct lane: direct=1 here, the ingest; due+via+seq, a
+       panel the sender sends to itself */
+    long long ddue = -1, dseq = -1, dflag = 0;
+    char via[16] = "";
+    bool member = false, dbad = false;
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         if (httpd_query_key_value(q, "w", v, sizeof(v)) == ESP_OK)
             w = strtol(v, NULL, 10);
@@ -1108,9 +1193,18 @@ static esp_err_t h_frame(httpd_req_t *req)
             if (!strcmp(v, "jpeg")) enc = WHM_LIVE_ENC_JPEG;
             else if (strcmp(v, "rle")) enc_bad = true;
         }
+        (void)q_ll(q, "direct", &dflag);
+        if (q_ll(q, "due", &ddue)) {
+            member = true;
+            dbad = !via_get(q, via) || !q_ll(q, "seq", &dseq) || dseq < 1 ||
+                   dseq > 0xFFFFFFFFLL || ddue <= 0 || dflag;
+        }
     }
     size_t len = req->content_len;
     char msg[160];
+    if (dbad)
+        return refuse(req, "400 Bad Request", "a direct frame takes due (the "
+                      "ingest's tsf), via (its name) and seq, and not direct=1");
     if (w < 1 || w > WHM_MEDIA_MAX_W || hh < 1 || hh > WHM_MEDIA_MAX_H)
         return refuse(req, "400 Bad Request", "w must be 1.."
                       S(WHM_MEDIA_MAX_W) " and h 1.." S(WHM_MEDIA_MAX_H));
@@ -1134,6 +1228,8 @@ static esp_err_t h_frame(httpd_req_t *req)
         up - s_cast.last_us < WHM_LIVE_IDLE_MS * 1000LL)
         return refuse(req, "409 Conflict", "another client is casting to "
                       "this panel (it frees after 3 s idle)");
+    if (member && !via_known(via))           /* (rc7) */
+        return refuse(req, "409 Conflict", VIA_UNKNOWN);
     if (whm_wifi_tsf_now() <= 0)
         return refuse(req, "503 Service Unavailable",
                       "no show clock (TSF) on this panel - is it on Wi-Fi?");
@@ -1165,6 +1261,48 @@ static esp_err_t h_frame(httpd_req_t *req)
         whm_sync_live_drop(slot);
         return send_code(req, "503 Service Unavailable",
                          "live ring not ready (PSRAM) - retry");
+    }
+    if (member) {                            /* (rc7) the sender sent it here */
+        int drc = whm_media_live_direct(via, (uint32_t)dseq, enc, (uint16_t)w,
+                                        (uint16_t)hh, (int64_t)ddue, buf,
+                                        (uint32_t)len);
+        whm_sync_live_drop(slot);
+        if (drc < 0) {
+            if (drc == WHM_LV_E_MUTED)
+                return send_code(req, "409 Conflict", "stopped on this panel "
+                                 "('media live' there, or pause 3 s)");
+            if (drc == WHM_LV_E_SENDER || drc == WHM_LV_E_OTHER) {
+                whm_media_stats_t ms;
+                whm_media_stats(&ms);
+                snprintf(msg, sizeof(msg), "%.15s is casting to the fleet - "
+                         "wait until it idles 3 s (one lane)", ms.sender);
+                return send_code(req, "409 Conflict", msg);
+            }
+            if (drc == WHM_LV_E_LATE || drc == WHM_LV_E_AHEAD) {
+                snprintf(msg, sizeof(msg), "%s: due %+d ms here", drc ==
+                         WHM_LV_E_LATE ? "late" : "too far ahead",
+                         (int)((ddue - whm_wifi_tsf_now()) / 1000));
+                return send_code(req, "503 Service Unavailable", msg);
+            }
+            if (drc != WHM_LV_E_DUP) {
+                snprintf(msg, sizeof(msg), "frame not queued (%s)",
+                         drc == WHM_LV_E_FULL ? "ring full" :
+                         drc == WHM_LV_E_NORING ? "no ring" :
+                         drc == WHM_LV_E_SHAPE ? "shape" : "clock");
+                return send_code(req, "503 Service Unavailable", msg);
+            }
+        }
+        memcpy(s_cast.a, key, 16);
+        s_cast.last_us = up;
+        s_cast.have = true;
+        whm_media_note_upload(enc, (uint32_t)len, (uint32_t)(u1 - u0), 0);
+        snprintf(msg, sizeof(msg), "ok seq %lu, due +%d ms, %s %lu B %s; direct, "
+                 "via %s\n", (unsigned long)dseq,
+                 (int)((ddue - whm_wifi_tsf_now()) / 1000),
+                 enc == WHM_LIVE_ENC_JPEG ? "jpeg" : "rle", (unsigned long)len,
+                 drc == WHM_LV_E_DUP ? "had already" : "queued", via);
+        httpd_resp_set_type(req, "text/plain");
+        return httpd_resp_sendstr(req, msg);
     }
     int64_t w0 = esp_timer_get_time();
     bool idle = whm_sync_live_idle(1000);    /* the frame before: out */
@@ -1200,6 +1338,16 @@ static esp_err_t h_frame(httpd_req_t *req)
     s_cast.last_us = up;
     s_cast.have = true;
     whm_media_note_upload(enc, (uint32_t)len, (uint32_t)(u1 - u0), wait_us);
+    if (dflag) {                             /* (rc7) the sender sends it on */
+        whm_sync_live_drop(slot);
+        whm_media_note_direct();
+        snprintf(msg, sizeof(msg), "ok seq %lu, due +%d ms, tsf %lld, %s %lu B "
+                 "queued; direct: nothing sent on\n", (unsigned long)sq,
+                 (int)((due - whm_wifi_tsf_now()) / 1000), (long long)due,
+                 enc == WHM_LIVE_ENC_JPEG ? "jpeg" : "rle", (unsigned long)len);
+        httpd_resp_set_type(req, "text/plain");
+        return httpd_resp_sendstr(req, msg);
+    }
     whm_sync_live_give(slot, sq, enc, (uint16_t)w, (uint16_t)hh,
                        (uint32_t)pts, due, (uint32_t)len);
     /* An RLE frame of video (~48 KB for three panels) takes ~0.4 s to go
@@ -1254,9 +1402,17 @@ static esp_err_t h_audio(httpd_req_t *req)
     stream_nodelay(req);
     if (!tok_ok(req))
         return refuse(req, "401 Unauthorized", TOK_REFUSAL);
-    char q[160], v[24];
+    char q[224], v[24];
     long long sid = -1, s0 = -1, pts = -1, npk = 0, skip = 0;
+    long long ddue = -1, dflag = 0;           /* (rc7) the direct lane */
+    char via[16] = "";
+    bool member = false, dbad = false;
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        (void)q_ll(q, "direct", &dflag);
+        if (q_ll(q, "due", &ddue)) {
+            member = true;
+            dbad = !via_get(q, via) || ddue <= 0 || dflag;
+        }
         if (httpd_query_key_value(q, "sid", v, sizeof(v)) == ESP_OK)
             sid = strtoll(v, NULL, 10);
         if (httpd_query_key_value(q, "s", v, sizeof(v)) == ESP_OK)
@@ -1270,6 +1426,9 @@ static esp_err_t h_audio(httpd_req_t *req)
     }
     size_t len = req->content_len;
     char msg[200];
+    if (dbad)
+        return refuse(req, "400 Bad Request", "a direct bundle takes due (the "
+                      "ingest's tsf) and via (its name), and not direct=1");
     if (sid < 0 || sid > 0xFFFFFFFFLL)
         return refuse(req, "400 Bad Request", "sid (the stream, 32-bit) missing");
     if (s0 < 0 || s0 > (1LL << 52))
@@ -1295,6 +1454,8 @@ static esp_err_t h_audio(httpd_req_t *req)
         up - s_cast.last_us < WHM_LIVE_IDLE_MS * 1000LL)
         return refuse(req, "409 Conflict", "another client is casting to "
                       "this panel (it frees after 3 s idle)");
+    if (member && !via_known(via))           /* (rc7) */
+        return refuse(req, "409 Conflict", VIA_UNKNOWN);
     if (whm_wifi_tsf_now() <= 0)
         return refuse(req, "503 Service Unavailable",
                       "no show clock (TSF) on this panel - is it on Wi-Fi?");
@@ -1304,7 +1465,7 @@ static esp_err_t h_audio(httpd_req_t *req)
         return send_code(req, "400 Bad Request", "the body is not n Opus "
                          "packets of 20 ms at 48 kHz, each a little-endian "
                          "u16 length then the packet (docs/MEDIA.md)");
-    const char *me = whm_sync_node_name();
+    const char *me = member ? via : whm_sync_node_name();   /* (rc7) whose lane */
     int g = whm_media_live_audio_gate(me);
     if (g == WHM_LV_E_MUTED)
         return send_code(req, "409 Conflict", "stopped on this panel "
@@ -1316,11 +1477,14 @@ static esp_err_t h_audio(httpd_req_t *req)
                  "there, or wait until it idles 3 s (one lane)", ms.other);
         return send_code(req, "409 Conflict", msg);
     }
-    int64_t due = whm_media_live_stamp_audio(pts);
+    int64_t due = member ? (int64_t)ddue : whm_media_live_stamp_audio(pts);
     int64_t now = whm_wifi_tsf_now();
     if (due <= 0 || now <= 0)
         return send_code(req, "503 Service Unavailable", "no show clock");
-    if (due < now + LA_MIN_LEAD_US) {
+    /* (rc7) a direct bundle comes after the ingest stamped it: it may
+       arrive with less ahead than 60 ms and still be played (the pump only
+       needs a packet before its due) - only one already due is refused */
+    if (member ? due < now : due < now + LA_MIN_LEAD_US) {
         snprintf(msg, sizeof(msg), "late: this sound is due in %+d ms - "
                  "under %d ms, it would be concealed on every panel (send "
                  "smaller bundles)", (int)((due - now) / 1000),
@@ -1332,17 +1496,22 @@ static esp_err_t h_audio(httpd_req_t *req)
     s_cast.have = true;
     whm_la_rx(me, (uint32_t)sid, s0, due, (uint16_t)skip, s_ab, (int)len,
               (int)npk);                    /* this panel's own copy */
-    int dg = whm_sync_live_audio_put((uint32_t)sid, s0, due, (uint16_t)skip,
+    int dg = member || dflag ? 0 :          /* (rc7) direct: nothing sent on */
+             whm_sync_live_audio_put((uint32_t)sid, s0, due, (uint16_t)skip,
                                      s_ab, (int)len, (int)npk);
     whm_la_stats_t as;
     whm_la_stats(&as);
     static const char *k_st[] = { "off", "starting", "playing", "busy" };
+    char tail[64];
+    if (member) snprintf(tail, sizeof(tail), "direct, via %s", via);
+    else if (dflag) snprintf(tail, sizeof(tail), "tsf %lld, direct: nothing sent on",
+                             (long long)due);
+    else strlcpy(tail, dg < 0 ? "NOT SENT ON (the sender's queue is full)" :
+                       dg == 0 ? "no datagram" : "sent on", sizeof(tail));
     snprintf(msg, sizeof(msg), "ok sound %d packets, due +%d ms; here: %s%s%s"
              "%s; %s\n", (int)npk, (int)((due - now) / 1000),
              k_st[as.state & 3], as.state == 3 ? " (" : "",
-             as.state == 3 ? as.busy : "", as.state == 3 ? ")" : "",
-             dg < 0 ? "NOT SENT ON (the sender's queue is full)" :
-             dg == 0 ? "no datagram" : "sent on");
+             as.state == 3 ? as.busy : "", as.state == 3 ? ")" : "", tail);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, msg);
 }
@@ -1931,7 +2100,7 @@ esp_err_t whm_http_start(void)
     if (s_srv) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    cfg.max_uri_handlers = 12;            /* 11 since rc4 */
+    cfg.max_uri_handlers = 12;            /* 11 since rc4; (rc7) 12, full */
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     /* 6 KB (0.74.2; 4 KB before): h_upload's worst path mounts the card
        under upload_busy -> whm_mp3_scan, and h_media and h_root measured
@@ -1970,6 +2139,9 @@ esp_err_t whm_http_start(void)
     httpd_uri_t u10 = { .uri = "/upload", .method = HTTP_GET,
                         .handler = h_upload_check };
     httpd_register_uri_handler(s_srv, &u10);
+    httpd_uri_t u12 = { .uri = "/stream/peers", .method = HTTP_GET,
+                        .handler = h_peers };          /* (rc7) the direct lane */
+    httpd_register_uri_handler(s_srv, &u12);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }

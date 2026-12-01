@@ -1,10 +1,11 @@
-# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc6)
+# Media – the `.whm` player, the live lane and uploads (fleet 0.76.0-rc7)
 
 What this document describes is what `main/whm_media.c`, `main/whm_jpeg.c`,
 `main/whm_color.c`, the type-15 and type-20 code in `main/sync.c`,
 `main/http_svc.c` and (rc4, the sound) `main/whm_la_pkt.c` and MODE L in
-`main/mp3_player.c` do in 0.76.0-rc6 (and `tools/whmcast.py --serve`'s
-conversion of sound a browser cannot decode, rc5), and what the host harnesses
+`main/mp3_player.c` do in 0.76.0-rc7 (and `tools/whmcast.py`: `--serve`'s
+conversion of sound a browser cannot decode, rc5; the direct lane, rc7), and
+what the host harnesses
 (`tools/video/`, `tools/modea/live_harness.c`, `tools/audio/`) check. Where
 something has only been checked on the host, it says so.
 
@@ -231,6 +232,105 @@ the frame (6 fps of 15 asked); on a Linux loopback the same pattern
 costs 44 ms a request, 0.2 ms with TCP_NODELAY. The file and page
 handlers keep Nagle (a bulk transfer wants it).
 
+### The direct lane (0.76.0-rc7)
+
+The owner, on rc6's design: "Can we do the fan-out ourselves and send
+each frame data directly to each panel rather than relaying it through
+the anchor?" – and "it makes no sense to relay the frame content in this
+case". Until rc7 the ingest took each frame over TCP and sent it on as
+type-15 datagrams to every other panel. On the bench that went at ~6 ms
+a datagram with no wait for a Wi-Fi buffer (rc3: a 9.6 KB frame, 7
+fragments to 2 peers, 88–93 ms), and with the sound's datagrams the cast
+topped out at 8–10 fps. From rc7 the sender sends every panel its copy
+itself; the ingest is only the clock.
+
+    POST http://<ingest>/stream/frame?w=192&h=64&pts=<ms>&e=jpeg&direct=1
+      200 ok seq 1234, due +400 ms, tsf 7960197529000, jpeg 9641 B queued; direct: nothing sent on
+    POST http://<other>/stream/frame?w=192&h=64&pts=<ms>&e=jpeg&due=7960197529000&via=One&seq=1234
+      200 ok seq 1234, due +371 ms, jpeg 9641 B queued; direct, via One
+    POST http://<ingest>/stream/audio?sid=..&s=..&pts=..&n=..&skip=..&direct=1
+      200 ok sound 8 packets, due +302 ms; here: playing; tsf 7960197831000, direct: nothing sent on
+    POST http://<other>/stream/audio?sid=..&s=..&pts=..&n=..&skip=..&due=7960197831000&via=One
+      200 ok sound 8 packets, due +290 ms; here: playing; direct, via One
+    GET  http://<panel>/stream/peers
+      me One
+      fw 0.76.0-rc7
+      peer Two 192.168.1.21 412
+      peer Three 192.168.1.22 1306
+
+(Every one with the write token; the numbers are illustrative.)
+
+- **`direct=1`, at the ingest.** Stamped as ever – one lane, one clock:
+  the due is `due0 + (pts − pts0)` with every rule of "Ingest" – its own
+  copy queued, nothing sent on: no type-15, no type-20. The reply gives
+  the due as a TSF (`tsf`, µs on the panels' shared clock) and the
+  frame's `seq`.
+- **`due`, `via` and `seq`, at any other panel.** The frame goes into the
+  ring as the ingest's lane would have brought it: the lane's sender is
+  `via` (the ingest's name), its seq and due the ingest's. So the lane's
+  rules hold as for a relayed frame – one sender and its tie-break,
+  `media stop` there muting it, the same seq twice a duplicate – and the
+  panel sends nothing on. A bundle of sound takes `due` and `via`; it is
+  refused only when already due (the ingest keeps the 60 ms floor; the
+  bundle comes after the ingest stamped it).
+- **`via` is a panel this one hears now** – a fresh peer in its unicast
+  table (`sync status`), never itself. Otherwise 409 `via names no panel
+  this one hears now ...`, and whmcast sends through the ingest from the
+  next frame. This keeps a token holder from inventing a name that would
+  win the lane's tie-break; a name only a plain announce added counts,
+  as it does for the relay's unicast – the token is the gate. A frame
+  without its `seq`, or with `direct=1` beside a `due`, is 400; `late`
+  and `too far ahead` are 503, with the due as this panel sees it.
+- **`GET /stream/peers`** (the token): the panel's name, its firmware
+  and its fresh peers' names, addresses and ages in ms – whmcast's list,
+  and its check that every panel takes direct frames (a panel before rc7
+  answers 404).
+
+**whmcast** (and `--serve`, for the page) at the start of a cast – the
+proxy when the page starts, again after 10 s idle – asks the ingest for
+its peers and each peer for its own. When every one answers, it casts
+direct: each frame to the ingest with `direct=1`, then the same bytes to
+every other panel with the reply's due, the ingest's name and the seq –
+each panel on connections and threads of its own (a slow panel slows
+only itself), at most 2 frames (8 bundles) waiting for it; past that the
+oldest is dropped, as a frame past its due is no use. Otherwise it
+relays as before and says why (`whmcast: the cast goes relayed (...)`):
+a panel before rc7, an ingest before rc7, no peers known, a name the
+lane cannot carry (1–15 of A–Z a–z 0–9 `_ - .`), a panel that refuses
+the token (a fleet with no fleet key: each panel keeps its own token,
+and the direct lane needs the one token every keyed panel derives). In
+a cast, a panel that refuses (400, 401, 404, 413) or does not hear the
+ingest (409) sends the cast back to the relay from the next frame, and
+whmcast says so. `--relay` always relays. Its last line says what each
+panel took: `direct to Two 240 frames and 75 bundles, Three ...`, and
+how many were late, refused or dropped behind.
+
+`media status` on the ingest: `direct: N of them stamped here and sent
+to every panel by the sender - nothing fanned out` under `ingest:`, and
+no `fan-out:` line while nothing was fanned out; on the others `ingest:`
+counts the frames the sender sent them, and `direct: N of them sent here
+by the sender, stamped by the ingest`.
+
+**What it changes.** The panels' air carries each frame once per panel,
+from the access point, and no panel spends ~6 ms a datagram sending it
+on; the cast's pace is whmcast's upload, to every panel at once. The
+computer sends each frame and bundle once per panel (20 fps of 9.6 KB
+frames to three panels: ~4.6 Mbit/s). On the video harness (the bench's
+measured air, 5.7 ms a panel's datagram; the upload as the bench
+measured it with the fan-out running – a 9.6 KB frame in 20–26 ms, so 3
+ms a 1460 B piece at the panel, 0.4 ms of it on the access point's
+shared air), 11.3 KB frames at 20 fps with the sound beside: rc6's relay
+took 7.2 fps; the direct lane 20.0 of 20 and 30.0 of 30, every frame on
+every panel on its line, every packet of sound to every player with the
+ingest's due, no datagram of the lane sent (`direct`). On the virtual
+fleet (three panels running this firmware over real sockets and IDF's own
+HTTP server, whmcast as it is run; no radio timing - the path, not the
+pace: `vfleet.py cast`), a busy clip at 15 fps with its sound: 120 of 120
+frames drawn on every panel and the sound taken on every one, One
+fanning out none; relayed, 118 of 119. Not measured: the panels' upload
+rate with no fan-out beside it, and the access point's own pace with
+three uploads at once (BENCH-PROTOCOL T15.14).
+
 ### The frames
 
 - **JPEG** (`e=jpeg`): baseline (SOF0/SOF1), 8 bits, 1 or 3 components,
@@ -336,7 +436,9 @@ live table with it before the first dithered frame, and if they differ
 (The numbers here are illustrative.) `frames:` is every panel's own: the
 frames it drew by coding, the last one's size, its decode and dither
 time (the display task, on its line) and the worst since boot. `ingest:`
-and `fan-out:` only on the ingest panel. The upload is the body's
+and `fan-out:` only on the ingest panel ((rc7) on the direct lane: `ingest:`
+on every panel the sender sent to, with its `direct:` line, and no
+`fan-out:` while nothing was fanned out). The upload is the body's
 arrival; the wait is for the frame before to be out. The fan-out's time
 is until its last datagram is handed to the stack (the air takes longer
 when the Wi-Fi buffers are full: then it waits, and the waits are
@@ -781,7 +883,10 @@ computer; Chromium here does the same with DTS, AC-3 and E-AC-3 films.
   It forwards the page's own token if the page sent one, else its own
   (`--token`, `$WHM_TOKEN`, or one fetched over ssh as below). (rc4) It
   forwards `/stream/audio` too – the page's sound needs this secure
-  context – and answers without Nagle's stall.
+  context – and answers without Nagle's stall. (rc7) On a fleet that
+  takes direct frames it sends every panel the page's frames and sound
+  itself ("The direct lane"): `the page's cast goes direct: ...`, and at
+  the next cast what the last one took on each panel.
 
 - **`tools/whmcast.py`** casts a file (`--file`, decoded by ffmpeg as it
   plays, scaled with lanczos) or the screen (needs `mss` and Pillow),
@@ -790,7 +895,10 @@ computer; Chromium here does the same with DTS, AC-3 and E-AC-3 films.
   which it then needs), or lossless with `--codec rle`; it prints the KB
   a frame and says when the panel reports its fan-out late. (rc4) A
   file's sound goes too (`--sound on|off`, `--sound-kbps 128|160`; see
-  "The sound"); its last line counts the bundles taken and refused. It stops on
+  "The sound"); its last line counts the bundles taken and refused. (rc7) It
+  sends every panel its frames and sound itself when every panel takes
+  them ("The direct lane"; `--relay`: through the ingest), and its last
+  line says what each panel took. It stops on
   any 4xx with the panel's reason and exits 1; ten failed frames in a row
   also end it. The token: `--token`, else `$WHM_TOKEN`, else it runs
   `ssh -o BatchMode=yes <panel> http token` (`--ssh user@host` to name
@@ -901,6 +1009,9 @@ the mp3 list); past that it says how many were left out.
   every panel's receiver passes by; with lwIP's reassembly off the
   receivers drop a fragmented datagram's pieces at the IP layer, so the
   sender's cost is what is measured.
+  (rc7) On the direct lane no panel sends a datagram of the lane: the air
+  carries each frame once per panel, from the access point, and the
+  cast's pace is the sender's upload to the panels ("The direct lane").
 - **The decode time** on the panels (rc3) is estimated, not measured: a
   detailed 192 × 64 frame at quality 90 decodes in ~0.12–0.16 ms on the
   computer the tests run on; the panel's core is some 40–60 times slower:

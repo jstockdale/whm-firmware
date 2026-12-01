@@ -108,6 +108,17 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc6 (0.76.0-rc7): the direct lane. `whmcast.py` (and its
+`--serve` proxy, for the page) sends every panel its frames and sound
+itself; One, the ingest, only stamps when each is due and sends nothing
+on. Until now One sent every frame on to the other panels, and that was
+the cast's pace (8-10 fps of busy video). It needs every panel on rc7
+and rc7's whmcast (from the source tarball); with a panel on an older
+release whmcast relays through One as before, and says why. Its last
+line says what each panel took. `whmcast.py --relay` relays always. New
+on the panels: `GET /stream/peers` (the token). Flash every panel. No
+setting changes.
+
 From 0.76.0-rc5 (0.76.0-rc6): the three panels' sound in lockstep. Each
 panel measures where its speaker is at the sound hardware's own instant
 (it measured when its task got round to it, so a busy panel played a

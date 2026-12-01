@@ -251,6 +251,12 @@ typedef struct {
     char last[200];
     bool done;
     int64_t t_end;
+    /* (0.76.0-rc7) the direct lane: &direct=1 to the ingest, its reply's
+       due (a TSF) kept per frame; on_ok(ctx, k) for every frame it took */
+    int direct;
+    int64_t *due;
+    void (*on_ok)(void *ctx, int k);
+    void *ctx;
 } cast_t;
 static void cast_task(void *arg)
 {
@@ -263,8 +269,8 @@ static void cast_task(void *arg)
         char uri[128], resp[200];
         uint32_t pts = c->pts0 + (uint32_t)(k * 1000.0 / c->fps);
         if (c->pts_jump_ms && k >= c->pts_jump_at_frame) pts += (uint32_t)c->pts_jump_ms;
-        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s", m->W, pts,
-                 m->enc ? "&e=jpeg" : "");
+        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s%s", m->W, pts,
+                 m->enc ? "&e=jpeg" : "", c->direct ? "&direct=1" : "");
         c->post_t[k] = g_now;
         int st = sim_http(c->unit, METHOD_POST, uri, m->rle[f % m->n], m->len[f % m->n],
                           c->client_ip, resp, sizeof(resp));
@@ -274,6 +280,11 @@ static void cast_task(void *arg)
             c->ok++;
             const char *q = strstr(resp, "seq ");
             c->seq[k] = q ? (uint32_t)strtoul(q + 4, NULL, 10) : 0;
+            if (c->direct) {                  /* (rc7) the ingest's due, a TSF */
+                const char *t = strstr(resp, ", tsf ");
+                c->due[k] = t ? strtoll(t + 6, NULL, 10) : 0;
+            }
+            if (c->on_ok) c->on_ok(c->ctx, k);
         } else {
             c->refused++;
             snprintf(c->last, sizeof(c->last), "%d %s", st, resp);
@@ -291,12 +302,18 @@ static void cast_task(void *arg)
     c->t_end = g_now;
     c->done = true;
 }
-static cast_t *cast_start(int unit, movie_t *m, double fps, int first, int n, uint32_t ip)
+static cast_t *cast_make(int unit, movie_t *m, double fps, int first, int n, uint32_t ip)
 {
     cast_t *c = calloc(1, sizeof(*c));
     c->unit = unit; c->m = m; c->fps = fps; c->first = first; c->n = n;
     c->client_ip = ip ? ip : htonl(0xC0A80132u);              /* .1.50 */
     c->seq = calloc((size_t)n, 4); c->post_t = calloc((size_t)n, 8); c->code = calloc((size_t)n, sizeof(int));
+    c->due = calloc((size_t)n, 8);
+    return c;
+}
+static cast_t *cast_start(int unit, movie_t *m, double fps, int first, int n, uint32_t ip)
+{
+    cast_t *c = cast_make(unit, m, fps, first, n, ip);
     sim_spawn("cast", cast_task, c);
     return c;
 }
@@ -357,7 +374,8 @@ static void live_check(cast_t *c, int64_t from, int64_t to, live_rep_t *r)
     }
     for (int k = 0; k < n; k++) {
         if (c->code[k] != 200) continue;
-        int64_t due = due_of(c->seq[k]);
+        /* (rc7) on the direct lane, the due the ingest replied (no type-15) */
+        int64_t due = c->direct ? c->due[k] : due_of(c->seq[k]);
         if (due) r->wired++;
         int64_t g_due = due ? (due + GRID - 1) / GRID : 0;
         int64_t mn = INT64_MAX, mx = 0;
@@ -649,13 +667,20 @@ static int snd_bundle(uint8_t *b, int64_t idx, int npk, int len)
     }
     return off;
 }
+/* (rc7) x: more of the query - "&direct=1", or a direct bundle's
+   "&due=<tsf>&via=<ingest>" */
+static int snd_post_x(int u, uint32_t ip, uint32_t sid, int64_t s0, int64_t pts_us, int npk,
+                      const uint8_t *b, int len, const char *x, char *resp, size_t rn)
+{
+    char uri[224];
+    snprintf(uri, sizeof(uri), "/stream/audio?sid=%u&s=%lld&pts=%lld&n=%d&skip=312%s", sid,
+             (long long)s0, (long long)pts_us, npk, x);
+    return sim_http(u, METHOD_POST, uri, b, (size_t)len, ip, resp, rn);
+}
 static int snd_post(int u, uint32_t ip, uint32_t sid, int64_t s0, int64_t pts_us, int npk,
                     const uint8_t *b, int len, char *resp, size_t rn)
 {
-    char uri[160];
-    snprintf(uri, sizeof(uri), "/stream/audio?sid=%u&s=%lld&pts=%lld&n=%d&skip=312", sid,
-             (long long)s0, (long long)pts_us, npk);
-    return sim_http(u, METHOD_POST, uri, b, (size_t)len, ip, resp, rn);
+    return snd_post_x(u, ip, sid, s0, pts_us, npk, b, len, "", resp, rn);
 }
 /* the page's sound: bundle j (5 packets, 100 ms) carries pts j * 100 ms on
    the cast's clock (t0: its first frame's post), and goes 20 ms after its
@@ -663,21 +688,34 @@ static int snd_post(int u, uint32_t ip, uint32_t sid, int64_t s0, int64_t pts_us
 typedef struct {
     int unit; uint32_t ip, sid; int nb, plen; cast_t *c; int64_t t0;
     int ok, late, codes[600]; char last[200]; bool done;
+    /* (rc7) the direct lane: &direct=1, each bundle's due (the reply's
+       TSF), on_ok(ctx, j) for each one taken */
+    int direct;
+    int64_t *due;
+    void (*on_ok)(void *ctx, int j);
+    void *ctx;
+    int npk;                              /* (rc7) packets a bundle (0: 5) */
 } lasnd_t;
 static void la_snd_task(void *arg)
 {
     lasnd_t *a = arg;
     while (a->c && !a->c->post_t[0]) sim_sleep(1000);
     a->t0 = a->c ? a->c->post_t[0] : g_now;
-    static uint8_t b[5 * 1300];
+    static uint8_t b[10 * 1300];
+    const int np = a->npk ? a->npk : 5;      /* (rc7) rc6's page packs 8 at 128 kbps */
     for (int j = 0; j < a->nb; j++) {
-        int64_t at = a->t0 + (int64_t)(j + 1) * 100000 + 20000;
+        int64_t at = a->t0 + (int64_t)(j + 1) * np * 20000 + 20000;
         if (at > g_now) sim_sleep(at - g_now);
-        int n = snd_bundle(b, (int64_t)j * 4800, 5, a->plen);
+        int n = snd_bundle(b, (int64_t)j * np * 960, np, a->plen);
         char r[220];
-        int st = snd_post(a->unit, a->ip, a->sid, (int64_t)j * 4800, (int64_t)j * 100000, 5, b, n,
-                          r, sizeof(r));
+        int st = snd_post_x(a->unit, a->ip, a->sid, (int64_t)j * np * 960, (int64_t)j * np * 20000,
+                            np, b, n, a->direct ? "&direct=1" : "", r, sizeof(r));
         if (st >= 0 && st < 600) a->codes[st]++;
+        if (st == 200 && a->direct) {         /* (rc7) the ingest's due, a TSF */
+            const char *t = strstr(r, "; tsf ");
+            a->due[j] = t ? strtoll(t + 6, NULL, 10) : 0;
+        }
+        if (st == 200 && a->on_ok) a->on_ok(a->ctx, j);
         if (st == 200) a->ok++;
         else { if (strstr(r, "late")) a->late++; snprintf(a->last, sizeof(a->last), "%d %s", st, r); }
     }
@@ -972,6 +1010,334 @@ static void s_sound_refuse(void)
     cast_wait(cc);
     g_wait_lasnd = a;
     sim_run_until(la_snd_done, 30000000LL);
+}
+
+/* ==================================== (0.76.0-rc7) THE DIRECT LANE
+   The owner: "Can we do the fan-out ourselves and send each frame data
+   directly to each panel rather than relaying it through the anchor?"
+   whmcast's way (tools/whmcast.py, Member/Fleet): each frame to the ingest
+   with &direct=1 - it stamps the due, takes its own copy, sends nothing on
+   and replies the due as a TSF and the seq - then to Two and Three with
+   &due=<tsf>&via=One&seq=<seq>, a connection and a queue each, at most 2
+   frames behind (FRAMES_BEHIND; the sound 8 bundles, SOUND_BEHIND) - the
+   oldest dropped past that. On the bench's measured air (a panel's
+   datagram 5.7 ms) with the upload the bench measured (rc5's 'media
+   status': a 9.6 KB frame in 20-26 ms - here 3 ms a 1460 B piece at the
+   panel, 0.4 ms of it on the AP's air, which the datagrams share): rc6's
+   relay and rc7's direct lane, 20 fps asked of JPEG frames heavier than the
+   bench's (11.3 KB), the sound beside (rc6's packing: 8 packets, 160 ms, a
+   POST); and the direct lane at 30, the panels' ceiling. Each in its own
+   child; the direct lane judged at 20 (30: the numbers). */
+#define DL_FB 2                          /* whmcast's FRAMES_BEHIND */
+#define DL_SB 8                          /* and SOUND_BEHIND */
+typedef struct {
+    int u; cast_t *c; lasnd_t *a;
+    int fq[DL_FB], fqn, sq[DL_SB], sqn;
+    int f_ok, f_late, f_bad, f_drop, s_ok, s_late, s_bad, s_drop;
+    char last[200];
+    bool f_done, s_done;
+} dl_mb_t;
+static dl_mb_t g_dl[HV_UNITS];
+static int g_ndl;
+static void dl_frame_ok(void *ctx, int k)
+{
+    (void)ctx;
+    for (int i = 0; i < g_ndl; i++) {
+        dl_mb_t *b = &g_dl[i];
+        if (b->fqn == DL_FB) { memmove(b->fq, b->fq + 1, sizeof(int) * (DL_FB - 1)); b->fqn--; b->f_drop++; }
+        b->fq[b->fqn++] = k;
+    }
+}
+static void dl_sound_ok(void *ctx, int j)
+{
+    (void)ctx;
+    for (int i = 0; i < g_ndl; i++) {
+        dl_mb_t *b = &g_dl[i];
+        if (b->sqn == DL_SB) { memmove(b->sq, b->sq + 1, sizeof(int) * (DL_SB - 1)); b->sqn--; b->s_drop++; }
+        b->sq[b->sqn++] = j;
+    }
+}
+static void dl_count(dl_mb_t *b, int st, const char *r, int *ok, int *late, int *bad)
+{
+    if (st == 200) { (*ok)++; return; }
+    if (st == 503 && !strncmp(r, "late", 4)) (*late)++;
+    else (*bad)++;
+    snprintf(b->last, sizeof(b->last), "%d %s", st, r);
+}
+static void dl_frames_task(void *arg)               /* whmcast's Member.run("frame") */
+{
+    dl_mb_t *b = arg;
+    cast_t *c = b->c;
+    for (;;) {
+        if (!b->fqn) {
+            if (c->done) break;
+            sim_sleep(200);
+            continue;
+        }
+        int k = b->fq[0];
+        memmove(b->fq, b->fq + 1, sizeof(int) * (DL_FB - 1));
+        b->fqn--;
+        movie_t *m = c->m;
+        int f = c->first + k;
+        uint32_t pts = c->pts0 + (uint32_t)(k * 1000.0 / c->fps);
+        char uri[224], r[200];
+        snprintf(uri, sizeof(uri), "/stream/frame?w=%d&h=64&pts=%u%s&due=%lld&via=%s&seq=%u", m->W,
+                 pts, m->enc ? "&e=jpeg" : "", (long long)c->due[k], k_names[c->unit], c->seq[k]);
+        int st = sim_http(b->u, METHOD_POST, uri, m->rle[f % m->n], m->len[f % m->n], c->client_ip,
+                          r, sizeof(r));
+        dl_count(b, st, r, &b->f_ok, &b->f_late, &b->f_bad);
+    }
+    b->f_done = true;
+}
+static void dl_sound_task(void *arg)                /* and Member.run("sound") */
+{
+    dl_mb_t *b = arg;
+    lasnd_t *a = b->a;
+    static uint8_t bb[HV_UNITS][10 * 1300];
+    const int np = a->npk ? a->npk : 5;
+    for (;;) {
+        if (!b->sqn) {
+            if (a->done) break;
+            sim_sleep(200);
+            continue;
+        }
+        int j = b->sq[0];
+        memmove(b->sq, b->sq + 1, sizeof(int) * (DL_SB - 1));
+        b->sqn--;
+        int n = snd_bundle(bb[b->u], (int64_t)j * np * 960, np, a->plen);
+        char x[64], r[220];
+        snprintf(x, sizeof(x), "&due=%lld&via=%s", (long long)a->due[j], k_names[a->unit]);
+        int st = snd_post_x(b->u, a->ip, a->sid, (int64_t)j * np * 960, (int64_t)j * np * 20000, np,
+                            bb[b->u], n, x, r, sizeof(r));
+        dl_count(b, st, r, &b->s_ok, &b->s_late, &b->s_bad);
+    }
+    b->s_done = true;
+}
+static bool dl_all_done(void)
+{
+    for (int i = 0; i < g_ndl; i++) if (!g_dl[i].f_done || !g_dl[i].s_done) return false;
+    return g_wait_lasnd->done;
+}
+typedef struct {
+    double kb, taken_fps;
+    int posted, shown[HV_UNITS], clean, peers_ok;
+    uint32_t t15, t20;
+    int snd_nb, snd_ok, got[HV_UNITS], same, nsame, nav, avok;
+    int f_late, f_bad, f_drop, s_late, s_bad, s_drop;
+    int dir_in[HV_UNITS], dir_n, fan_line, refusals_ok, refusals_n;
+} dl_res_t;
+static int dl_status_has(int u, const char *w)
+{
+    sim_log_clear(u);
+    sim_console(u, "media status");
+    return strstr(sim_log(u), w) != NULL;
+}
+static void dl_row(int direct, double fps, int secs, dl_res_t *res)
+{
+    memset(res, 0, sizeof(*res));
+    g_net.air_us = HV_BENCH_AIR_US;
+    g_net.dtim = 1;
+    hv_recv_us = 3000;
+    hv_recv_air_us = 400;
+    boot(3);
+    sim_la_clear();
+    if (direct) {                        /* whmcast's probe: GET /stream/peers */
+        static char pr[1024];
+        int st = sim_http(0, METHOD_GET, "/stream/peers", NULL, 0, htonl(0xC0A80132u), pr, sizeof(pr));
+        char want[64];
+        int has = 0;
+        for (int u = 1; u < 3; u++) {
+            uint32_t ip = ntohl(hv_ip(u));
+            snprintf(want, sizeof(want), "peer %s %u.%u.%u.%u ", k_names[u], ip >> 24, (ip >> 16) & 255,
+                     (ip >> 8) & 255, ip & 255);
+            has += strstr(pr, want) != NULL;
+        }
+        res->peers_ok = st == 200 && !strncmp(pr, "me One\nfw ", 10) && has == 2;
+        if (!res->peers_ok) printf("    GET /stream/peers on One: %d\n%s\n", st, pr);
+        /* what a member refuses: a via that is no panel it hears, itself,
+           a frame without its seq, direct=1 beside a due */
+        static const struct { const char *q; int code; const char *say; } k_bad[] = {
+            { "&due=%lld&via=Zed&seq=7", 409, "via names no panel" },
+            { "&due=%lld&via=Two&seq=7", 409, "via names no panel" },
+            { "&due=%lld&via=One", 400, "takes due" },
+            { "&due=%lld&via=One&seq=7&direct=1", 400, "takes due" },
+            { "&due=%lld&via=O%%20ne&seq=7", 400, "takes due" } };
+        static uint8_t px[64 * 64 * 4];
+        int pl = 0;
+        for (int i = 0; i < 64 * 64; i++) { px[pl++] = 1; px[pl++] = 0; px[pl++] = 0; px[pl++] = 0; }
+        for (size_t i = 0; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+            char uri[224], x[96], r[200];
+            snprintf(x, sizeof(x), k_bad[i].q, (long long)(sim_tsf(1) + 300000));
+            snprintf(uri, sizeof(uri), "/stream/frame?w=64&h=64&pts=0%s", x);
+            int c = sim_http(1, METHOD_POST, uri, px, (size_t)pl, htonl(0xC0A80132u), r, sizeof(r));
+            bool ok = c == k_bad[i].code && strstr(r, k_bad[i].say);
+            res->refusals_ok += ok;
+            if (!ok) printf("    Two, %s: %d %s\n", x, c, r);
+        }
+        res->refusals_n = (int)(sizeof(k_bad) / sizeof(k_bad[0]));
+    }
+    movie_t m;
+    movie_make_scene_g(&m, 192, (int)(fps * secs), 9000, 1, 90, 24);
+    double tot = 0;
+    for (int i = 0; i < m.n; i++) tot += m.len[i];
+    res->kb = tot / m.n / 1024;
+    uint32_t tx0[3], rx0[3], d0[3], f0[3], q0[3];
+    for (int u = 0; u < 3; u++) U[u].hv_sync_t20(&rx0[u], &d0[u], &tx0[u], &f0[u], &q0[u]);
+    uint64_t t15_0 = g_ns.t15;
+    int64_t tc0 = g_now;
+    cast_t *c = cast_make(0, &m, fps, 0, m.n, 0);
+    lasnd_t *a = calloc(1, sizeof(*a));
+    a->unit = 0; a->ip = c->client_ip; a->sid = 0xD1EC7; a->plen = 320;
+    a->npk = 8;                          /* rc6's packing at 128 kbps: 160 ms a POST */
+    a->nb = secs * 1000 / (a->npk * 20) - 1;
+    a->c = c;
+    a->due = calloc((size_t)a->nb, 8);
+    g_ndl = 0;
+    if (direct) {
+        c->direct = a->direct = 1;
+        c->on_ok = dl_frame_ok;
+        a->on_ok = dl_sound_ok;
+        for (int u = 1; u < 3; u++) {
+            dl_mb_t *b = &g_dl[g_ndl++];
+            memset(b, 0, sizeof(*b));
+            b->u = u; b->c = c; b->a = a;
+        }
+    }
+    sim_spawn("cast", cast_task, c);
+    sim_spawn("sound", la_snd_task, a);
+    for (int i = 0; i < g_ndl; i++) {
+        sim_spawn("to-frames", dl_frames_task, &g_dl[i]);
+        sim_spawn("to-sound", dl_sound_task, &g_dl[i]);
+    }
+    cast_wait(c);
+    g_wait_lasnd = a;
+    sim_run_until(dl_all_done, 60000000LL);
+    sim_run_for(HV_LIVE_DUE_MS * 1000LL + 400000);
+    res->taken_fps = c->t_end > tc0 ? c->ok / ((c->t_end - tc0) / 1e6) : 0;
+    live_rep_t lr;
+    live_check(c, tc0, g_now, &lr);
+    live_print(direct ? "the direct lane" : "rc6's relay", &lr);
+    drops_print();
+    res->posted = lr.posted;
+    for (int u = 0; u < 3; u++) res->shown[u] = lr.shown[u];
+    res->clean = live_clean(&lr);
+    res->t15 = (uint32_t)(g_ns.t15 - t15_0);
+    for (int u = 0; u < 3; u++) {
+        uint32_t rx, d, tx, f, q;
+        U[u].hv_sync_t20(&rx, &d, &tx, &f, &q);
+        res->t20 += tx - tx0[u];
+    }
+    res->snd_nb = a->nb;
+    res->snd_ok = a->ok;
+    for (int u = 0; u < 3; u++)
+        for (int i = 0; i < g_nla[u]; i++) {
+            la_rec_t *r = &g_la[u][i];
+            if (r->gate || r->sid != a->sid) continue;
+            res->got[u]++;
+            if (!u) continue;
+            for (int k = 0; k < g_nla[0]; k++) {
+                la_rec_t *o = &g_la[0][k];
+                if (o->idx != r->idx || o->sid != r->sid || o->gate) continue;
+                res->nsame++;
+                res->same += o->due == r->due && o->h == r->h;
+                break;
+            }
+        }
+    /* a frame and the sound of its instant, due at one instant (on Two) */
+    for (int k = 0; k < c->n; k++) {
+        if (c->code[k] != 200 || !c->seq[k]) continue;
+        int64_t fd = 0, ad;
+        if (direct) fd = c->due[k];
+        else for (int i = 0; i < g_nt15; i++) if (g_t15[i].seq == c->seq[k]) { fd = g_t15[i].due; break; }
+        uint32_t pts = (uint32_t)(k * 1000.0 / fps);
+        if (!fd || !la_due_at(1, (int64_t)pts * 1000, &ad)) continue;
+        res->nav++;
+        res->avok += (ad > fd ? ad - fd : fd - ad) <= 1;
+    }
+    for (int i = 0; i < g_ndl; i++) {
+        dl_mb_t *b = &g_dl[i];
+        res->f_late += b->f_late; res->f_bad += b->f_bad; res->f_drop += b->f_drop;
+        res->s_late += b->s_late; res->s_bad += b->s_bad; res->s_drop += b->s_drop;
+        if (b->f_bad || b->s_bad || b->f_late || b->s_late)
+            printf("    to %s: the last refusal %s\n", k_names[b->u], b->last);
+    }
+    printf("    the sound: %d of %d bundles taken by One (the last refusal: %s); handed to the "
+           "players: One %d, Two %d, Three %d packets, %d of %d the same bytes and due as One's\n",
+           a->ok, a->nb, a->ok == a->nb ? "-" : a->last, res->got[0], res->got[1], res->got[2],
+           res->same, res->nsame);
+    printf("    on the wire: %u type-15, %u type-20; a frame and the sound of its instant due "
+           "together: %d of %d\n", res->t15, res->t20, res->avok, res->nav);
+    if (direct)
+        printf("    to Two and Three: frames %d late, %d refused, %d dropped behind; sound %d late, "
+               "%d refused, %d dropped behind\n", res->f_late, res->f_bad, res->f_drop, res->s_late,
+               res->s_bad, res->s_drop);
+    res->dir_n = dl_status_has(0, "stamped here and sent to every panel by the sender");
+    res->fan_line = strstr(sim_log(0), "fan-out:") != NULL;
+    for (int u = 1; u < 3; u++) res->dir_in[u] = dl_status_has(u, "sent here by the sender, stamped by the ingest");
+}
+static void s_direct(void)
+{
+    const double fps = 20;
+    const int secs = 8;
+    static const struct { int direct; double fps; const char *what; } k_rows[3] = {
+        { 0, 20, "rc6's relay: One sends every frame and bundle on" },
+        { 1, 20, "rc7's direct lane: whmcast sends to every panel" },
+        { 1, 30, "the direct lane at 30 fps" } };
+    dl_res_t res[3];
+    for (int k = 0; k < 3; k++) {
+        int fd[2];
+        if (pipe(fd)) { g_fail = 1; return; }
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) {
+            close(fd[0]);
+            g_fail = 0;
+            printf("  --- %s\n", k_rows[k].what);
+            dl_res_t r;
+            dl_row(k_rows[k].direct, k_rows[k].fps, secs, &r);
+            if (write(fd[1], &r, sizeof(r)) != (ssize_t)sizeof(r)) g_fail = 1;
+            fflush(stdout);
+            _exit(g_fail ? 1 : 0);
+        }
+        close(fd[1]);
+        if (read(fd[0], &res[k], sizeof(res[k])) != (ssize_t)sizeof(res[k])) g_fail = 1;
+        close(fd[0]);
+        int st;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) g_fail = 1;
+    }
+    printf("  the bench's air and upload, %.1f KB frames, the sound beside:\n", res[1].kb);
+    for (int k = 0; k < 3; k++)
+        printf("    %-12s %2.0f fps asked, taken at %4.1f; drawn on its line One %3d Two %3d Three %3d "
+               "of %d; %u type-15, %u type-20 sent\n", k ? "direct" : "relay (rc6)", k_rows[k].fps,
+               res[k].taken_fps, res[k].shown[0], res[k].shown[1], res[k].shown[2], res[k].posted,
+               res[k].t15, res[k].t20);
+    const dl_res_t *d = &res[1];
+    int npk = d->snd_ok * 8;
+    CHECK(d->peers_ok, "GET /stream/peers on One: its name, its firmware, Two and Three at their "
+          "addresses (whmcast's list)");
+    CHECK(d->refusals_ok == d->refusals_n, "Two refuses a direct frame whose via is no panel it "
+          "hears (409, so whmcast relays), or names Two itself; without its seq, beside direct=1, "
+          "or a via no panel's name can be (400) - %d of %d", d->refusals_ok, d->refusals_n);
+    CHECK(d->taken_fps >= fps - 0.5 && d->clean && d->shown[0] == d->posted &&
+          d->shown[1] == d->posted && d->shown[2] == d->posted,
+          "the direct lane: %.1f fps taken of %.0f, every frame on every panel on its line "
+          "(%d, %d, %d of %d)", d->taken_fps, fps, d->shown[0], d->shown[1], d->shown[2], d->posted);
+    CHECK(d->t15 == 0 && d->t20 == 0, "the direct lane: no panel sent a frame or a bundle on "
+          "(%u type-15, %u type-20)", d->t15, d->t20);
+    CHECK(d->snd_ok == d->snd_nb && d->got[0] == npk && d->got[1] == npk && d->got[2] == npk &&
+          d->same == d->nsame && d->nsame == 2 * npk, "the direct lane: every bundle taken, every "
+          "packet handed to every panel's player with One's bytes and due (%d, %d, %d of %d; "
+          "%d of %d the same)", d->got[0], d->got[1], d->got[2], npk, d->same, d->nsame);
+    CHECK(d->nav > d->posted / 2 && d->avok == d->nav, "the direct lane: a frame and the sound of "
+          "its instant due at one instant (%d of %d)", d->avok, d->nav);
+    CHECK(!d->f_late && !d->f_bad && !d->f_drop && !d->s_late && !d->s_bad && !d->s_drop,
+          "the direct lane: nothing late, refused or dropped behind on the way to Two and Three");
+    CHECK(d->dir_n && !d->fan_line && d->dir_in[1] && d->dir_in[2], "'media status': One says "
+          "it stamped them and sent nothing on (no fan-out line); Two and Three that the sender "
+          "sent them");
+    CHECK(res[1].taken_fps > res[0].taken_fps + 3, "the direct lane takes more frames than rc6's "
+          "relay on the same air (%.1f vs %.1f fps)", res[1].taken_fps, res[0].taken_fps);
 }
 #endif
 
@@ -4257,6 +4623,7 @@ static const scen_t k_scen[] = {
     { "sound",       "e2e", s_sound,      "(rc4) frames + sound: every packet to every panel, due with its frame" },
     { "sound-air",   "e2e", s_sound_air,  "(rc4) the same on the bench's measured air" },
     { "sound-refuse","e2e", s_sound_refuse, "(rc4) the sound's refusals: the ingest, the type-20 door, the lane's gate" },
+    { "direct",      "e2e", s_direct,     "(0.76.0-rc7) the direct lane: whmcast sends every frame and bundle to every panel, One only stamps" },
 #endif
     { "fps-sweep",   "e2e", s_fps,        "5..60 fps through the ring (#7, #8)" },
     { "restart",     "e2e", s_restart,    "re-anchor: pts back, idle, +10 s jump, hostile pts (#6, H3)" },

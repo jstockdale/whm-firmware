@@ -110,6 +110,12 @@ int64_t whm_media_live_stamp_audio(int64_t pts_us);
 int  whm_media_live_audio_gate(const char *from);
 int  whm_media_live_local(uint32_t seq, uint8_t enc, uint16_t w, uint16_t h,
                           int64_t due, const uint8_t *data, uint32_t len);
+/* (0.76.0-rc7) the direct lane (http_svc.c): a whole frame the sender sent
+   this panel itself - the ingest `via` stamped its due and seq - taken as
+   that ingest's lane would have brought it */
+int  whm_media_live_direct(const char *via, uint32_t seq, uint8_t enc, uint16_t w,
+                           uint16_t h, int64_t due, const uint8_t *data, uint32_t len);
+void whm_media_note_direct(void);          /* the ingest: one sent on by its sender */
 bool whm_media_live_ready(void);           /* ring allocated (asks if not) */
 /* true iff rle encodes exactly w x h pixels in row-bounded runs of 1..255
    and nothing else (the encoders' format, docs/MEDIA.md) */
@@ -165,6 +171,10 @@ typedef struct {
     uint32_t fan_late;                               /* not sent: late */
     whm_fan_split_t fan_split;                       /* (rc4) the last's */
     uint32_t fan_send_max_us;                        /* (rc4) slowest ever */
+    uint32_t direct_n;                               /* (rc7) the ingest's frames
+                                                        its sender sent on */
+    uint32_t direct_in;                              /* (rc7) frames the sender
+                                                        sent here, via an ingest */
 } whm_media_stats_t;
 void whm_media_stats(whm_media_stats_t *o);
 

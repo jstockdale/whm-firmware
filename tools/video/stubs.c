@@ -715,6 +715,7 @@ int F(httpd_req_recv)(httpd_req_t *r, char *buf, size_t n)
     if (!left) return 0;
     if (n > left) n = left;
     if (q->chunk && n > q->chunk) n = q->chunk;
+    if (hv_recv_us || hv_recv_air_us) hv_recv_chunk(UNIT);   /* (0.76.0-rc7) */
     memcpy(buf, q->body + q->body_off, n);
     q->body_off += n;
     return (int)n;

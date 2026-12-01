@@ -110,10 +110,12 @@ the walker; OTA, SSH, reboots).
   descriptor made up at once; the pump at 10 on either core; `media
   sound` (one line, `fleet media sound`), `media trim`; `media txbench`
   measures the fan-out's ~6 ms a datagram on the panels; the sound in
-  two full datagrams a POST. Next (rc7, the owner's choice): the direct
-  lane - whmcast sends every panel its frames and sound itself, the
-  ingest only the clock.
-  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11, 12, 13).
+  two full datagrams a POST. 0.76.0-rc7 (the owner's choice): the
+  direct lane - whmcast (and --serve, for the page) sends every panel
+  its frames and sound itself, the ingest only the clock; on the
+  harness with the bench's air and upload, 20 and 30 fps of 11.3 KB
+  frames where the relay took 7.2.
+  Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-14).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's
   certificate from it, `https://one.local/live` - a secure context, so

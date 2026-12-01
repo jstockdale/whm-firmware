@@ -125,8 +125,15 @@ def opus_samples(p):
 
 
 class FakePanel:
-    def __init__(self, page=b"", port=0, walk_page=b""):
+    def __init__(self, page=b"", port=0, walk_page=b"", name="One"):
         self.page = page
+        # (rc7) the direct lane: this panel's name, the peers it lists (name,
+        # "host:port"), every stream POST's query as it came, and 'old': a
+        # panel before rc7 (no /stream/peers, no direct)
+        self.name = name
+        self.peers = []
+        self.queries = []           # ("frame"|"sound", {query})
+        self.old = False
         self.walk_page = walk_page  # (rc7) the firmware's /walk page
         self.walks = []             # (rc7) (verb, token ok) per /walk/<verb>
         self.frames = []            # (w, h, pts, ok, enc, bytes)
@@ -198,6 +205,11 @@ class FakePanel:
                     return self.reply(200, '{"ok":1}', "application/json")
                 if u.path == "/stats":
                     return self.reply(200, json.dumps(fp.stats()), "application/json")
+                if u.path == "/stream/peers" and not fp.old:      # (rc7)
+                    if not self.tok_ok():
+                        return self.reply(401, "token required - run 'http token' on the panel")
+                    return self.reply(200, "me %s\nfw 0.76.0-rc7\n%s" % (fp.name, "".join(
+                        "peer %s %s 100\n" % pe for pe in fp.peers)))
                 if u.path == "/upload":
                     q = dict(urllib.parse.parse_qsl(u.query))
                     fp.preflights += 1
@@ -234,6 +246,13 @@ class FakePanel:
                     import time
                     with fp.lock:
                         fp.sound.append((sid, s0, pts, n, skip, pk, time.time()))
+                        fp.queries.append(("sound", q))
+                    if not fp.old and q.get("due"):                       # (rc7) a member
+                        return self.reply(200, "ok sound %d packets, due +390 ms; here: playing; "
+                                          "direct, via %s" % (n, q.get("via", "")))
+                    if not fp.old and q.get("direct") == "1":             # (rc7) the ingest
+                        return self.reply(200, "ok sound %d packets, due +400 ms; here: playing; "
+                                          "tsf %d, direct: nothing sent on" % (n, 10 ** 12 + pts))
                     return self.reply(200, "ok sound %d packets, due +400 ms; here: playing; sent on" % n)
                 if u.path != "/stream/frame":
                     return self.reply(404, "no")
@@ -247,6 +266,7 @@ class FakePanel:
                     px = dec(body, w, h) if dec and 1 <= w <= 512 and 1 <= h <= 64 else None
                     ok = px is not None
                     fp.frames.append((w, h, int(q.get("pts", -1)), ok, enc, len(body)))
+                    fp.queries.append(("frame", q))
                     if ok:
                         fp.last = (w, h, px)
                         fp.last_body = (enc, body)
@@ -260,6 +280,13 @@ class FakePanel:
                 if not ok:
                     return self.reply(400, "the body is not %s of exactly w x h pixels" %
                                       ("a baseline JPEG" if enc == "jpeg" else "RLE"))
+                if not fp.old and q.get("due"):                           # (rc7) a member
+                    return self.reply(200, "ok seq %s, due +390 ms, %s %d B queued; direct, via %s" %
+                                      (q.get("seq"), enc, len(body), q.get("via", "")))
+                if not fp.old and q.get("direct") == "1":                 # (rc7) the ingest
+                    return self.reply(200, "ok seq %d, due +400 ms, tsf %d, %s %d B queued; direct: "
+                                      "nothing sent on" % (k + 1, 10 ** 12 + 1000 * int(q.get("pts", 0)),
+                                                           enc, len(body)))
                 self.reply(200, "ok seq %d, due +400 ms, %s %d B queued; last fan-out: unicast "
                            "x1, %d ms, due %+d ms" % (k + 1, enc, len(body),
                                                      420 if fp.late else 3,

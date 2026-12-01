@@ -386,6 +386,92 @@ try:
     so_ = srv.communicate(timeout=10)[0]
     check("Traceback" not in so_, "(rc5) --serve: no traceback (%r)" % so_[-120:])
     fp.close()
+
+    # (rc7) THE DIRECT LANE: whmcast sends every panel its copy itself, the
+    # ingest (One) stamps each frame's and bundle's due and sends nothing on
+    one, two, three = FakePanel(name="One"), FakePanel(name="Two"), FakePanel(name="Three")
+    one.peers = [("Two", "127.0.0.1:%d" % two.port), ("Three", "127.0.0.1:%d" % three.port)]
+    oh = "127.0.0.1:%d" % one.port
+
+    def direct_cast(*extra):
+        for f in (one, two, three):
+            with f.lock:
+                f.frames.clear(); f.sound.clear(); f.queries.clear()
+        return run("whmcast.py", "--host", oh, "--file", clipa, "--fps", "10", "--token", TOK, *extra)
+
+    rc, out = direct_cast()
+    oq = [q for k, q in one.queries if k == "frame"]
+    ok_one = len(oq) >= 25 and all(q.get("direct") == "1" and "due" not in q for q in oq)
+    # each member's frames: One's, the same bytes, due = One's tsf for its pts, via One, its seq
+    def same_frames(f):
+        fq = [q for k, q in f.queries if k == "frame"]
+        if len(fq) != len(oq):
+            return False, "%d frames of One's %d" % (len(fq), len(oq))
+        for i, (a, b) in enumerate(zip(oq, fq)):
+            if (b.get("via") != "One" or b.get("pts") != a.get("pts") or b.get("seq") != str(i + 1) or
+                    b.get("due") != str(10 ** 12 + 1000 * int(a.get("pts"))) or "direct" in b):
+                return False, "frame %d: %s" % (i, b)
+        bo = [x[5] for x in one.frames]
+        bm = [x[5] for x in f.frames]
+        return bo == bm, "every one, as One had it"
+    r2, w2 = same_frames(two)
+    r3, w3 = same_frames(three)
+    check(rc == 0 and ok_one and r2 and r3 and "direct: One stamps" in out,
+          "(rc7) whmcast sends every panel its frames itself: One %d with direct=1; Two and Three "
+          "each One's frames, their due One's tsf, via One, One's seq (Two: %s; Three: %s)" %
+          (len(oq), w2, w3))
+    os_ = [q for k, q in one.queries if k == "sound"]
+    snd_ok = len(os_) > 5 and all(q.get("direct") == "1" for q in os_)
+    for f in (two, three):
+        fs = [q for k, q in f.queries if k == "sound"]
+        snd_ok &= len(fs) == len(os_) and all(
+            b.get("via") == "One" and b.get("due") == str(10 ** 12 + int(a.get("pts"))) and
+            b.get("s") == a.get("s") and "direct" not in b for a, b in zip(os_, fs))
+        snd_ok &= [x[5] for x in f.sound] == [x[5] for x in one.sound]
+    check(rc == 0 and snd_ok, "(rc7) ...and its sound: every bundle to One (direct=1) and to Two and "
+          "Three, each due at One's tsf for it, via One, the same packets (%d bundles)" % len(os_))
+    check("direct to Two" in out and "Three" in out.split("direct to")[-1],
+          "(rc7) whmcast's last line says what each panel took (%r)" % out.strip().splitlines()[-1][-110:])
+    # a panel before rc7 in the fleet: the ingest relays, as before
+    three.old = True
+    rc, out = direct_cast()
+    oq = [q for k, q in one.queries if k == "frame"]
+    check(rc == 0 and oq and not any("direct" in q for q in oq) and not two.frames and
+          not three.frames and "is before 0.76.0-rc7" in out,
+          "(rc7) a panel before rc7 (404 on /stream/peers): One relays as before, nothing sent to "
+          "the others, and whmcast says why (%r)" % [l for l in out.splitlines() if "cast goes" in l][:1])
+    three.old = False
+    rc, out = direct_cast("--relay")
+    oq = [q for k, q in one.queries if k == "frame"]
+    check(rc == 0 and oq and not any("direct" in q for q in oq) and not two.frames,
+          "(rc7) --relay: only to One, as before")
+    one.old = True                  # the ingest itself before rc7
+    rc, out = direct_cast()
+    check(rc == 0 and not two.frames and "before 0.76.0-rc7" in out,
+          "(rc7) an ingest before rc7: relayed, and said")
+    one.old = False
+    # a member that refuses (a wrong token there): whmcast stops sending to it, says so, casts on
+    two.token = "f" * 24
+    rc, out = direct_cast()
+    check(rc == 0 and not two.frames and not three.frames and "answered HTTP 401" in out,
+          "(rc7) a member that refuses the token at the probe: the ingest relays, and whmcast says "
+          "which and why")
+    two.token = TOK
+    # a member that cannot take them mid-cast (it does not hear One now):
+    # the cast goes back to the relay - One sends every frame on again
+    two.refuse = {5: (409, "via names no panel this one hears now (its fresh peers: 'sync status' "
+                          "there) - the sender sends through the ingest then")}
+    rc, out = direct_cast()
+    two.refuse = {}
+    oq = [q for k, q in one.queries if k == "frame"]
+    nd = [q.get("direct") == "1" for q in oq]
+    back = nd and nd[0] and not nd[-1] and nd == sorted(nd, reverse=True)
+    check(rc == 0 and back and "from here" in out and "then relayed" in out and
+          len([q for k, q in two.queries if k == "frame"]) <= 8,
+          "(rc7) a member that stops hearing the ingest mid-cast: from the next frame One relays "
+          "again (direct=1 on %d of One's %d), and whmcast says so" % (sum(nd), len(nd)))
+    for f in (one, two, three):
+        f.close()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 print("TOOLS: %s" % ("ALL PASS" if not fails else "%d FAILED" % fails))

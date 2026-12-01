@@ -22,6 +22,7 @@ when the panel resets, as USB re-enumerates).
   sudo python3 tools/vfleet/vfleet.py bench        # provision if new, the bench (A-D), coverage
   sudo python3 tools/vfleet/vfleet.py bench --only A,B -- --ask
   sudo python3 tools/vfleet/vfleet.py reboot       # the anchor reboots alone: the fleet whole? (rc13)
+  sudo python3 tools/vfleet/vfleet.py cast         # whmcast to the fleet, direct and relayed (0.76.0-rc7)
   python3 tools/vfleet/vfleet.py cover             # coverage of the runs so far
   python3 tools/vfleet/vfleet.py reset             # forget the panels (NVS, SD, flash, coverage)
 
@@ -1665,6 +1666,97 @@ def cmd_reset(a):
     say("the panels are forgotten (NVS, SD cards, flash, clocks, coverage); runs/ kept")
 
 
+# ---------------------------------------------------------------------------
+# (0.76.0-rc7) THE DIRECT LANE ON THE VIRTUAL FLEET: tools/whmcast.py, as the
+# owner runs it, casts a clip with its sound to One over this LAN's real
+# sockets and the firmware's own HTTP server - first on the direct lane (One
+# stamps, whmcast sends every panel its copy), then relayed (--relay, rc6's
+# way); each panel's own 'media status' says what it took. No radio timing
+# here: what it proves is the path, not the bench's frame rate.
+# ---------------------------------------------------------------------------
+def _media_counts(p):
+    m = p.mark()
+    p.send("media status")
+    p.wait(r"^upload: PUT /media", m, 6)
+    t = "\n".join(p.since(m))
+    r = re.search(r"frames ready (\d+) shown (\d+) skipped (\d+)", t)
+    pk = re.search(r"packets: (\d+) in, (\d+) played", t)
+    dn = re.search(r"direct: (\d+) of them stamped here", t)
+    di = re.search(r"direct: (\d+) of them sent here", t)
+    fan = re.search(r"^fan-out: (\d+) sent", t, re.M)
+    return {"shown": int(r.group(2)) if r else -1, "pk_in": int(pk.group(1)) if pk else 0,
+            "dn": int(dn.group(1)) if dn else 0, "di": int(di.group(1)) if di else 0,
+            "fan": int(fan.group(1)) if fan else 0}
+
+
+def cmd_cast(a):
+    fleet = start_fleet("cast")
+    ok_ready, got = fleet_ready(fleet, 60)
+    if not ok_ready:
+        say("the fleet is not ready: %s" % got)
+    fails = []
+
+    def check(ok, what):
+        say(("PASS  " if ok else "FAIL  ") + what)
+        if not ok:
+            fails.append(what)
+
+    one = fleet.panels[0]
+    t = one.cmd("http token", r"\b([0-9a-f]{24})\b", 6)
+    clip = os.path.join(fleet.run_dir, "cast-busy.mkv")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=192x64:rate=30:duration=%d,noise=alls=12:allf=t" % a.secs,
+                    "-f", "lavfi", "-i", "sine=f=440:sample_rate=48000:duration=%d" % a.secs,
+                    "-c:v", "ffv1", "-c:a", "flac", clip], check=True)
+    env = dict(os.environ, WHM_TOKEN=t.group(1) if t else "")
+    try:
+        check(t is not None, "One gives its write token ('http token'; not shown)")
+        for mode in ("direct", "relayed"):
+            before = {p.name: _media_counts(p) for p in fleet.panels}
+            cmd = [sys.executable, "-I", os.path.join(REPO, "tools", "whmcast.py"), "--host",
+                   one.ip, "--file", clip, "--size", "192x64", "--fps", str(a.fps)]
+            if mode == "relayed":
+                cmd.append("--relay")
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=a.secs + 60)
+            out = r.stdout + r.stderr
+            with open(os.path.join(fleet.run_dir, "whmcast-%s.txt" % mode), "w") as f:
+                f.write(out)
+            time.sleep(4)                 # the last frame's due, the lane idle
+            after = {p.name: _media_counts(p) for p in fleet.panels}
+            d = {n: {k: after[n][k] - before[n][k] for k in after[n]} for n in after}
+            m = re.search(r"done - (\d+) sent, (\d+) accepted", out)
+            acc = int(m.group(2)) if m else 0
+            say("%s: whmcast exit %d - %s" % (mode, r.returncode, (out.strip().splitlines() or ["-"])[-1][:240]))
+            for p in fleet.panels:
+                say("   %-6s shown %d, sound packets in %d; direct stamped %d, sent here %d; fanned out %d" %
+                    (p.name, d[p.name]["shown"], d[p.name]["pk_in"], d[p.name]["dn"], d[p.name]["di"],
+                     d[p.name]["fan"]))
+            mem = fleet.panels[1:]
+            check(r.returncode == 0 and acc >= a.fps * a.secs * 0.8,
+                  "%s: whmcast took %d of %d frames" % (mode, acc, a.fps * a.secs))
+            check(all(d[p.name]["shown"] >= acc * 0.9 for p in fleet.panels),
+                  "%s: every panel drew at least 90%% of them (%s)" % (
+                      mode, ", ".join("%s %d" % (p.name, d[p.name]["shown"]) for p in fleet.panels)))
+            check(all(d[p.name]["pk_in"] > 0 for p in fleet.panels),
+                  "%s: every panel took the sound" % mode)
+            if mode == "direct":
+                check("the cast goes direct: One stamps" in out and "direct to Two" in out,
+                      "direct: whmcast says so, and what each panel took")
+                check(d[one.name]["dn"] >= acc and d[one.name]["fan"] == 0 and
+                      all(d[p.name]["di"] >= acc * 0.9 for p in mem),
+                      "direct: One stamped every one and fanned none out; Two and Three were sent "
+                      "theirs by whmcast (%s)" % ", ".join("%s %d" % (p.name, d[p.name]["di"]) for p in mem))
+            else:
+                check("relayed (--relay" in out and d[one.name]["fan"] >= acc * 0.9 and
+                      d[one.name]["dn"] == 0 and all(d[p.name]["di"] == 0 for p in mem),
+                      "relayed: One fanned them out, nothing direct")
+    finally:
+        snapshot(fleet, os.path.join(fleet.run_dir, "end.png"))
+        fleet.stop()
+    say("the run: %s - %s" % (fleet.run_dir, "ALL PASS" if not fails else "%d FAIL" % len(fails)))
+    sys.exit(1 if fails else 0)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1689,6 +1781,11 @@ def main():
     fi = sub.add_parser("fire", help="the fire end to end: Naomi's server, a stand-in "
                         "Transmission, the fleet (0.76.0)")
     fi.set_defaults(fn=cmd_fire)
+    ca = sub.add_parser("cast", help="whmcast to the fleet with sound, direct and relayed: "
+                        "what each panel took (0.76.0-rc7)")
+    ca.add_argument("--fps", type=int, default=15)
+    ca.add_argument("--secs", type=int, default=8)
+    ca.set_defaults(fn=cmd_cast)
     ga = sub.add_parser("gallery", help="what the panels show, as PNGs: the screens, the "
                         "walker, wander, the fire's modes (0.76.0)")
     ga.add_argument("--out", default="docs/img", help="the folder (default: docs/img)")

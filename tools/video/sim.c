@@ -56,6 +56,10 @@ int hv_card_free_mb[HV_UNITS];
 int hv_in_draw[HV_UNITS];
 hv_fw_t hv_fw;                       /* rc6: the slot /fw serves */
 int64_t hv_send_us;                  /* rc6: one chunk's time on the link */
+/* (0.76.0-rc7) the sender's upload, a body piece (1460 B) at a time: its
+   time at the panel (0: none - instant, as before) and on the AP's air,
+   which the panels' own datagrams share */
+int64_t hv_recv_us, hv_recv_air_us;
 /* the client's Authorization header (0.74.2 write token): "auto" sends
    "Bearer <the serving panel's own token>" - an operator who ran 'http
    token' there; "" sends none; anything else is sent as typed */
@@ -292,6 +296,17 @@ static void tap15(const uint8_t *b, size_t n)
     for (int i = g_nt15 - 1; i >= 0 && i >= g_nt15 - 8; i--) if (g_t15[i].seq == seq) return;
     if (g_nt15 == g_cap15) g_t15 = realloc(g_t15, sizeof(*g_t15) * (g_cap15 = g_cap15 ? g_cap15 * 2 : 256));
     g_t15[g_nt15++] = (t15_t){ seq, due, w, h, tot };
+}
+/* (0.76.0-rc7) one piece of an upload to panel u (httpd_req_recv) */
+void hv_recv_chunk(int u)
+{
+    int64_t t = g_now + hv_recv_us;
+    if (hv_recv_air_us) {
+        int64_t s = g_apu > g_now ? g_apu : g_now;
+        g_apu = s + hv_recv_air_us;
+        if (g_apu > t) t = g_apu;
+    }
+    if (t > g_now) hv_sleep(u, t - g_now);
 }
 int hv_sendto(int u, const void *b, size_t n, uint32_t ip, uint16_t port)
 {

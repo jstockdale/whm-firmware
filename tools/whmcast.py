@@ -27,11 +27,18 @@ clock (--sound off to leave it). (0.76.0-rc5) --serve converts a file's
 sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD - Chrome on
 Linux decodes none of them): the page lends it the file, read by ffmpeg
 here as the page plays a remux of it - the picture as it is, the sound
-stereo Opus (it needs ffmpeg and ffprobe on PATH). Uploads ask the panel first (GET
+stereo Opus (it needs ffmpeg and ffprobe on PATH). (0.76.0-rc7) A cast
+goes to every panel directly: the --host panel stamps each frame's and
+bundle's due (the fleet's clock) and sends nothing on, and whmcast sends
+every other panel its copy with that due - the panel's own fan-out was the
+cast's pace (~6 ms a datagram on the bench). A fleet with a panel before
+rc7 is sent to the old way (the --host panel relays); --relay asks for it.
+Uploads ask the panel first (GET
 /upload), so a refusal never costs the transfer. Exit 0 ok, 1 the panel
 refused or the link failed, 2 bad arguments or a missing dependency.
 """
 import argparse
+import collections
 import http.client
 import io
 import http.server
@@ -128,6 +135,197 @@ class Panel:
         return 0, "unreachable"
 
 
+# ---- (0.76.0-rc7) THE DIRECT LANE. The owner: "Can we do the fan-out
+# ourselves and send each frame data directly to each panel rather than
+# relaying it through the anchor?" - "it makes no sense to relay the frame
+# content". The ingest (--host) stays the fleet's clock: with &direct=1 it
+# stamps the frame's (or bundle's) due, takes its own copy and sends nothing
+# on, and says the due as a TSF ("tsf <us>") and the frame's seq. whmcast
+# sends every other panel the same bytes with &due=&via=&seq= - each on
+# connections of its own, so a slow panel slows only itself; a panel that
+# falls behind gets the newest (a frame past its due is no use to it).
+# The panels and their addresses: the ingest's GET /stream/peers (its fresh
+# peers); each answers the same (rc7) or 404 (older: then whmcast relays).
+# A panel that cannot take them after all (it refuses the request, or does
+# not hear the ingest now) sends the cast back to the relay: the ingest
+# sends every frame on again, to every panel, from the next one.
+DIRECT_FRAME = re.compile(r"\bseq (\d+), due [+-]*\d+ ms, tsf (\d+),")
+DIRECT_SOUND = re.compile(r"\btsf (\d+), direct\b")
+VIA_OK = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+FRAMES_BEHIND = 2                 # a panel's frames waiting: then the oldest go
+SOUND_BEHIND = 8                  # ...its bundles (1.3 s of sound at 160 ms)
+
+
+class Member:
+    """(rc7) one panel whmcast sends to itself: frames and sound, each on a
+    connection and a thread of its own"""
+
+    def __init__(self, name, addr, tok, fleet=None):
+        self.name, self.addr, self.tok, self.fleet = name, addr, tok, fleet
+        self.cv = threading.Condition()
+        self.q = {"frame": collections.deque(), "sound": collections.deque()}
+        self.n = {k: {"ok": 0, "late": 0, "bad": 0, "drop": 0} for k in self.q}
+        self.last, self.dead, self.stop_ = "", "", False
+        self.busy = 0                           # requests on the wire now
+        self.th = [threading.Thread(target=self.run, args=(k,), daemon=True) for k in self.q]
+        for t in self.th:
+            t.start()
+
+    def put(self, kind, path, body):
+        with self.cv:
+            if self.dead:
+                return
+            q = self.q[kind]
+            while len(q) >= (FRAMES_BEHIND if kind == "frame" else SOUND_BEHIND):
+                q.popleft()
+                self.n[kind]["drop"] += 1
+            q.append((path, body))
+            self.cv.notify_all()
+
+    def run(self, kind):
+        p = Panel(self.addr)
+        while True:
+            with self.cv:
+                while not self.q[kind] and not self.stop_:
+                    self.cv.wait()
+                if self.stop_ and not self.q[kind]:
+                    return
+                path, body = self.q[kind].popleft()
+                self.busy += 1
+            st, txt = p.req("POST", path, body=body, headers=auth(self.tok))
+            back = ""
+            with self.cv:
+                self.busy -= 1
+                self.cv.notify_all()
+                if st == 200:
+                    self.n[kind]["ok"] += 1
+                    continue
+                self.last = "HTTP %s %s" % (st or "-", txt)
+                if st == 503 and txt.startswith("late"):
+                    self.n[kind]["late"] += 1
+                else:
+                    self.n[kind]["bad"] += 1
+                if (st in (400, 401, 404, 413) or
+                        (st == 409 and txt.startswith("via names no panel"))) and not self.dead:
+                    self.dead = back = "%s refused it: %s" % (self.name, self.last)
+                    for k in self.q:
+                        self.q[k].clear()
+            if back and self.fleet:              # outside the lock: it takes the others'
+                self.fleet.fail(back)
+
+    def close(self, wait=2.0):
+        end = time.monotonic() + wait
+        with self.cv:
+            while (any(self.q.values()) or self.busy) and time.monotonic() < end:
+                self.cv.wait(0.05)
+            self.stop_ = True
+            self.cv.notify_all()
+
+    def summary(self):
+        f, s = self.n["frame"], self.n["sound"]
+        out = "%s %d frames" % (self.name, f["ok"])
+        for k, what in (("late", "late"), ("drop", "dropped behind"), ("bad", "refused")):
+            if f[k]:
+                out += ", %d %s" % (f[k], what)
+        if s["ok"] or s["late"] or s["bad"] or s["drop"]:
+            out += " and %d bundles%s" % (s["ok"], "".join(
+                ", %d %s" % (s[k], w) for k, w in (("late", "late"), ("drop", "dropped behind"),
+                                                    ("bad", "refused")) if s[k]))
+        return out
+
+
+class Fleet:
+    """(rc7) who whmcast sends a cast to: the ingest (the clock) and, on the
+    direct lane, every other panel itself"""
+
+    def __init__(self, host, tok, want=True):
+        self.host, self.tok, self.me, self.members = host, tok, "", []
+        self.direct, self.why, self.fell = False, "", ""
+        self.lk = threading.Lock()
+        if want:
+            self.probe()
+        else:
+            self.why = "--relay: %s sends the frames on" % host
+
+    def probe(self):
+        st, txt = Panel(self.host, timeout=5).req("GET", "/stream/peers", headers=auth(self.tok))
+        if st == 404:
+            self.why = "%s is before 0.76.0-rc7: it sends the frames on itself" % self.host
+            return
+        if st != 200:
+            self.why = "%s's GET /stream/peers: HTTP %s %s" % (self.host, st or "-", txt[:80])
+            return
+        peers = []
+        for line in txt.splitlines():
+            f = line.split()
+            if len(f) >= 2 and f[0] == "me":
+                self.me = f[1]
+            elif len(f) >= 3 and f[0] == "peer":
+                peers.append((f[1], f[2]))
+        if not VIA_OK.match(self.me):
+            self.why = "the ingest's name %r cannot be carried on the lane" % self.me
+            return
+        if not peers:
+            self.why = "%s knows no other panel to send to" % self.host
+            return
+        for name, addr in peers:
+            st, txt = Panel(addr, timeout=3).req("GET", "/stream/peers", headers=auth(self.tok))
+            if st != 200:
+                self.why = ("%s (%s) %s - %s sends the frames on" % (
+                    name, addr, "is before 0.76.0-rc7 (flash it)" if st == 404 else
+                    "answered HTTP %s %s" % (st or "-", txt[:60]), self.host))
+                return
+        self.members = [Member(n, a, self.tok, self) for n, a in peers]
+        self.direct = True
+
+    def say(self):
+        if self.direct:
+            return "direct: %s stamps, whmcast sends to %s" % (
+                self.me, ", ".join([self.me] + [m.name for m in self.members]))
+        return "relayed (%s)" % self.why
+
+    def path(self, path):
+        return path + "&direct=1" if self.direct else path
+
+    def fail(self, why):
+        """a panel cannot take direct frames: the ingest sends them on again,
+        to every panel, from the next one"""
+        with self.lk:
+            if not self.direct:
+                return
+            self.direct, self.why, self.fell = False, why, why
+        print("whmcast: %s - from here %s sends the frames on (relayed)" % (why, self.host))
+        for mb in self.members:
+            with mb.cv:
+                for k in mb.q:
+                    mb.q[k].clear()
+                mb.cv.notify_all()
+
+    def frame(self, path, body, reply):
+        m = DIRECT_FRAME.search(reply) if self.direct else None
+        if m:
+            q = "%s&due=%s&via=%s&seq=%s" % (path, m.group(2), self.me, m.group(1))
+            for mb in self.members:
+                mb.put("frame", q, body)
+
+    def sound(self, path, body, reply):
+        m = DIRECT_SOUND.search(reply) if self.direct else None
+        if m:
+            q = "%s&due=%s&via=%s" % (path, m.group(1), self.me)
+            for mb in self.members:
+                mb.put("sound", q, body)
+
+    def close(self, wait=2.0):
+        for mb in self.members:
+            mb.close(wait)
+
+    def summary(self):
+        if not self.members:
+            return ""
+        return "; direct to " + ", ".join(mb.summary() for mb in self.members) + (
+            "; then relayed (%s)" % self.fell if self.fell else "")
+
+
 JPEG_SLACK = 2048                 # whm_media.h WHM_LIVE_JPEG_SLACK
 LATE = re.compile(r"last fan-out: [^,]*, (\d+) ms, due ([+-]\d+) ms")
 
@@ -193,9 +391,10 @@ class Sound(threading.Thread):
     WHM_LIVE_FRAG_PAY), at most 10: every datagram costs the ingest's
     fan-out the same whatever its size."""
 
-    def __init__(self, host, tok, path, kbps, t0):
+    def __init__(self, host, tok, path, kbps, t0, fleet=None):
         super().__init__(daemon=True)
         self.p, self.tok, self.t0 = Panel(host), tok, t0
+        self.fleet = fleet                      # (rc7) the direct lane
         self.src = ogg_opus(path, kbps)
         self.sid = int.from_bytes(os.urandom(4), "little")
         self.stop_ = threading.Event()
@@ -233,11 +432,15 @@ class Sound(threading.Thread):
             if wait > 0 and self.stop_.wait(wait):
                 return
             body = b"".join(bytes([len(x) & 255, len(x) >> 8]) + x for x in pk)
-            st, txt = self.p.req("POST", "/stream/audio?sid=%d&s=%d&pts=%d&n=%d&skip=%d" % (
-                self.sid, j * 960, j * 20000, len(pk), self.skip), body=body, headers=auth(self.tok))
+            path = "/stream/audio?sid=%d&s=%d&pts=%d&n=%d&skip=%d" % (
+                self.sid, j * 960, j * 20000, len(pk), self.skip)
+            st, txt = self.p.req("POST", self.fleet.path(path) if self.fleet else path,
+                                 body=body, headers=auth(self.tok))
             self.sent += 1
             if st == 200:
                 self.ok += 1
+                if self.fleet:
+                    self.fleet.sound(path, body, txt)
             else:
                 self.bad += 1
                 self.late += "late" in txt
@@ -256,15 +459,17 @@ class Sound(threading.Thread):
             self.sent, self.ok, self.bad, self.late, " - " + self.last if self.last else "")
 
 
-def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None):
+def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None, direct=True):
     tok = tokens.get(host)
     if not tok:
         return 1
     p = Panel(host)
+    fleet = Fleet(host, tok, direct)            # (rc7) every panel, directly
+    print("whmcast: the cast goes %s" % fleet.say())
     t0 = time.monotonic()
     snd = None
     if sound:                                  # (path, kbps): the file's sound
-        snd = Sound(host, tok, sound[0], sound[1], t0)
+        snd = Sound(host, tok, sound[0], sound[1], t0, fleet)
         snd.start()
     k = sent = ok = skipped = streak = 0
     last = ""
@@ -288,8 +493,8 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None):
                 body = None
         if body is None:
             body = rle(raw, w, h)
-        st, txt = p.req("POST", "/stream/frame?w=%d&h=%d&pts=%d&e=%s" % (w, h, int(k * 1000 / fps), e),
-                        body=body, headers=auth(tok))
+        path = "/stream/frame?w=%d&h=%d&pts=%d&e=%s" % (w, h, int(k * 1000 / fps), e)
+        st, txt = p.req("POST", fleet.path(path), body=body, headers=auth(tok))
         sent += 1
         k += 1
         if st == 200:
@@ -297,8 +502,10 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None):
             streak = 0
             last = txt
             nbytes += len(body)
+            fleet.frame(path, body, txt)        # (rc7) the others, directly
             if ok % max(1, int(fps * 5)) == 1:
-                print("whmcast: %d frames, %.1f KB a frame, %s" % (ok, nbytes / ok / 1024, txt))
+                print("whmcast: %d frames, %.1f KB a frame, %s%s" % (ok, nbytes / ok / 1024, txt,
+                                                                    fleet.summary()))
             m = LATE.search(txt)
             if m and int(m.group(2)) < 0 and time.monotonic() - late_said > 5:
                 late_said = time.monotonic()
@@ -313,6 +520,7 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None):
                 print("         " + TOKEN_HELP)
             if snd:
                 snd.stop_.set()
+            fleet.close()
             return 1
         streak += 1
         print("whmcast: frame %d not taken (%s) - %s" % (k - 1, "HTTP %d" % st if st else "no reply", txt))
@@ -320,13 +528,15 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None):
             print("whmcast: giving up - 10 frames in a row failed")
             if snd:
                 snd.stop_.set()
+            fleet.close()
             return 1
     if snd:
         snd.stop_.set()
         snd.join(2)
-    print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s%s%s" %
+    fleet.close()
+    print("whmcast: done - %d sent, %d accepted, %d skipped (late)%s%s%s%s" %
           (sent, ok, skipped, ", %.1f KB a frame" % (nbytes / ok / 1024) if ok else "",
-           "; last: " + last if last else "", snd.summary() if snd else ""))
+           "; last: " + last if last else "", snd.summary() if snd else "", fleet.summary()))
     return 0 if ok else 1
 
 
@@ -532,7 +742,7 @@ class Media:
         return cmd + ["-f", "matroska", "pipe:1"]
 
 
-def serve(host, port, tokens):
+def serve(host, port, tokens, direct=True):
     tok = tokens.get(host)
     if not tok:
         return 1
@@ -542,6 +752,27 @@ def serve(host, port, tokens):
         print("whmcast: %s gave no /live page (%s %s)" % (host, st or "", page))
         return 1
     lock = threading.Lock()
+    # (rc7) the page's frames and its sound to the ingest each on a
+    # connection of its own (a bundle no longer waits behind a frame's
+    # upload), and on the direct lane to every other panel from here
+    ps, slock = Panel(host), threading.Lock()
+    fleet, flock = [None, 0.0], threading.Lock()
+
+    def the_fleet(hd):
+        """the fleet as it is now: asked again at a cast's start (nothing
+        from the page for 10 s) - a panel may have come, gone or moved"""
+        with flock:
+            now = time.monotonic()
+            if fleet[0] is None or now - fleet[1] > 10:
+                if fleet[0]:
+                    fleet[0].close(0.0)
+                    if fleet[0].summary():       # what the cast before took
+                        print("whmcast: the page's last cast%s" % fleet[0].summary())
+                t = hd.get("Authorization", "")[7:].strip() or tok
+                fleet[0] = Fleet(host, t, direct)
+                print("whmcast: the page's cast goes %s" % fleet[0].say())
+            fleet[1] = now
+            return fleet[0]
     media = Media(port)               # (rc5) sound the browser cannot decode
     mine = ("localhost:%d" % port, "127.0.0.1:%d" % port)
 
@@ -726,14 +957,19 @@ def serve(host, port, tokens):
             hd = auth(tok)                   # the page's own token wins
             if self.headers.get("Authorization"):
                 hd = {"Authorization": self.headers["Authorization"]}
-            with lock:                       # one panel connection, in order
-                code, txt = p.req("POST", self.path, body=body, headers=hd)
+            fl = the_fleet(hd)               # (rc7) the direct lane
+            snd = u.path == "/stream/audio"
+            with (slock if snd else lock):   # a connection each, in order
+                code, txt = (ps if snd else p).req("POST", fl.path(self.path), body=body, headers=hd)
+            if code == 200:
+                (fl.sound if snd else fl.frame)(self.path, body, txt)
             self.reply(code or 502, "text/plain", txt if code else "panel unreachable: " + txt)
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
     srv.daemon_threads = True
     print("whmcast: serving %s's cast page - open http://localhost:%d/live" % (host, port))
-    print("         (frames and sound go to http://%s/stream/ with the token; Ctrl-C ends)" % host)
+    print("         (frames and sound go to http://%s/stream/ with the token - (rc7) and to every other "
+          "panel directly; Ctrl-C ends)" % host)
     print("         (rc5) a file's sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD) is " +
           ("converted here by ffmpeg" if media.ffmpeg else "NOT converted: no ffmpeg/ffprobe on PATH"))
     try:
@@ -741,6 +977,10 @@ def serve(host, port, tokens):
     except KeyboardInterrupt:
         pass
     media.close_all()
+    if fleet[0]:
+        fleet[0].close()
+        if fleet[0].summary():
+            print("whmcast: the page's casts%s" % fleet[0].summary())
     return 0
 
 
@@ -806,6 +1046,9 @@ def main():
                          "with libopus and a 0.76.0-rc4+ fleet)")
     ap.add_argument("--sound-kbps", type=int, choices=(128, 160), default=128,
                     help="the sound's Opus bitrate (default 128)")
+    ap.add_argument("--relay", action="store_true",
+                    help="(rc7) send only to --host and let it send the frames on (before rc7's "
+                         "way); by default every panel is sent to directly")
     a = ap.parse_args()
     if not 1 <= a.quality <= 100:
         ap.error("--quality must be 1..100")
@@ -819,9 +1062,9 @@ def main():
                 ap.error("no such file: %s" % f)
         sys.exit(upload(hosts, a.upload, tokens))
     if len(hosts) != 1:
-        ap.error("cast and serve take one --host (the ingest panel fans out)")
+        ap.error("cast and serve take one --host (the ingest: the fleet's clock)")
     if a.serve:
-        sys.exit(serve(hosts[0], a.serve, tokens))
+        sys.exit(serve(hosts[0], a.serve, tokens, not a.relay))
     w, h = parse_size(a.size)
     fps = a.fps
     if not 0 < fps:
@@ -846,8 +1089,9 @@ def main():
                 print("whmcast: this ffmpeg has no libopus - casting without the sound "
                       "(a full ffmpeg build has it)")
         sys.exit(cast(hosts[0], frames_raw(a.file, w, h, fps), w, h, fps, tokens, a.codec,
-                      a.quality, snd))
-    sys.exit(cast(hosts[0], screen_frames(w, h), w, h, fps, tokens, a.codec, a.quality))
+                      a.quality, snd, not a.relay))
+    sys.exit(cast(hosts[0], screen_frames(w, h), w, h, fps, tokens, a.codec, a.quality,
+                  None, not a.relay))
 
 
 if __name__ == "__main__":

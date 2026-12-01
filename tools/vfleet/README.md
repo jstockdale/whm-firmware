@@ -15,6 +15,8 @@ the HUB75 glass, the SD card, the sensors, the speaker).
     sudo python3 tools/vfleet/vfleet.py bench     # the bench run against it (A-D), coverage
     sudo python3 tools/vfleet/vfleet.py reboot    # (rc13) the anchor reboots alone, its link
                                                   # down 0-12 s after: the fleet WHOLE after?
+    sudo python3 tools/vfleet/vfleet.py cast      # (0.76.0-rc7) whmcast casts a clip with its
+                                                  # sound, direct then relayed: what each panel took
     python3 tools/vfleet/vfleet.py cover          # the coverage of the runs so far
     python3 tools/vfleet/vfleet.py reset          # forget the panels
 

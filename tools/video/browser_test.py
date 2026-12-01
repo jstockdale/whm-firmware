@@ -685,6 +685,67 @@ try:
         finally:
             srv2.terminate()
             srv2.wait()
+        # ---- 5: (0.76.0-rc7) THE DIRECT LANE via --serve: the page's frames
+        # and sound go to One (the ingest, &direct=1) and from whmcast to Two
+        # and Three themselves, due at One's tsf, via One, One's seq
+        one = FakePanel(page, name="One")
+        two, three = FakePanel(page, name="Two"), FakePanel(page, name="Three")
+        one.peers = [("Two", "127.0.0.1:%d" % two.port), ("Three", "127.0.0.1:%d" % three.port)]
+        for f in (two, three):
+            f.token = one.token
+        port3 = free_port()
+        srv3 = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
+                                 "127.0.0.1:%d" % one.port, "--serve", str(port3), "--token", one.token],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        so3 = ""
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port3), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            pg3 = b.new_page()
+            errs3 = []
+            pg3.on("pageerror", lambda e: errs3.append(str(e)))
+            pg3.goto("http://localhost:%d/live" % port3)
+            pg3.set_input_files("#bf", clipa)
+            pg3.wait_for_selector("#go:enabled", timeout=5000)
+            time.sleep(0.5)
+            pg3.click("#go")
+            time.sleep(4.0)
+            pg3.click("#go")
+            time.sleep(1.5)                 # the members' queues drain
+            pg3.close()
+        finally:
+            srv3.terminate()
+            try:
+                so3 = srv3.communicate(timeout=10)[0]
+            except subprocess.TimeoutExpired:
+                srv3.kill()
+        oq = [q for k, q in one.queries if k == "frame"]
+        os3 = [q for k, q in one.queries if k == "sound"]
+        good = len(oq) >= 20 and len(os3) >= 5 and all(q.get("direct") == "1" for q in oq + os3)
+        why = "One: %d frames, %d bundles" % (len(oq), len(os3))
+        for f in (two, three):
+            fq = [q for k, q in f.queries if k == "frame"]
+            fs = [q for k, q in f.queries if k == "sound"]
+            seqs = {str(i + 1): q for i, q in enumerate(oq)}
+            fr_ok = len(fq) >= len(oq) - 2 and all(
+                q.get("via") == "One" and q.get("seq") in seqs and
+                q.get("due") == str(10 ** 12 + 1000 * int(seqs[q.get("seq")].get("pts"))) and
+                q.get("pts") == seqs[q.get("seq")].get("pts") and "direct" not in q for q in fq)
+            sn_ok = len(fs) >= len(os3) - 1 and all(
+                q.get("via") == "One" and "direct" not in q and
+                any(a.get("s") == q.get("s") and q.get("due") == str(10 ** 12 + int(a.get("pts")))
+                    for a in os3) for q in fs)
+            good &= fr_ok and sn_ok and f.stats()["ok"] == f.stats()["frames"]
+            why += "; %s: %d frames, %d bundles" % (f.name, len(fq), len(fs))
+        check(good and not errs3 and "Traceback" not in so3,
+              "(rc7) the page via --serve on a fleet that takes direct frames: One stamps (direct=1), "
+              "whmcast sends Two and Three each frame and bundle itself, due at One's tsf, via One (%s)" % why)
+        for f in (one, two, three):
+            f.close()
         b.close()
 except SystemExit:
     pass
