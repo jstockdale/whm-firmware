@@ -781,7 +781,7 @@ come:
   it moves nothing – not the quality, not the way there (the frames that
   sat it out arrive with little left: measured from them the way there
   *is* the stall), not what the panel's lines say of those frames. Three
-  stalls in eight frames are the link's own way, and count as a slow
+  stalls begun within 3 s are the link's own way, and count as a slow
   link's waits. rc11 as first written measured the way there off the
   frames behind a stall and held it against an empty socket: after a 1.2 s
   stall the stream had ridden out (every frame behind it in time), it

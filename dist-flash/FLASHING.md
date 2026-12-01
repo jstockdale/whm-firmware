@@ -108,6 +108,24 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc10 (0.76.0-rc11): the stream. A cast is one long upload a
+panel (`POST /stream/push`) with no reply a frame waits for - rc10's stall
+was a reply the air lost, sent again only when the panel's TCP timer fired
+1.0-1.5 s later, with `whmcast.py` waiting for each. `whmcast.py` streams
+when every panel is on rc11 and says so; to a fleet with an older panel it
+sends a request a frame, as rc10 (`--transport request` asks for that).
+The panels go back to their pattern together when a cast ends; a live
+frame is decoded ahead of its line. New on the panels: `wifi air` (this
+panel's transmissions sent and failed at the radio), `wifi ampdu tx|rx
+on|off` (for a test; from the next boot), `wifi stats`; the `air:` and
+`lines:` lines of `media status`; `ble` says OFF first when Bluetooth was
+never started. The panel's TCP timer is 100 ms and its first resend after
+0.2-0.4 s (1.0-1.5); its Wi-Fi buffers are by Espressif's rule again (two
+more static receive buffers - about 3 KB of internal RAM, to be seen in
+`status brief`'s heap - the rest in PSRAM). Flash every
+panel; take rc11's whmcast and whm_watch from the source tarball. No
+setting changes, no new key.
+
 From 0.76.0-rc9 (0.76.0-rc10): the cushion and the holds. `whmcast.py`
 sends a file's frames as far ahead as the panels' ring holds - 1300 ms
 at 10-20 fps, 1000 at 30 - and the sound 1300 ms ahead; the page through

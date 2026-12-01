@@ -483,8 +483,7 @@ class Member:
         self.s_left_least, self.s_late_seen = None, 0
         self.drain_max = 0.0              # (rc11) ms: the most the connection held ahead of a record
         self.s_ack = [None, 0, 0.0]       # the socket, its bytes acknowledged, when that last moved
-        self.s_idle_ms = 0.0              # the longest it stood still with bytes out (this record)
-        self.heldq = collections.deque(maxlen=8)   # the last frames: held by a stall?
+        self.stalls = collections.deque(maxlen=8)  # when each stall began (s_poll)
         self.lag_avg = 0.0
         # (rc11) THE WAY THERE: how long a frame takes from its last byte here to
         # the panel's taking it - the lead it was written with less the due left
@@ -910,8 +909,22 @@ class Member:
         now, a = time.monotonic(), self.s_ack
         if a[0] is not sk or ti["acked"] != a[1] or not (ti["unacked"] or ti["notsent"]):
             a[0], a[1], a[2] = sk, ti["acked"], now
-        else:
-            self.s_idle_ms = max(self.s_idle_ms, (now - a[2]) * 1000.0)
+        elif (now - a[2]) * 1000.0 > self.HOLD_MS:
+            # A STALL - one, however many records meet it (a[2], when the
+            # acknowledgements stopped, names it), and the connection's, not
+            # a frame's: the record standing at the socket through it may
+            # be a sound bundle, and the frames behind it are written in a
+            # burst once it is over, their own waits acknowledged at once
+            # (the first full gate run: such a stall was never counted, and
+            # the frames' long waits took the quality down twice). While it
+            # lasts, the frames coded so far are its own (hold_seq) - unless
+            # it is the third to begin within 3 s: then that is how this
+            # link goes, and smaller frames are what gets through it
+            if not self.stalls or self.stalls[-1] != a[2]:
+                self.stalls.append(a[2])
+                self.holds += 1
+            if sum(1 for t in self.stalls if t > now - 3.0) < 3 and self.fleet:
+                self.hold_seq = max(self.hold_seq, self.fleet.seq)
         return ti
 
     @staticmethod
@@ -985,7 +998,7 @@ class Member:
         self.s_bytes += len(rec)
         return "sent"
 
-    def adapt_stream(self, lag_ms, dropped=False, seq=None, fb=None, idle_ms=0.0):
+    def adapt_stream(self, lag_ms, dropped=False, seq=None, fb=None):
         """(rc11) the adaptive quality for a stream. There is no reply to
         time: the signal is how long a frame waited to go - from put() to
         its last byte in the socket, which takes no record while more than
@@ -996,27 +1009,19 @@ class Member:
         and stays there (its average too), or the panel took a frame with
         under 40% of the lead left, or found one late; up 3 after a second
         of frames that went at once. One step a frame coded after the last
-        step, as ever; a wait in which nothing was acknowledged for HOLD_MS
-        (s_poll) is a stall, not a slow link: counted, and it - and the
-        frames coded before it ended - move nothing. Stalls on three of
-        eight frames are the link's own way: from the third they count as
-        a slow link's waits."""
+        step, as ever; nothing acknowledged for HOLD_MS while bytes are out
+        (s_poll) is a stall, not a slow link: counted, and the frames coded
+        before it ended move nothing. Three stalls begun within 3 s are the
+        link's own way: from the third they count as a slow link's waits."""
         fl = self.fleet
         if not (ADAPT and fl and fl.adapt_on):
             return
         iv = 1000.0 / max(1.0, fl.fps)
         lead = fl.lead_ms
-        held = idle_ms > self.HOLD_MS     # nothing acknowledged that long: a stall -
-        often = sum(self.heldq) >= 2      # unless it is the third in eight frames:
-        self.heldq.append(held)           # then that is how this link goes, and
-        if held and not often:            # smaller frames are what gets through it
-            self.holds += 1
-            self.hold_seq = fl.seq
+        if seq is not None and seq <= self.hold_seq:      # a stall's own (s_poll)
             return
         if lag_ms is not None:
             self.lag_avg = 0.8 * self.lag_avg + 0.2 * lag_ms
-        if seq is not None and seq <= self.hold_seq:
-            return
         slow = lag_ms is not None and lag_ms > 0.9 * iv and self.lag_avg > 0.9 * iv
         short = fb is not None and ((fb[0] is not None and fb[0] < 0.4 * lead) or fb[1] > 0)
         if dropped or slow or short:
@@ -1041,7 +1046,6 @@ class Member:
                 kind, rec, deadline, meta, t_put = self.sq.popleft()
                 fb, self.s_fb = self.s_fb, None
                 self.busy += 1
-            self.s_idle_ms = 0.0
             if self.sock is not None:
                 self.s_poll(self.sock)
             seq = (meta or {}).get("seq")
@@ -1094,7 +1098,7 @@ class Member:
                 self.cv.notify_all()
             if kind == "frame":
                 self.adapt_stream(ms if st == "sent" else None, dropped=st != "sent", seq=seq,
-                                  fb=fb, idle_ms=self.s_idle_ms)
+                                  fb=fb)
             elif fb is not None:
                 with self.cv:
                     if self.s_fb is None:
