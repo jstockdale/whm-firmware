@@ -166,6 +166,23 @@ the walker; OTA, SSH, reboots).
   a protocol change of its own; the panels' Wi-Fi RX buffers (4 static,
   reduced for RAM in September; 8 by default) if the probe shows uploads
   held by the receive side.
+  0.76.0-rc12: the owner's probes on rc11 (2026-12-01) answered the
+  first part - the lossy leg was this computer's own 2.4 GHz link (59% of
+  its frames sent again; on 5 GHz 0 lost of ~52,000) - and left moments of
+  0.3-2.5 s in which the gateway holds every panel's downlink at once
+  (panels alive, releases on the beacon beat). Suspect: 40 MHz on 2.4 GHz
+  (the gateway's setting; an ESP32-S3 station takes it). rc12: the panels
+  ask for 20 MHz themselves and say the width in use; the gateway set to
+  20 MHz by the owner. Open until his next probe: whether the holds go.
+  If they stay: a second 2.4 GHz device pinged beside the panels
+  (whm_blackout_check.sh), `wifi ampdu rx off` (the driver's reorder
+  wait, 300-400 ms after one missing frame of an aggregate), channel 1 or
+  6, then the audit's instruments inside the panel (a ping-by-ping
+  timeline, the beacons heard, the Wi-Fi task's heartbeat). Also rc12:
+  the page's volume is the cast's; the panels' speaker level from the
+  page; the page says when a panel takes no frames. Noted, not done: the
+  TSF read is a round trip through the Wi-Fi task (the audit, S1); the
+  event task sleeps 1 s on a disconnect (S4).
   Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-16).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's

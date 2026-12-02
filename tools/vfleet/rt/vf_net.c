@@ -525,6 +525,20 @@ esp_err_t esp_wifi_statis_dump(uint32_t modules)
     return ESP_OK;
 }
 
+static wifi_bandwidth_t s_vf_bw = WIFI_BW_HT40;   /* the driver's own default */
+esp_err_t esp_wifi_set_bandwidth(wifi_interface_t ifx, wifi_bandwidth_t bw)
+{
+    (void)ifx;
+    if (bw != WIFI_BW_HT20 && bw != WIFI_BW_HT40) return ESP_ERR_INVALID_ARG;
+    s_vf_bw = bw;
+    return ESP_OK;
+}
+esp_err_t esp_wifi_get_channel(uint8_t *primary, wifi_second_chan_t *second)
+{
+    if (primary) *primary = 1;
+    if (second) *second = s_vf_bw == WIFI_BW_HT40 ? WIFI_SECOND_CHAN_ABOVE : WIFI_SECOND_CHAN_NONE;
+    return ESP_OK;
+}
 esp_err_t esp_wifi_set_ps(wifi_ps_type_t type)
 {
     s_ps = type;

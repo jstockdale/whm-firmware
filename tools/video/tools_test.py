@@ -385,6 +385,24 @@ try:
     check(bad == [403] * 5, "(rc5) /media/* only for its own page: a foreign Origin or a rebound Host -> %s" % bad)
     st, _, _ = hreq("GET", "/media/probe?id=" + "0" * 32)
     check(st == 404, "(rc5) an id it never lent: 404")
+    # (0.76.0-rc12) the panels' own speaker level through --serve: the
+    # page's GET and POST /stream/volume go to the panel with whmcast's
+    # token - from its own page only, and only v, a number 0..100
+    n_set = len(fp.vol_sets)
+    v0 = hreq("GET", "/stream/volume", None, {"Origin": "http://localhost:%d" % port})
+    v1 = hreq("POST", "/stream/volume?v=42", b"", {"Origin": "http://localhost:%d" % port})
+    v2 = hreq("GET", "/stream/volume")
+    ref = [hreq(m, pth, b"" if m == "POST" else None, hd)[0] for m, pth, hd in (
+        ("POST", "/stream/volume?v=10", {"Origin": "http://evil.example"}),
+        ("GET", "/stream/volume", {"Host": "evil.example:%d" % port}),
+        ("POST", "/stream/volume?v=101", None), ("POST", "/stream/volume?v=-1", None),
+        ("POST", "/stream/volume?v=4x", None), ("POST", "/stream/volume", None))]
+    check(v0[0] == 200 and v0[1] == b"vol 70" and v1[0] == 200 and v1[1] == b"vol 42 fleet" and
+          v2[1] == b"vol 42" and fp.vol == 42 and fp.vol_sets[n_set:] == [("42", True)] and
+          ref == [403, 403, 400, 400, 400, 400],
+          "(rc12) --serve passes the page's /stream/volume to the panel with the token (70 read, 42 "
+          "set and read back; the panel saw one set, its token good); a foreign Origin or a rebound "
+          "Host is refused, and so is anything but v=0..100 - nothing of those reached the panel (%s)" % ref)
     srv.terminate()
     so_ = srv.communicate(timeout=10)[0]
     check("Traceback" not in so_, "(rc5) --serve: no traceback (%r)" % so_[-120:])
@@ -913,6 +931,68 @@ try:
           "(rc11) a record is its 32-byte header and its payload: a frame's (seq, pts, w, h, its "
           "strip's column - 0xFFFF the whole frame - JPEG or RLE), a sound's (sid, skip, packets, "
           "the first sample), the end's (when)")
+    # (0.76.0-rc12) --volume: the file's sound scaled before it is encoded,
+    # by the page slider's law (its square) - whmcast's own ffmpeg arguments,
+    # and what they do to the clip's tone on this ffmpeg
+    import array
+    import math
+    cmds, real_popen = [], subprocess.Popen
+
+    def spy(cmd, *a, **k):
+        cmds.append(list(cmd))
+        return real_popen(cmd, *a, **k)
+
+    def level(extra):
+        pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", clipa, "-vn"] + extra +
+                             ["-f", "s16le", "-ac", "2", "-ar", "48000", "-"], capture_output=True).stdout
+        x = array.array("h")
+        x.frombytes(pcm[:len(pcm) // 2 * 2])
+        return math.sqrt(sum(v * v for v in x) / max(1, len(x)))
+    wc.subprocess.Popen = spy
+    try:
+        npk = []
+        for v in (100, 50):
+            wc.VOLUME = v
+            npk.append(sum(1 for _ in wc.ogg_opus(clipa, 128)) - 1)
+    finally:
+        wc.subprocess.Popen, wc.VOLUME = real_popen, 100
+    af = [c[c.index("-af") + 1] if "-af" in c else None for c in cmds]
+    l100, l50 = level([]), level(["-af", af[1]] if len(af) == 2 and af[1] else [])
+    rc, out = run("whmcast.py", "--host", oh, "--file", clipa, "--token", TOK, "--volume", "101")
+    check(af == [None, "volume=0.2500"] and min(npk) >= 140 and npk[0] == npk[1] and
+          abs(l50 - 0.25 * l100) < 0.02 * l100 and rc != 0 and "--volume is 0..100" in out and
+          wc.volume_gain(0) == 0 and wc.volume_gain(100) == 1,
+          "(rc12) --volume 50: ffmpeg scales the file's sound to a quarter before Opus (the slider's "
+          "square: %s; the tone's level %.0f of %.0f, %d packets as at 100 where nothing is added); "
+          "101 is refused" % (af, l50, l100, npk[1] if len(npk) > 1 else -1))
+    # (rc12) QUIET: a panel that takes no frame while frames go to it - by
+    # its own word (a stream's counts, a request's 200), counted from the
+    # cast's first frame, nothing with no cast on, never by the sound
+    mq = wc.Member("Q", "127.0.0.1:9", TOK)
+    mq.dead = "the test"                    # put() counts and queues nothing
+    q0 = mq.quiet()
+    mq.put("sound", "/stream/audio?x", b"", 0.0)
+    q1 = mq.quiet()
+    mq.put("frame", "/stream/frame?x", b"", 0.0)
+    q2 = mq.quiet()
+    mq.took_t -= 4.2                        # 4.2 s on: frames still going, none taken
+    mq.put("frame", "/stream/frame?x", b"", 0.0)
+    q3, say3 = mq.quiet(), wc.quiet_say(mq)
+    with mq.cv:
+        mq.s_cur = {"kind": "s", "f_ok": 1}
+        mq.s_counts()                       # its stream says it took one
+    q4, say4 = mq.quiet(), wc.quiet_say(mq)
+    mq.took_t -= 9.0
+    mq.fed_t -= 2.5                         # and the cast over for 2.5 s
+    q5 = mq.quiet()
+    mq.put("frame", "/stream/frame?x", b"", 0.0)    # the next cast: from its first frame
+    q6 = mq.quiet()
+    check(q0 == 0 and q1 == 0 and q2 < 0.1 and 4.2 <= q3 < 4.4 and say3 == " - NO FRAME TAKEN for 4 s"
+          and q4 < 0.1 and say4 == "" and q5 == 0 and q6 < 0.1 and wc.QUIET_S == 3.0,
+          "(rc12) a quiet panel: nothing before a cast or for the sound alone; 4.2 s of frames and "
+          "none taken is said (%r); its stream's count moving ends it; a cast over is no quiet, and "
+          "the next counts from its first frame (%.1f %.1f %.1f %.1f %.1f %.1f %.1f)" % (
+              say3, q0, q1, q2, q3, q4, q5, q6))
     reset_push(False)
     for f in (one, two, three):
         f.clock, f.strip = False, None

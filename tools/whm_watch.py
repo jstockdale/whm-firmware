@@ -84,7 +84,11 @@ PAT = {
               r"(?: \((\d+) of those came in the last \d+ ms before it\); (\d+) a line late)?",
               (int,) * 4),
     "air": (r"air: tx (\d+) sent, (\d+) failed[^;]*; ampdu tx (\w+) rx (\w+)[^;]*; "
-            r"bluetooth ([\w, ]+);", (int, int, str, str, str)),
+            r"bluetooth ([\w, ]+);"
+            # (rc12) the channel's width in use, the channel, and what the
+            # access point did since boot (a panel before rc12 says none)
+            r"(?: rssi -?\d+; (\d+) MHz \(ch (\d+)\)[^,]*, (\d+) channel changes, "
+            r"(\d+) beacon timeouts)?", (int, int, str, str, str, int, int, int, int)),
     "push": (r"push: (\w+) from \S+, streams (\d+), records (\d+) \((\d+) KB\): frames (\d+) "
              r"taken, (\d+) had already, (\d+) late, (\d+) ring full, (\d+) bad, (\d+) other; "
              r"bundles (\d+) taken, (\d+) late, (\d+) refused", (str,) + (int,) * 12),
@@ -104,7 +108,8 @@ NAMES = {
     "af": ["af_int", "af_ps"],
     "rewhy": ["re_start", "re_back", "re_jump", "re_late", "re_early", "late_kept", "jump_kept"],
     "lines": ["dec_ahead", "dec_online", "line_late", "line_missed"],
-    "air": ["tx_ok", "tx_fail", "ampdu_tx", "ampdu_rx", "bluetooth"],
+    "air": ["tx_ok", "tx_fail", "ampdu_tx", "ampdu_rx", "bluetooth", "width_mhz", "chan",
+            "chan_changes", "bcn_timeouts"],
     "push": ["push", "push_streams", "push_recs", "push_kb", "pf_ok", "pf_dup", "pf_late",
              "pf_full", "pf_bad", "pf_other", "pa_ok", "pa_late", "pa_refused"],
 }
@@ -117,7 +122,9 @@ COUNTERS = ["frags", "ready", "shown", "skipped", "d_shape", "d_clock", "d_late"
             "re_start", "re_back", "re_jump", "re_late", "re_early", "late_kept", "jump_kept",
             # (rc11) the decode ahead; the panel's transmissions; streams opened
             "dec_ahead", "dec_online", "tx_ok", "tx_fail", "push_streams", "line_late",
-            "line_missed"]
+            "line_missed",
+            # (rc12) the access point moved or changed width; its beacons missed
+            "chan_changes", "bcn_timeouts"]
 REWHY = [("re_start", "start"), ("re_back", "pts back"), ("re_jump", "pts jump"),
          ("re_late", "the sender late"), ("re_early", "early"),
          ("late_kept", "late stamps ridden out"), ("jump_kept", "pts jumps kept")]
@@ -288,14 +295,23 @@ def main():
             # (its retries ran out); frames decoded on their line (late by
             # the decode); a new stream opened mid-cast (the one before broke)
             for k in ("tx_ok", "tx_fail", "dec_ahead", "dec_online", "push_streams",
-                      "line_late", "line_missed"):
+                      "line_late", "line_missed", "chan_changes", "bcn_timeouts"):
                 if dd.get(k, 0) > 0:
                     tt[k] = tt.get(k, 0) + dd[k]
             if dd.get("tx_fail", 0) > 0:
                 s += " TX-FAILED %d" % dd["tx_fail"]
+            if dd.get("chan_changes", 0) > 0:      # (rc12)
+                s += " CHANNEL-CHANGED"
+            if dd.get("bcn_timeouts", 0) > 0:
+                s += " BEACON-TIMEOUT %d" % dd["bcn_timeouts"]
             if "bluetooth" in d:
                 tt["radio"] = "ampdu tx %s rx %s, bluetooth %s" % (
                     d.get("ampdu_tx"), d.get("ampdu_rx"), d.get("bluetooth"))
+                if "width_mhz" in d:              # (rc12) a 40 MHz channel is said loudly
+                    tt["radio"] += ", %d MHz on channel %d%s" % (
+                        d["width_mhz"], d.get("chan", 0),
+                        " (40 MHz on 2.4 GHz: the panel was told to - 'wifi width 20')"
+                        if d["width_mhz"] == 40 else "")
             for k, _ in REWHY:                    # (rc9) why, and what it rode out
                 if dd.get(k, 0) > 0:
                     tt.setdefault("rw", {})[k] = tt.get("rw", {}).get(k, 0) + dd[k]
@@ -419,7 +435,10 @@ def main():
                  "decoded_ahead": tt.get("dec_ahead", 0), "decoded_on_line": tt.get("dec_online", 0),
                  "streams_opened": tt.get("push_streams", 0), "radio": tt.get("radio"),
                  "complete_in_the_lead": tt.get("line_late", 0),
-                 "a_line_late": tt.get("line_missed", 0)}
+                 "a_line_late": tt.get("line_missed", 0),
+                 # (rc12)
+                 "channel_changes": tt.get("chan_changes", 0),
+                 "beacon_timeouts": tt.get("bcn_timeouts", 0)}
         out.append("  %-6s sent %d, drew %d; lost %s; %.0f of %.0f s cut%s%s" % (
             n, round(tt["exp"]), tt["shown"], lost or "none", tt["cut_s"], tt["secs"],
             ", %.0f s off" % tt["off_s"] if tt["off_s"] else "",
@@ -444,13 +463,15 @@ def main():
             tx = tt.get("tx_ok", 0) + tt.get("tx_fail", 0)
             out.append("         the air: its own transmissions %d, %d failed at the radio%s; %s; "
                        "frames decoded ahead of their line %d, on it %d (%d complete in the "
-                       "draw's lead), a line late %d; streams opened %d" % (
+                       "draw's lead), a line late %d; streams opened %d; while watched the "
+                       "channel changed %d time(s), beacon timeouts %d" % (
                            tx, tt.get("tx_fail", 0),
                            " (%.2f%%)" % (100.0 * tt.get("tx_fail", 0) / tx) if tx else
                            " (none counted: no driver callback?)", tt["radio"],
                            tt.get("dec_ahead", 0), tt.get("dec_online", 0),
                            tt.get("line_late", 0), tt.get("line_missed", 0),
-                           tt.get("push_streams", 0)))
+                           tt.get("push_streams", 0), tt.get("chan_changes", 0),
+                           tt.get("bcn_timeouts", 0)))
     if a.summary:                          # the files first: a Ctrl-C may have taken the
         with open(a.summary, "w") as f:    # pipe this prints to (tee without -i)
             f.write("\n".join(out) + "\n")

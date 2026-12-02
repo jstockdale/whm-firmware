@@ -555,6 +555,32 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
     f. Optional, after a-e: `AB_AMPDU_PANEL=Two` in the probe - two more
        casts with Two's aggregation off (it is rebooted twice and put
        back). Compare Two's pings lost and `txfail` with and without.
+19. (0.76.0-rc12) Twenty megahertz; the volume; a quiet panel. Three
+    panels on rc12 and rc12's whmcast and watcher (`whm_rc12_update.sh`).
+    a. The width. `wifi air` on every panel (the update script prints
+       them): PASS: each ends `20 MHz (ch <n>), 0 channel changes, 0
+       beacon timeouts`. 40 MHz with the gateway offering it: FAIL - the
+       pin did not hold (record the line and the boot log's `the channel
+       width was not set`, if there).
+    b. The holds. `whm_probe_rc12.sh` (~10 min; this computer on 5 GHz
+       as in the third rc11 probe): its last lines count the quiet
+       moments - two panels or more held over 250 ms at once - against
+       rc11b's run (2.4 a minute with all three, the median ~470 ms, the
+       longest 2.4 s). PASS: under one a minute and none over a second.
+       Record the count, the longest, every panel's `chan_changes` and
+       `bcn_timeouts`.
+    c. The volume. The page through `--serve`, a film with sound: the
+       slider at 100, 50, 20 - the panels and this computer go down
+       together, in step. `panel speakers: max <n>` shows the panels'
+       saved level; type another, Set: every panel's speaker follows
+       (`mp3 fleet vol` on any panel's console says the same number),
+       and the slider's range is under it.
+    d. A quiet panel. Mid-cast, take one panel off the network for ten
+       seconds (`wifi clear` is too much: pull its power, or block it at
+       the router): within ~4 s the page says `NOT SHOWING: no frames
+       taken by <panel>` in red and whmcast's terminal `<panel> takes no
+       frames`; back on, the notice goes and the terminal says `takes
+       frames again`.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after

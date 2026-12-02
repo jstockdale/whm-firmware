@@ -77,8 +77,14 @@ label{display:inline-flex;gap:4px;align-items:center}
 <select id=sbr><option value=128000 selected>Opus 128 kbps</option><option value=160000>Opus 160 kbps</option></select>
 <label><input type=checkbox id=mic> the camera's microphone</label>
 </div>
+<div class=row><span class=dim>volume</span><input type=range id=svol min=0 max=100 value=100 style="max-width:220px"> <span id=svolv>100</span>
+<span class=dim>the cast's sound, on the panels and here</span></div>
+<div class=row><span class=dim>panel speakers: max</span> <b id=hv>&ndash;</b>
+<input id=hvi type=number min=0 max=100 step=1 style="width:5em" title="0-100">
+<button id=hvs>Set</button>
+<span class=dim id=hvn>the panels' own saved level, the ceiling &middot; the volume slider works under it</span></div>
 <div class=row id=shr><span class=dim>here: earlier</span><input type=range id=sof min=-400 max=400 value=0 style="max-width:220px"><span class=dim>later</span>
-<span id=sofv class=dim>0 ms</span><span class=dim>volume</span><input type=range id=svol min=0 max=100 value=80 style="max-width:120px"></div>
+<span id=sofv class=dim>0 ms</span></div>
 <div class=dim id=sn></div>
 </section>
 
@@ -354,8 +360,8 @@ let tok='';
 function rt(){const m=location.hash.match(/t=([0-9a-fA-F]{24})/);
 if(m){tok=m[1];history.replaceState(null,'',location.pathname);try{localStorage.setItem('whm_tok',tok)}catch(e){}}
 else{try{tok=tok||localStorage.getItem('whm_tok')||''}catch(e){}}
-$('it').value=tok;cfg()}
-$('it').onchange=()=>{tok=$('it').value.trim();try{localStorage.setItem('whm_tok',tok)}catch(e){};cfg()};
+$('it').value=tok;cfg();hvAsk()}
+$('it').onchange=()=>{tok=$('it').value.trim();try{localStorage.setItem('whm_tok',tok)}catch(e){};cfg();hvAsk()};
 // ---- status
 function pill(t,c){const p=$('pill');p.textContent=t;p.style.background=c}
 function st(t,c){$('st').textContent=t;$('st').style.color=c||''}
@@ -562,7 +568,13 @@ pill('casting','#264');st('casting: '+m.n+' frames, '+m.fps.toFixed(1)+' fps, '+
 +m.tm[1].toFixed(1)+' ms, to the panel and back '+m.tm[2].toFixed(0)+' ms]','var(--ok)');
 // the panel's last fan-out: done after its due, the other panels drop those frames
 const x=m.text.match(/last fan-out: [^,]*, (\d+) ms, due ([+-]\d+) ms/);
-$('er').textContent=x&&+x[2]<0?'the frames reach the other panels too late (the last went out '+(-x[2])
+// (rc12) through whmcast --serve the answer is whmcast's, given at once: it
+// says which panels have taken no frame for 3 s and more (their Wi-Fi, or
+// this computer's, went) - until rc12 this line stayed green through it
+const y=m.text.match(/; NO FRAMES TAKEN by (.+)$/);
+if(y){pill('panels quiet','#622');$('st').style.color='var(--bad)'}
+$('er').textContent=y?'NOT SHOWING: no frames taken by '+y[1]+' - the panels\' Wi-Fi or this computer\'s? whmcast keeps sending'
+:x&&+x[2]<0?'the frames reach the other panels too late (the last went out '+(-x[2])
 +' ms after it was due): they drop them - '+(m.e==='rle'?'use JPEG':'lower the quality or the fps'):'';return}
 if(m.t==='ref'){if(!run)return;nbad=m.n;const t=m.st?'REFUSED HTTP '+m.st+': '+m.text:m.text;
 $('er').textContent=m.n+' refused; last: '+t+(m.st===401?' - paste the token below':'');
@@ -584,9 +596,16 @@ $('go').onclick=()=>run?stop():start();
 // played here through a delay - as late as the panels play it, less this
 // device's own output latency (Bluetooth's is large; the browser knows it
 // roughly, the slider the rest)
-let ac=null,wkOk=null,srcN=null,elemN=null,tap=null,dly=null,gh=null,clkT=0,sndSt=null,lat=0,sndWhy='';
-const vol=()=>$('svol').value/100;
-function gain(){if(gh&&ac)gh.gain.setTargetAtTime($('sh').checked?vol():0,ac.currentTime,0.05)}
+// (rc12) THE VOLUME IS THE CAST'S: one gain before the tap and the delay, so
+// the slider sets what the panels play and what plays here together (until
+// rc12 it set only the sound here). The square of the slider: half way is
+// -12 dB, about half as loud. The panels' own speaker level ('mp3 vol', the
+// row under the slider) is the ceiling over it
+let ac=null,wkOk=null,srcN=null,elemN=null,tap=null,dly=null,gh=null,vg=null,clkT=0,sndSt=null,lat=0,sndWhy='';
+const vol=()=>($('svol').value/100)**2;
+function gain(){$('svolv').textContent=$('svol').value;if(!ac)return;
+if(vg)vg.gain.setTargetAtTime(vol(),ac.currentTime,0.05);
+if(gh)gh.gain.setTargetAtTime($('sh').checked?1:0,ac.currentTime,0.05)}
 async function soundStart(){if(!SND||(!$('sp').checked&&!$('sh').checked)||srcN)return;
 try{if(!ac){try{ac=new AudioContext({sampleRate:48000,latencyHint:'interactive'})}catch(e){ac=new AudioContext()}
 wkOk=ac.audioWorklet.addModule(URL.createObjectURL(new Blob([$('wksrc').textContent],{type:'text/javascript'})))}
@@ -597,17 +616,18 @@ else if(stream&&stream.getAudioTracks().length)s=ac.createMediaStreamSource(new 
 if(!s)return;srcN=s;
 tap=new AudioWorkletNode(ac,'whm-tap',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[2],channelCount:2,
 channelCountMode:'explicit',channelInterpretation:'speakers'});
-const z=ac.createGain();z.gain.value=0;srcN.connect(tap).connect(z).connect(ac.destination);
-dly=ac.createDelay(3);dly.delayTime.value=lat?Math.max(0,lat/1000):0.45;gh=ac.createGain();gh.gain.value=$('sh').checked?vol():0;
-srcN.connect(dly).connect(gh).connect(ac.destination);
+vg=ac.createGain();vg.gain.value=vol();srcN.connect(vg);
+const z=ac.createGain();z.gain.value=0;vg.connect(tap).connect(z).connect(ac.destination);
+dly=ac.createDelay(3);dly.delayTime.value=lat?Math.max(0,lat/1000):0.45;gh=ac.createGain();gh.gain.value=$('sh').checked?1:0;
+vg.connect(dly).connect(gh).connect(ac.destination);
 const mc=new MessageChannel();tap.port.postMessage({port:mc.port1},[mc.port1]);
 W.postMessage({t:'aport',port:mc.port2,rate:ac.sampleRate},[mc.port2]);
 clk();clkT=setInterval(clk,250);sndSay()}
 catch(e){sn('the sound could not start: '+e)}}
 function clk(){if(ac)W.postMessage({t:'clk',ct:ac.currentTime,pa:performance.timeOrigin+performance.now()})}
 function soundStop(){clearInterval(clkT);W.postMessage({t:'astop'});
-for(const n of[srcN,tap,dly,gh])try{n&&n.disconnect()}catch(e){}
-srcN=tap=dly=gh=null;sndSt=null;if(kind==='file')V.muted=true}
+for(const n of[srcN,vg,tap,dly,gh])try{n&&n.disconnect()}catch(e){}
+srcN=vg=tap=dly=gh=null;sndSt=null;if(kind==='file')V.muted=true}
 function outLat(){return ac?((ac.outputLatency||0)+(ac.baseLatency||0))*1000:0}
 function setLat(ms){lat=ms;if(!dly)return;const d=Math.min(2.9,Math.max(0,(ms-outLat()+(+$('sof').value))/1000));
 if(Math.abs(d-dly.delayTime.value)>0.003)dly.delayTime.setTargetAtTime(d,ac.currentTime,0.25);sndSay()}
@@ -621,6 +641,22 @@ $('sh').onchange=()=>{gain();if(run&&!srcN)soundStart();sndSay()};
 $('svol').oninput=gain;
 $('sof').oninput=()=>{$('sofv').textContent=(+$('sof').value>0?'+':'')+$('sof').value+' ms';setLat(lat)};
 $('sbr').onchange=()=>{cfg();if(run){soundStop();soundStart()}};
+// ---- (rc12) the panels' own speaker level: GET /stream/volume says what the
+// panel this page talks to has saved; Set sends POST ?v= and every panel
+// takes it (the fleet line 'mp3 vol <n>'). A number and a button, not a
+// slider: it is the ceiling, set once; the slider above is the volume
+function hvSay(t,bad){$('hvn').textContent=t;$('hvn').style.color=bad?'var(--bad)':''}
+const HVN="the panels' own saved level, the ceiling \u00b7 the volume slider works under it";
+async function hvAsk(set){const h=tok?{'Authorization':'Bearer '+tok}:{};
+try{const r=await fetch('/stream/volume'+(set===undefined?'':'?v='+set),{method:set===undefined?'GET':'POST',headers:h});
+const t=(await r.text()).trim(),m=/^vol (\d+)(?: (\w+))?/.exec(t);
+if(r.ok&&m){$('hv').textContent=m[1];if(set===undefined||document.activeElement!==$('hvi'))$('hvi').value=m[1];
+hvSay(set===undefined?HVN:m[2]==='fleet'?'set on every panel, and saved there':'set on this panel only (its sync is off)');return}
+hvSay(r.status===401?'paste the write token below to see and set it':r.status===404?
+"these panels are before 0.76.0-rc12: 'mp3 fleet vol <n>' at a panel's console sets it":'not set: '+(t||'HTTP '+r.status).slice(0,90),1)}
+catch(e){hvSay('the panel did not answer',1)}}
+$('hvs').onclick=()=>{const v=$('hvi').value.trim();if(!/^\d+$/.test(v)||+v>100){hvSay('a number, 0 to 100',1);return}hvAsk(+v)};
+$('hvi').onkeydown=e=>{if(e.key==='Enter')$('hvs').onclick()};
 // ---- the settings, kept here: the panels, the fps, the crop (per source kind)
 function save(){try{localStorage.setItem('whm_live',JSON.stringify({pre:$('pre').value,w:$('iw').value,h:$('ih').value,
 fps:$('ifps').value,enc:$('enc').value,q:$('q').value,sof:$('sof').value,svol:$('svol').value,sbr:$('sbr').value,
@@ -633,7 +669,7 @@ $('sof').onchange=$('svol').onchange=$('sbr').onchange=(f=>()=>{f&&f();save()})(
 (()=>{let o={};try{o=JSON.parse(localStorage.getItem('whm_live')||'{}')}catch(e){}
 if(o.pre!==undefined)$('pre').value=o.pre;if(o.w)$('iw').value=o.w;if(o.h)$('ih').value=o.h;if(o.fps)$('ifps').value=o.fps;
 if(o.enc==='rle'||o.enc==='jpeg')$('enc').value=o.enc;if(o.q)$('q').value=cl(o.q,50,100,90);
-if(o.sof!==undefined)$('sof').value=cl(o.sof,-400,400,0);if(o.svol!==undefined)$('svol').value=cl(o.svol,0,100,80);
+if(o.sof!==undefined)$('sof').value=cl(o.sof,-400,400,0);if(o.svol!==undefined)$('svol').value=cl(o.svol,0,100,100);$('svolv').textContent=$('svol').value;
 if(o.sbr==='128000'||o.sbr==='160000')$('sbr').value=o.sbr;$('sofv').textContent=(+$('sof').value>0?'+':'')+$('sof').value+' ms';
 $('cust').classList.toggle('hide',+$('pre').value!==0);$('ifps').value=cl($('ifps').value,1,MAXFPS,15);size();encUi()})();
 rt();window.addEventListener('hashchange',rt);

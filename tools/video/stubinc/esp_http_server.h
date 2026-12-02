@@ -7,7 +7,9 @@
 #include "esp_err.h"
 typedef void *httpd_handle_t;
 typedef enum { HTTP_DELETE = 0, HTTP_GET = 1, HTTP_HEAD = 2, HTTP_POST = 3,
-               HTTP_PUT = 4 } httpd_method_t;
+               HTTP_PUT = 4,
+               HTTP_ANY = 0x7fffffff   /* (0.76.0-rc12) a handler for every method */
+             } httpd_method_t;
 typedef struct httpd_req {
     httpd_handle_t handle;
     int method;

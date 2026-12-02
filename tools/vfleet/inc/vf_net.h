@@ -301,8 +301,18 @@ typedef enum {
     WIFI_EVENT_STA_WPS_ER_SUCCESS, WIFI_EVENT_STA_WPS_ER_FAILED, WIFI_EVENT_STA_WPS_ER_TIMEOUT,
     WIFI_EVENT_STA_WPS_ER_PIN, WIFI_EVENT_STA_WPS_ER_PBC_OVERLAP, WIFI_EVENT_AP_START,
     WIFI_EVENT_AP_STOP, WIFI_EVENT_AP_STACONNECTED, WIFI_EVENT_AP_STADISCONNECTED,
-    WIFI_EVENT_AP_PROBEREQRECVED, WIFI_EVENT_MAX = 100,
+    WIFI_EVENT_AP_PROBEREQRECVED,
+    /* (0.76.0-rc12) the two the firmware now logs: never posted here (no
+       radio: the bridge's channel does not move and has no beacon) */
+    WIFI_EVENT_STA_BEACON_TIMEOUT, WIFI_EVENT_HOME_CHANNEL_CHANGE, WIFI_EVENT_MAX = 100,
 } wifi_event_t;
+typedef struct {
+    uint8_t old_chan;
+    wifi_second_chan_t old_snd;
+    uint8_t new_chan;
+    wifi_second_chan_t new_snd;
+} wifi_event_home_channel_change_t;
+typedef enum { WIFI_BW_HT20 = 1, WIFI_BW20 = WIFI_BW_HT20, WIFI_BW_HT40 = 2 } wifi_bandwidth_t;
 typedef enum {
     IP_EVENT_STA_GOT_IP, IP_EVENT_STA_LOST_IP, IP_EVENT_AP_STAIPASSIGNED, IP_EVENT_GOT_IP6,
     IP_EVENT_ETH_GOT_IP, IP_EVENT_ETH_LOST_IP, IP_EVENT_PPP_GOT_IP, IP_EVENT_PPP_LOST_IP,
@@ -340,6 +350,10 @@ esp_err_t esp_wifi_stop(void);
 esp_err_t esp_wifi_connect(void);
 esp_err_t esp_wifi_disconnect(void);
 esp_err_t esp_wifi_set_ps(wifi_ps_type_t type);
+/* (0.76.0-rc12) the channel's width: taken and kept (the bridge has none);
+   the channel in use is 1, 20 MHz or - once 40 was asked for - 40 */
+esp_err_t esp_wifi_set_bandwidth(wifi_interface_t ifx, wifi_bandwidth_t bw);
+esp_err_t esp_wifi_get_channel(uint8_t *primary, wifi_second_chan_t *second);
 /* (0.76.0-rc11) the air's counters: no radio here - the callback is taken
    and never called (every frame "sent": the bridge loses none it is not
    told to), the driver's dump says so */

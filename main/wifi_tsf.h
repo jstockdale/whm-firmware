@@ -30,6 +30,7 @@ void    whm_wifi_status_print(void);
 void    whm_wifi_air_line(void);
 void    whm_wifi_air_counts(uint32_t *ok, uint32_t *fail);
 int     whm_wifi_ampdu_cmd(int argc, char **argv);
+int     whm_wifi_width_cmd(int argc, char **argv);   /* (rc12) wifi width [20|40] */
 void    whm_wifi_driver_stats(void);
 int     whm_wifi_scan_print(void);          /* returns AP count, -1 on error */
 int64_t whm_wifi_tsf_now(void);

@@ -23,6 +23,7 @@
  * via whm_http_media_dirty().
  */
 #include <stdio.h>
+#include <limits.h>                  /* (rc12) HTTP_ANY is INT_MAX */
 #include "esp_attr.h"
 #include <string.h>
 #include <ctype.h>
@@ -385,8 +386,14 @@ static const char k_live_page[] =
 "<select id=sbr><option value=128000 selected>Opus 128 kbps</option><option value=160000>Opus 160 kbps</option></select>\n"
 "<label><input type=checkbox id=mic> the camera's microphone</label>\n"
 "</div>\n"
+"<div class=row><span class=dim>volume</span><input type=range id=svol min=0 max=100 value=100 style=\"max-width:220px\"> <span id=svolv>100</span>\n"
+"<span class=dim>the cast's sound, on the panels and here</span></div>\n"
+"<div class=row><span class=dim>panel speakers: max</span> <b id=hv>&ndash;</b>\n"
+"<input id=hvi type=number min=0 max=100 step=1 style=\"width:5em\" title=\"0-100\">\n"
+"<button id=hvs>Set</button>\n"
+"<span class=dim id=hvn>the panels' own saved level, the ceiling &middot; the volume slider works under it</span></div>\n"
 "<div class=row id=shr><span class=dim>here: earlier</span><input type=range id=sof min=-400 max=400 value=0 style=\"max-width:220px\"><span class=dim>later</span>\n"
-"<span id=sofv class=dim>0 ms</span><span class=dim>volume</span><input type=range id=svol min=0 max=100 value=80 style=\"max-width:120px\"></div>\n"
+"<span id=sofv class=dim>0 ms</span></div>\n"
 "<div class=dim id=sn></div>\n"
 "</section>\n"
 "<section>\n"
@@ -618,8 +625,8 @@ static const char k_live_page[] =
 "function rt(){const m=location.hash.match(/t=([0-9a-fA-F]{24})/);\n"
 "if(m){tok=m[1];history.replaceState(null,'',location.pathname);try{localStorage.setItem('whm_tok',tok)}catch(e){}}\n"
 "else{try{tok=tok||localStorage.getItem('whm_tok')||''}catch(e){}}\n"
-"$('it').value=tok;cfg()}\n"
-"$('it').onchange=()=>{tok=$('it').value.trim();try{localStorage.setItem('whm_tok',tok)}catch(e){};cfg()};\n"
+"$('it').value=tok;cfg();hvAsk()}\n"
+"$('it').onchange=()=>{tok=$('it').value.trim();try{localStorage.setItem('whm_tok',tok)}catch(e){};cfg();hvAsk()};\n"
 "function pill(t,c){const p=$('pill');p.textContent=t;p.style.background=c}\n"
 "function st(t,c){$('st').textContent=t;$('st').style.color=c||''}\n"
 "function sn(t){$('sn').textContent=t}\n"
@@ -801,7 +808,10 @@ static const char k_live_page[] =
 "+(m.e==='jpeg'?'JPEG '+$('q').value:'lossless')+(laneSs?', each panel its own strip':'')+') - '+m.text+' [here: frame '+m.tm[0].toFixed(1)+' ms, encode '\n"
 "+m.tm[1].toFixed(1)+' ms, to the panel and back '+m.tm[2].toFixed(0)+' ms]','var(--ok)');\n"
 "const x=m.text.match(/last fan-out: [^,]*, (\\d+) ms, due ([+-]\\d+) ms/);\n"
-"$('er').textContent=x&&+x[2]<0?'the frames reach the other panels too late (the last went out '+(-x[2])\n"
+"const y=m.text.match(/; NO FRAMES TAKEN by (.+)$/);\n"
+"if(y){pill('panels quiet','#622');$('st').style.color='var(--bad)'}\n"
+"$('er').textContent=y?'NOT SHOWING: no frames taken by '+y[1]+' - the panels\\' Wi-Fi or this computer\\'s? whmcast keeps sending'\n"
+":x&&+x[2]<0?'the frames reach the other panels too late (the last went out '+(-x[2])\n"
 "+' ms after it was due): they drop them - '+(m.e==='rle'?'use JPEG':'lower the quality or the fps'):'';return}\n"
 "if(m.t==='ref'){if(!run)return;nbad=m.n;const t=m.st?'REFUSED HTTP '+m.st+': '+m.text:m.text;\n"
 "$('er').textContent=m.n+' refused; last: '+t+(m.st===401?' - paste the token below':'');\n"
@@ -819,9 +829,11 @@ static const char k_live_page[] =
 "function stop(why){run=0;W.postMessage({t:'stop'});soundStop();$('go').textContent='Start casting';$('go').classList.remove('stop');\n"
 "pill(src?'preview':'idle',why?'#622':'#246');st((why?'stopped - '+why:'stopped')+' (the panels go back to their screens in 3 s)',why?'var(--bad)':'')}\n"
 "$('go').onclick=()=>run?stop():start();\n"
-"let ac=null,wkOk=null,srcN=null,elemN=null,tap=null,dly=null,gh=null,clkT=0,sndSt=null,lat=0,sndWhy='';\n"
-"const vol=()=>$('svol').value/100;\n"
-"function gain(){if(gh&&ac)gh.gain.setTargetAtTime($('sh').checked?vol():0,ac.currentTime,0.05)}\n"
+"let ac=null,wkOk=null,srcN=null,elemN=null,tap=null,dly=null,gh=null,vg=null,clkT=0,sndSt=null,lat=0,sndWhy='';\n"
+"const vol=()=>($('svol').value/100)**2;\n"
+"function gain(){$('svolv').textContent=$('svol').value;if(!ac)return;\n"
+"if(vg)vg.gain.setTargetAtTime(vol(),ac.currentTime,0.05);\n"
+"if(gh)gh.gain.setTargetAtTime($('sh').checked?1:0,ac.currentTime,0.05)}\n"
 "async function soundStart(){if(!SND||(!$('sp').checked&&!$('sh').checked)||srcN)return;\n"
 "try{if(!ac){try{ac=new AudioContext({sampleRate:48000,latencyHint:'interactive'})}catch(e){ac=new AudioContext()}\n"
 "wkOk=ac.audioWorklet.addModule(URL.createObjectURL(new Blob([$('wksrc').textContent],{type:'text/javascript'})))}\n"
@@ -832,17 +844,18 @@ static const char k_live_page[] =
 "if(!s)return;srcN=s;\n"
 "tap=new AudioWorkletNode(ac,'whm-tap',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[2],channelCount:2,\n"
 "channelCountMode:'explicit',channelInterpretation:'speakers'});\n"
-"const z=ac.createGain();z.gain.value=0;srcN.connect(tap).connect(z).connect(ac.destination);\n"
-"dly=ac.createDelay(3);dly.delayTime.value=lat?Math.max(0,lat/1000):0.45;gh=ac.createGain();gh.gain.value=$('sh').checked?vol():0;\n"
-"srcN.connect(dly).connect(gh).connect(ac.destination);\n"
+"vg=ac.createGain();vg.gain.value=vol();srcN.connect(vg);\n"
+"const z=ac.createGain();z.gain.value=0;vg.connect(tap).connect(z).connect(ac.destination);\n"
+"dly=ac.createDelay(3);dly.delayTime.value=lat?Math.max(0,lat/1000):0.45;gh=ac.createGain();gh.gain.value=$('sh').checked?1:0;\n"
+"vg.connect(dly).connect(gh).connect(ac.destination);\n"
 "const mc=new MessageChannel();tap.port.postMessage({port:mc.port1},[mc.port1]);\n"
 "W.postMessage({t:'aport',port:mc.port2,rate:ac.sampleRate},[mc.port2]);\n"
 "clk();clkT=setInterval(clk,250);sndSay()}\n"
 "catch(e){sn('the sound could not start: '+e)}}\n"
 "function clk(){if(ac)W.postMessage({t:'clk',ct:ac.currentTime,pa:performance.timeOrigin+performance.now()})}\n"
 "function soundStop(){clearInterval(clkT);W.postMessage({t:'astop'});\n"
-"for(const n of[srcN,tap,dly,gh])try{n&&n.disconnect()}catch(e){}\n"
-"srcN=tap=dly=gh=null;sndSt=null;if(kind==='file')V.muted=true}\n"
+"for(const n of[srcN,vg,tap,dly,gh])try{n&&n.disconnect()}catch(e){}\n"
+"srcN=vg=tap=dly=gh=null;sndSt=null;if(kind==='file')V.muted=true}\n"
 "function outLat(){return ac?((ac.outputLatency||0)+(ac.baseLatency||0))*1000:0}\n"
 "function setLat(ms){lat=ms;if(!dly)return;const d=Math.min(2.9,Math.max(0,(ms-outLat()+(+$('sof').value))/1000));\n"
 "if(Math.abs(d-dly.delayTime.value)>0.003)dly.delayTime.setTargetAtTime(d,ac.currentTime,0.25);sndSay()}\n"
@@ -856,6 +869,18 @@ static const char k_live_page[] =
 "$('svol').oninput=gain;\n"
 "$('sof').oninput=()=>{$('sofv').textContent=(+$('sof').value>0?'+':'')+$('sof').value+' ms';setLat(lat)};\n"
 "$('sbr').onchange=()=>{cfg();if(run){soundStop();soundStart()}};\n"
+"function hvSay(t,bad){$('hvn').textContent=t;$('hvn').style.color=bad?'var(--bad)':''}\n"
+"const HVN=\"the panels' own saved level, the ceiling \\u00b7 the volume slider works under it\";\n"
+"async function hvAsk(set){const h=tok?{'Authorization':'Bearer '+tok}:{};\n"
+"try{const r=await fetch('/stream/volume'+(set===undefined?'':'?v='+set),{method:set===undefined?'GET':'POST',headers:h});\n"
+"const t=(await r.text()).trim(),m=/^vol (\\d+)(?: (\\w+))?/.exec(t);\n"
+"if(r.ok&&m){$('hv').textContent=m[1];if(set===undefined||document.activeElement!==$('hvi'))$('hvi').value=m[1];\n"
+"hvSay(set===undefined?HVN:m[2]==='fleet'?'set on every panel, and saved there':'set on this panel only (its sync is off)');return}\n"
+"hvSay(r.status===401?'paste the write token below to see and set it':r.status===404?\n"
+"\"these panels are before 0.76.0-rc12: 'mp3 fleet vol <n>' at a panel's console sets it\":'not set: '+(t||'HTTP '+r.status).slice(0,90),1)}\n"
+"catch(e){hvSay('the panel did not answer',1)}}\n"
+"$('hvs').onclick=()=>{const v=$('hvi').value.trim();if(!/^\\d+$/.test(v)||+v>100){hvSay('a number, 0 to 100',1);return}hvAsk(+v)};\n"
+"$('hvi').onkeydown=e=>{if(e.key==='Enter')$('hvs').onclick()};\n"
 "function save(){try{localStorage.setItem('whm_live',JSON.stringify({pre:$('pre').value,w:$('iw').value,h:$('ih').value,\n"
 "fps:$('ifps').value,enc:$('enc').value,q:$('q').value,sof:$('sof').value,svol:$('svol').value,sbr:$('sbr').value,\n"
 "[kind]:src&&sw()?{x:cx/sw(),y:cy/sh(),z:cw/wFill()}:undefined,...keep()}))}catch(e){}}\n"
@@ -867,7 +892,7 @@ static const char k_live_page[] =
 "(()=>{let o={};try{o=JSON.parse(localStorage.getItem('whm_live')||'{}')}catch(e){}\n"
 "if(o.pre!==undefined)$('pre').value=o.pre;if(o.w)$('iw').value=o.w;if(o.h)$('ih').value=o.h;if(o.fps)$('ifps').value=o.fps;\n"
 "if(o.enc==='rle'||o.enc==='jpeg')$('enc').value=o.enc;if(o.q)$('q').value=cl(o.q,50,100,90);\n"
-"if(o.sof!==undefined)$('sof').value=cl(o.sof,-400,400,0);if(o.svol!==undefined)$('svol').value=cl(o.svol,0,100,80);\n"
+"if(o.sof!==undefined)$('sof').value=cl(o.sof,-400,400,0);if(o.svol!==undefined)$('svol').value=cl(o.svol,0,100,100);$('svolv').textContent=$('svol').value;\n"
 "if(o.sbr==='128000'||o.sbr==='160000')$('sbr').value=o.sbr;$('sofv').textContent=(+$('sof').value>0?'+':'')+$('sof').value+' ms';\n"
 "$('cust').classList.toggle('hide',+$('pre').value!==0);$('ifps').value=cl($('ifps').value,1,MAXFPS,15);size();encUi()})();\n"
 "rt();window.addEventListener('hashchange',rt);\n"
@@ -1250,6 +1275,46 @@ static esp_err_t h_clock(httpd_req_t *req)
     char b[96];
     snprintf(b, sizeof(b), "tsf %lld\nslots %d\nahead %d\npush 1\n", (long long)t,
              WHM_LIVE_SLOTS, WHM_LIVE_AHEAD_MS);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, b);
+}
+
+/* (0.76.0-rc12) /stream/volume (the token): THE PANELS' OWN SPEAKER LEVEL,
+   from the cast page. The owner: "show the user the hardware setting and
+   let them adjust it so they don't have to ssh in and type fleet mp3 vol"
+   - "the hardware volume control is meant to be the max limit and then the
+   user should use the normal volume slider". GET: "vol <0-100>", what this
+   panel has saved ('mp3 vol'). POST ?v=<0-100>: every panel takes it at one
+   deadline and saves it - the signed fleet line 'mp3 vol <n>', as 'mp3
+   fleet vol' sends it (three datagrams 60 ms apart: this worker is ~130 ms
+   in it - a setting, pressed, not a slider's stream); with the sync off,
+   this panel alone, and the reply says so. The cast's own volume is the
+   sender's (the page scales the sound before it encodes it). One handler
+   for both methods: the sixteenth */
+static esp_err_t h_volume(httpd_req_t *req)
+{
+    stream_nodelay(req);
+    if (!tok_ok(req))
+        return refuse(req, "401 Unauthorized", TOK_REFUSAL);
+    char b[40];
+    if (req->method == HTTP_GET) {
+        snprintf(b, sizeof(b), "vol %u\n", (unsigned)whm_mp3_vol());
+        httpd_resp_set_type(req, "text/plain");
+        return httpd_resp_sendstr(req, b);
+    }
+    if (req->method != HTTP_POST)
+        return refuse(req, "405 Method Not Allowed", "GET, or POST ?v=<0-100>");
+    char q[192];                         /* as tok_ok's: the token may ride in it */
+    long long v = -1;
+    if (req->content_len ||
+        httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        !q_ll(q, "v", &v) || v < 0 || v > 100)
+        return refuse(req, "400 Bad Request", "POST /stream/volume?v=<0-100>, no body");
+    char line[16];
+    snprintf(line, sizeof(line), "mp3 vol %d", (int)v);
+    bool fleet = whm_sync_fleet_send_to(NULL, line) == ESP_OK;
+    if (!fleet) whm_mp3_set_vol((uint8_t)v);
+    snprintf(b, sizeof(b), "vol %d %s\n", (int)v, fleet ? "fleet" : "here");
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, b);
 }
@@ -2761,8 +2826,8 @@ esp_err_t whm_http_start(void)
     if (s_srv) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    cfg.max_uri_handlers = 15;            /* 11 since rc4; (rc7) 12; (rc8) 13; (rc9) 14;
-                                             (rc11) 15, full */
+    cfg.max_uri_handlers = 16;            /* 11 since rc4; (rc7) 12; (rc8) 13; (rc9) 14;
+                                             (rc11) 15; (rc12) 16, full */
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     /* 6 KB (0.74.2; 4 KB before): h_upload's worst path mounts the card
        under upload_busy -> whm_mp3_scan, and h_media and h_root measured
@@ -2813,6 +2878,9 @@ esp_err_t whm_http_start(void)
     httpd_uri_t u15 = { .uri = "/stream/push", .method = HTTP_POST,
                         .handler = h_push };           /* (rc11) the stream */
     httpd_register_uri_handler(s_srv, &u15);
+    httpd_uri_t u16 = { .uri = "/stream/volume", .method = HTTP_ANY,
+                        .handler = h_volume };         /* (rc12) the speakers' level */
+    httpd_register_uri_handler(s_srv, &u16);
     ESP_LOGI(TAG, "file service on :80 (/, /manifest, /media/<f>, /fw)");
     return ESP_OK;
 }

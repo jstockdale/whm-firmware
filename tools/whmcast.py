@@ -243,6 +243,9 @@ LEAD_MS = 0                       # (rc9) --lead: how far ahead of its due a fra
                                   # (rc10) 0: as far as the panels' ring holds at the fps,
                                   # up to LEAD_CAP_MS (Fleet.fit_lead)
 LEAD_CAP_MS = 1300                # (rc10) a file's frames: never further ahead than this
+QUIET_S = 3.0                     # (rc12) a panel that took no frame this long while frames
+                                  #   went to it is said to be quiet (Member.quiet): over the
+                                  #   longest hold the owner's network showed (2.5 s)
 PAGE_LEAD_MS = 1000               # (rc9) the page's through --serve: 600; (rc10) 1000, what
                                   # the ring holds at the page's 30 fps - a film rides out a
                                   # 1 s hold; a camera or screen share feels it: --lead 600
@@ -482,6 +485,9 @@ class Member:
         self.s_lag = []                           # ms from put() to written, the last 4096
         self.s_left_least, self.s_late_seen = None, 0
         self.s_ack = [None, 0, 0.0]       # the socket, its bytes acknowledged, when that last moved
+        # (rc12) QUIET: when a frame last went to this panel, when it last
+        # said it took one, and its count then (quiet())
+        self.fed_t, self.took_t, self.took_n = 0.0, 0.0, 0
         self.stalls = collections.deque(maxlen=8)  # when each stall began (s_poll)
         self.lags = collections.deque()   # (when, the frame's wait or None, dropped): the last second
         # (rc11) THE WAY THERE: how long a frame takes from its last byte here to
@@ -498,6 +504,11 @@ class Member:
     def put(self, kind, path, body, deadline, meta=None):
         """deadline: time.monotonic() after which it is no use to the panel"""
         with self.cv:
+            if kind == "frame":                   # (rc12) quiet()'s clock
+                now = time.monotonic()
+                if now - self.fed_t > 2.0:        # a cast begins: counted from here
+                    self.took_t = now
+                self.fed_t = now
             if self.dead:
                 return
             if self.stream:                       # (rc11) a record of the one upload
@@ -513,6 +524,22 @@ class Member:
                 self.n[kind]["drop"] += 1
             q.append((path, body, deadline, meta))
             self.cv.notify_all()
+
+    def quiet(self):
+        """(rc12) THE PAGE KNOWS WHEN THE PANELS STOP (the owner, 2026-12-01:
+        "the browser is happy but no frames are displayed" - his Wi-Fi had
+        gone, and the page's line stayed green: through --serve it shows
+        whmcast's answer, given at once, never a panel's). For how long this
+        panel has taken no frame while frames went to it, in seconds: by its
+        own word - the stream's lines, a request's 200 - not by what was
+        written to a socket. 0.0 while it takes them, and with no cast on
+        (nothing put for 2 s: the next frame put starts the count again). Over QUIET_S it is said: to the page in every
+        answer, and here."""
+        with self.cv:
+            now = time.monotonic()
+            if now - self.fed_t > 2.0:
+                return 0.0
+            return max(0.0, now - self.took_t)
 
     HOLD_MS = 300                 # (rc10) an upload over this and 6 x the usual: a hold
 
@@ -648,6 +675,8 @@ class Member:
                     tc["rwnd_ms"] = max(tc["rwnd_ms"], ti.get("rwnd_limited_ms", 0.0))
                 if st == 200:
                     self.n[kind]["ok"] += 1
+                    if kind == "frame":           # (rc12) quiet()
+                        self.took_t = time.monotonic()
                     m = DUE_LEFT.search(txt)
                     if m:
                         left = int(m.group(1).replace("+", "") or 0)
@@ -703,6 +732,8 @@ class Member:
         f["ok"], f["late"] = g("f_ok") + g("f_dup"), g("f_late")
         f["bad"] = g("f_full") + g("f_bad") + g("f_other")
         a["ok"], a["late"], a["bad"] = g("a_ok"), g("a_late"), g("a_bad")
+        if f["ok"] != self.took_n:                # (rc12) it took one: quiet()
+            self.took_n, self.took_t = f["ok"], time.monotonic()
 
     def s_reader(self, sk, gen):
         """the panel's lines: its status, then its counters, until it closes"""
@@ -1636,7 +1667,7 @@ def cast_stamped(p, fleet, frames, w, h, fps, tok, codec, quality, snd_src, host
             said = time.monotonic()
             print("whmcast: %d frames, %.1f KB a frame (every panel's copy); %s" % (
                 sent, nbytes / sent / 1024, ", ".join(
-                    "%s %d taken q%d" % (mb.name, mb.n["frame"]["ok"], mb.qual)
+                    "%s %d taken q%d%s" % (mb.name, mb.n["frame"]["ok"], mb.qual, quiet_say(mb))
                     for mb in fleet.all)))
     if snd:
         snd.stop_.set()
@@ -1668,13 +1699,28 @@ def jpeg(raw, w, h, quality):
     return b.getvalue()
 
 
+def quiet_say(mb):
+    """(rc12) ' - NO FRAME TAKEN for 4 s' for a panel that is quiet, else ''"""
+    q = mb.quiet()
+    return " - NO FRAME TAKEN for %d s" % q if q >= QUIET_S else ""
+
+
+VOLUME = 100                      # (rc12) --volume: the file's sound, 0..100 (as the page's slider)
+
+
+def volume_gain(v):
+    """the slider's gain, here as on the page: its square (50 is -12 dB)"""
+    return (max(0, min(100, v)) / 100.0) ** 2
+
+
 def ogg_opus(path, kbps):
     """(0.76.0-rc4) the file's sound as the panels take it: Opus, 48 kHz
     stereo, 20 ms packets (ffmpeg's libopus, as the page's encoder), read
     from an Ogg stream. Yields the pre-skip (OpusHead) first, then each
     packet; nothing if the file has no sound or ffmpeg cannot encode it."""
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "2", "-ar", "48000",
-                          "-c:a", "libopus", "-b:a", "%dk" % kbps, "-frame_duration", "20",
+    vol = ["-af", "volume=%.4f" % volume_gain(VOLUME)] if VOLUME != 100 else []
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "2", "-ar", "48000"] + vol +
+                         ["-c:a", "libopus", "-b:a", "%dk" % kbps, "-frame_duration", "20",
                           "-application", "audio", "-f", "ogg", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     cur, idx = b"", 0
@@ -2247,8 +2293,20 @@ def serve(host, port, tokens, direct=True):
                 b, q = page_fit(mb, path, b)
                 per[mb] = (path, b, q)
             seq = fl.stamp_frame(per, due, {"pts": pts})
-            self.reply(200, "text/plain", "ok seq %d, due +%d ms, stamped by whmcast for %s" % (
-                seq, (due - fl.clock.now()) // 1000, ", ".join(m.name for m in per)))
+            # (rc12) and which panels take none of it: the page says so in red
+            qs = [(m.name, m.quiet()) for m in fl.all]
+            qs = [(n, q) for n, q in qs if q >= QUIET_S]
+            now_q = set(n for n, _ in qs)
+            with flock:
+                was, fl.quiet_said = getattr(fl, "quiet_said", set()), now_q
+            for n in sorted(now_q - was):
+                print("whmcast: %s takes no frames (none for %d s) - still sending" % (n, QUIET_S),
+                      flush=True)
+            for n in sorted(was - now_q):
+                print("whmcast: %s takes frames again" % n, flush=True)
+            self.reply(200, "text/plain", "ok seq %d, due +%d ms, stamped by whmcast for %s%s" % (
+                seq, (due - fl.clock.now()) // 1000, ", ".join(m.name for m in per),
+                "; NO FRAMES TAKEN by " + ", ".join("%s for %d s" % x for x in qs) if qs else ""))
 
         def strips(self, u, body):
             """(rc8) POST /stream/strips?h=&pts= from the page: its frame as
@@ -2288,6 +2346,27 @@ def serve(host, port, tokens, direct=True):
                 fl.frame(path, b, txt, strips=recs)
             self.reply(code or 502, "text/plain", txt if code else "panel unreachable: " + txt)
 
+        def volume(self, method, query="", body=b""):
+            """(rc12) the page's GET /stream/volume (what the ingest has
+            saved as its speaker level, 'mp3 vol') and POST ?v=<0-100> (the
+            ingest sends every panel the fleet line): passed on with the
+            token, from this server's own page only - and only v, a number"""
+            if not self.own():
+                return self.reply(403, "text/plain", "only this server's own page")
+            path = "/stream/volume"
+            if method == "POST":
+                v = dict(urllib.parse.parse_qsl(query)).get("v", "")
+                if body or not v.isdigit() or int(v) > 100:
+                    return self.reply(400, "text/plain", "POST /stream/volume?v=<0-100>, no body")
+                path += "?v=%d" % int(v)
+            hd = auth(tok)                   # the page's own token wins
+            if self.headers.get("Authorization"):
+                hd = {"Authorization": self.headers["Authorization"]}
+            code, txt = Panel(host, timeout=5).req(method, path, headers=hd)
+            if code == 200 and method == "POST":
+                print("whmcast: the panels' own speaker level: %s" % txt.strip()[:60])
+            self.reply(code or 502, "text/plain", txt if code else "panel unreachable: " + txt)
+
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             if u.path in ("/", "/live"):
@@ -2302,6 +2381,8 @@ def serve(host, port, tokens, direct=True):
                 ss = fl.strip_set(64 * 32) if d and fl.strips else []
                 return self.jreply(200, {"direct": d, "strips": ss, "stamped": fl.stamped,
                                          "ingest": fl.strip if ss else None})
+            if u.path == "/stream/volume":    # (rc12) the panels' own speaker level
+                return self.volume("GET")
             if not u.path.startswith("/media/"):
                 return self.reply(404, "text/plain", "only /live here")
             if not self.own():
@@ -2438,6 +2519,8 @@ def serve(host, port, tokens, direct=True):
                         return self.reply(400, "text/plain", "q")
                     return self.reply(200, "text/plain", "ok")
                 return self.reply(404, "text/plain", "no such /media/ path")
+            if u.path == "/stream/volume":       # (rc12) set on every panel
+                return self.volume("POST", u.query, body)
             if u.path == "/stream/strips":       # (rc8) each panel its own strip
                 return self.strips(u, body)
             if u.path not in ("/stream/frame", "/stream/audio"):   # (rc4) the sound
@@ -2534,7 +2617,7 @@ def upload(hosts, files, tokens):
 
 
 def main():
-    global WHOLE, CLOCK, LEAD_MS, PAGE_LEAD_MS, ADAPT, QMIN, STREAM
+    global WHOLE, CLOCK, LEAD_MS, PAGE_LEAD_MS, ADAPT, QMIN, STREAM, VOLUME
     ap = argparse.ArgumentParser(description="live-cast, serve the cast page, upload (docs/MEDIA.md)")
     ap.add_argument("--host", default="one.local", help="panel (comma list for --upload)")
     ap.add_argument("--size", default="128x64")
@@ -2551,6 +2634,11 @@ def main():
     ap.add_argument("--sound", choices=("on", "off"), default="on",
                     help="(--file) the file's sound to the panels, Opus (default on; needs ffmpeg "
                          "with libopus and a 0.76.0-rc4+ fleet)")
+    ap.add_argument("--volume", type=int, default=100, metavar="0-100",
+                    help="(rc12, --file) the cast's volume, as the page's slider: the file's sound "
+                         "scaled before it is encoded (default 100: as it is). The panels' own "
+                         "speaker level ('mp3 fleet vol', the page's 'panel speakers: max') is the "
+                         "ceiling over it")
     ap.add_argument("--sound-kbps", type=int, choices=(128, 160), default=128,
                     help="the sound's Opus bitrate (default 128)")
     ap.add_argument("--relay", action="store_true",
@@ -2578,6 +2666,9 @@ def main():
     ap.add_argument("--log", metavar="CSV", help="(rc9) a row for every frame and bundle to every "
                     "panel: its quality, size, upload, the due left, TCP's round trip")
     a = ap.parse_args()
+    if not 0 <= a.volume <= 100:
+        ap.error("--volume is 0..100")
+    VOLUME = a.volume
     WHOLE = a.whole
     CLOCK = a.clock
     ADAPT = a.adapt == "on"

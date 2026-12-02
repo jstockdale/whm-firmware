@@ -57,6 +57,26 @@ static wifi_interface_t tsf_if(void)
     return (s_desired == WHM_MODE_STA) ? WIFI_IF_STA : WIFI_IF_AP;
 }
 
+/* (0.76.0-rc12) TWENTY MEGAHERTZ. An ESP32-S3 station takes a 40 MHz
+   channel when the access point offers one (Espressif's default), and the
+   owner's gateway offered it on 2.4 GHz: channel 11 and, below it, 7 -
+   across every neighbour on 6. His rc11 probes: every panel's downlink held
+   0.3-2.5 s at a time, all three at the same instant, released together on
+   the gateway's beacon beat, the panels alive and sending throughout (the
+   forensics and the audit of 2026-12-01: the gateway holding what it has
+   for them - waiting, most likely, for both halves of the wide channel).
+   A panel needs 1 Mbit/s of the 72 that 20 MHz carries. So it asks for 20
+   MHz, as a station and as an access point, whatever is offered; 'wifi
+   width 40' (saved, from the next boot) for a test. */
+static uint8_t s_bw40;              /* NVS w_bw40: 1 = take 40 MHz where offered */
+static uint32_t s_chan_chg, s_bcn_to;   /* home channel changes, beacon timeouts */
+static void pin_width(wifi_interface_t ifx)
+{
+    esp_err_t e = esp_wifi_set_bandwidth(ifx, s_bw40 ? WIFI_BW_HT40 : WIFI_BW_HT20);
+    if (e != ESP_OK)
+        ESP_LOGW(TAG, "the channel width was not set (%s)", esp_err_to_name(e));
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -78,6 +98,18 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         ESP_LOGI(TAG, "SoftAP: station joined");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
         ESP_LOGI(TAG, "SoftAP: station left");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_HOME_CHANNEL_CHANGE) {
+        /* (rc12) the access point moved, or changed its width: until rc12
+           this went by unsaid (the audit, S3) */
+        wifi_event_home_channel_change_t *e = (wifi_event_home_channel_change_t *)data;
+        s_chan_chg++;
+        ESP_LOGW(TAG, "the channel changed: %u (%s) -> %u (%s)", (unsigned)e->old_chan,
+                 e->old_snd == WIFI_SECOND_CHAN_NONE ? "20 MHz" : "40 MHz",
+                 (unsigned)e->new_chan,
+                 e->new_snd == WIFI_SECOND_CHAN_NONE ? "20 MHz" : "40 MHz");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_BEACON_TIMEOUT) {
+        s_bcn_to++;
+        ESP_LOGW(TAG, "no beacon from the access point (the driver's timeout)");
     }
 }
 
@@ -92,6 +124,7 @@ static esp_err_t apply_sta(const char *ssid, const char *pass)
     strlcpy(s_cur_ssid, ssid, sizeof(s_cur_ssid));
 
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set_mode");
+    pin_width(WIFI_IF_STA);          /* (rc12) before the start, and the join */
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &cfg), TAG, "set_config");
     esp_wifi_disconnect();          /* harmless if not connected */
     esp_wifi_connect();
@@ -128,6 +161,7 @@ static esp_err_t apply_softap(const char *ssid, const char *pass)
     strlcpy(s_cur_ssid, use_ssid, sizeof(s_cur_ssid));
 
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_AP), TAG, "set_mode");
+    pin_width(WIFI_IF_AP);           /* (rc12) its own network too: 20 MHz */
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &cfg), TAG, "set_config");
     ESP_LOGI(TAG, "SoftAP mode, SSID \"%s\" (%s)", use_ssid,
              cfg.ap.authmode == WIFI_AUTH_OPEN ? "open" : "WPA2");
@@ -378,13 +412,43 @@ void whm_wifi_air_line(void)
     uint8_t tx = 1, rx = 1;
     (void)whm_settings_get_u8("w_atx", &tx);
     (void)whm_settings_get_u8("w_arx", &rx);
+    /* (rc12) the width in use (the driver's word: no second channel is 20
+       MHz), the channel, and what the access point did to them since boot */
+    uint8_t ch = 0, bw40 = 0;
+    wifi_second_chan_t snd = WIFI_SECOND_CHAN_NONE;
+    (void)esp_wifi_get_channel(&ch, &snd);
+    (void)whm_settings_get_u8("w_bw40", &bw40);
     printf("  air: tx %lu sent, %lu failed%s; ampdu tx %s rx %s%s; bluetooth %s; "
-           "rssi %d\n", (unsigned long)ok, (unsigned long)fail,
+           "rssi %d; %d MHz (ch %u)%s, %lu channel changes, %lu beacon timeouts\n",
+           (unsigned long)ok, (unsigned long)fail,
            s_tx_cb ? "" : " (not counted: no driver callback)",
            s_ampdu_tx ? "on" : "off", s_ampdu_rx ? "on" : "off",
            (tx != 0) != (s_ampdu_tx != 0) || (rx != 0) != (s_ampdu_rx != 0)
                ? " (changes at the next boot)" : "",
-           whm_whlink_radio_state(), whm_wifi_rssi());
+           whm_whlink_radio_state(), whm_wifi_rssi(),
+           snd == WIFI_SECOND_CHAN_NONE ? 20 : 40, (unsigned)ch,
+           (bw40 != 0) != (s_bw40 != 0) ? " (the width asked for changes at the next boot)" : "",
+           (unsigned long)s_chan_chg, (unsigned long)s_bcn_to);
+}
+
+int whm_wifi_width_cmd(int argc, char **argv)
+{
+    /* argv: wifi width [20|40] */
+    if (argc == 3 && (!strcmp(argv[2], "20") || !strcmp(argv[2], "40"))) {
+        esp_err_t e = whm_settings_set_u8("w_bw40", argv[2][0] == '4');
+        printf(e == ESP_OK ? "wifi: %s MHz asked for - saved, from the next boot "
+               "('reboot')\n" : "wifi: could not save it (%s)\n",
+               e == ESP_OK ? argv[2] : esp_err_to_name(e));
+        return e == ESP_OK ? 0 : 1;
+    }
+    if (argc != 2) {
+        printf("usage: wifi width        the width in use (the air: line)\n"
+               "       wifi width 20|40  ask for 20 MHz (the default) or take 40 where\n"
+               "                         the access point offers it (next boot)\n");
+        return 1;
+    }
+    whm_wifi_air_line();
+    return 0;
 }
 
 int whm_wifi_ampdu_cmd(int argc, char **argv)
@@ -429,6 +493,7 @@ esp_err_t whm_wifi_start(void)
     /* (rc11) the aggregation, as 'wifi ampdu tx|rx on|off' saved it (on) */
     (void)whm_settings_get_u8("w_atx", &s_ampdu_tx);
     (void)whm_settings_get_u8("w_arx", &s_ampdu_rx);
+    (void)whm_settings_get_u8("w_bw40", &s_bw40);    /* (rc12) 0: 20 MHz */
     if (!s_ampdu_tx) init_cfg.ampdu_tx_enable = 0;
     if (!s_ampdu_rx) init_cfg.ampdu_rx_enable = 0;
     if (!s_ampdu_tx || !s_ampdu_rx)

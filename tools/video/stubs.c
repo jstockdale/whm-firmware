@@ -790,7 +790,8 @@ void F(hv_dispatch)(hv_req_t *q)
     const char *qm = strchr(q->uri, '?');
     size_t pl = qm ? (size_t)(qm - q->uri) : strlen(q->uri);
     for (int i = 0; i < s_nuri; i++) {
-        if ((int)s_uris[i].method != q->method) continue;
+        if ((int)s_uris[i].method != q->method &&
+            s_uris[i].method != HTTP_ANY) continue;      /* (rc12) /stream/volume */
         bool m = s_match ? s_match(s_uris[i].uri, q->uri, pl)
                          : strlen(s_uris[i].uri) == pl &&
                            !strncmp(s_uris[i].uri, q->uri, pl);

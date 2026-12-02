@@ -44,7 +44,7 @@ Everything goes to an output folder: the consoles' logs (One's and each
 Exit 0: no FAIL; 1: a FAIL; 2: a dependency, the port or the setup.
 """
 # ==================== EDIT IF NEEDED ====================
-VERSION = "0.76.0-rc11"           # what every panel should run
+VERSION = "0.76.0-rc12"           # what every panel should run
 PANELS = ["One", "Two", "Three"]  # the fleet; the FIRST is the anchor, on USB
 ONE_HOST = "one.local"            # the anchor's address (mDNS name or IP)
 ONE_MAC = "9C:CC:01:FB:84:B8"     # finds the anchor's USB port (/dev/serial/by-id)

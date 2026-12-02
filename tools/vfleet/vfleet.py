@@ -1910,6 +1910,61 @@ def cmd_cast(a):
                       "frames (drew %s of %d sent)" % (", ".join(
                           "%s %d" % (p.name, su.get(p.name, -1)) for p in fleet.panels),
                           su.get("sent", 0)))
+        # (0.76.0-rc12) THE PANELS' OWN SPEAKER LEVEL over HTTP, the firmware's
+        # own code: POST /stream/volume?v= on One is the signed fleet line
+        # 'mp3 vol <n>' - every panel takes it and saves it; GET reads it;
+        # the token guards both. And the air: line says the channel's width
+        # (20 MHz asked for: the bridge has no radio - the driver's stub
+        # says what was asked)
+        import urllib.error
+        import urllib.request
+
+        def vol_http(method, path, tok=True):
+            rq = urllib.request.Request("http://%s%s" % (one.ip, path), method=method, headers={
+                "Authorization": "Bearer " + env["WHM_TOKEN"]} if tok else {})
+            try:
+                with urllib.request.urlopen(rq, timeout=5) as r:
+                    return r.status, r.read().decode("utf-8", "replace").strip()
+            except urllib.error.HTTPError as e:
+                return e.code, ""
+            except OSError as e:
+                return 0, type(e).__name__
+
+        def vols():
+            out = []
+            for p in fleet.panels:
+                m = p.cmd("mp3 fleet vol", r"this unit: (\d+)", 5)
+                out.append(int(m.group(1)) if m else -1)
+            return out
+        v_was = vols()
+        v_new = 37 if v_was[0] != 37 else 41
+        g0 = vol_http("GET", "/stream/volume")
+        refused = [vol_http("POST", "/stream/volume?v=%d" % v_new, tok=False)[0],
+                   vol_http("GET", "/stream/volume", tok=False)[0],
+                   vol_http("POST", "/stream/volume?v=101")[0], vol_http("POST", "/stream/volume")[0],
+                   vol_http("DELETE", "/stream/volume")[0]]
+        v_mid = vols()
+        p1 = vol_http("POST", "/stream/volume?v=%d" % v_new)
+        time.sleep(2.0)                   # the fleet line's deadline, and each panel's save
+        v_now, g1 = vols(), vol_http("GET", "/stream/volume")
+        check(g0 == (200, "vol %d" % v_was[0]) and refused == [401, 401, 400, 400, 405] and
+              v_mid == v_was and p1 == (200, "vol %d fleet" % v_new) and
+              v_now == [v_new] * len(fleet.panels) and g1 == (200, "vol %d" % v_new),
+              "(rc12) the panels' own speaker level over HTTP: GET /stream/volume reads One's (%s); "
+              "POST ?v=%d on One sets every panel (%s -> %s, the signed fleet line); without the "
+              "token, out of range, with no v or by another method nothing changes (%s)" % (
+                  g0[1], v_new, v_was, v_now, refused))
+        vol_http("POST", "/stream/volume?v=%d" % v_was[0])      # as it was
+        time.sleep(1.5)
+        airs = []
+        for p in fleet.panels:
+            m = p.cmd("wifi air", r"air: [^\r\n]*", 5)
+            airs.append(m.group(0) if m else "")
+        st1 = vol_http("GET", "/stream/status")[1]
+        check(all(re.search(r"; 20 MHz \(ch \d+\), 0 channel changes, 0 beacon timeouts$", x) for x in airs)
+              and re.search(r"air: [^\n]*; 20 MHz \(ch \d+\)", st1) is not None,
+              "(rc12) every panel asks for a 20 MHz channel, and its air: line says the width in use "
+              "('wifi air', GET /stream/status): %s" % (airs[0][airs[0].find("rssi"):] if airs[0] else "-"))
     finally:
         snapshot(fleet, os.path.join(fleet.run_dir, "end.png"))
         fleet.stop()

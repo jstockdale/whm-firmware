@@ -580,10 +580,91 @@ try:
         fp.no_sound = False
         check(not off and "firmware takes no sound" in why,
               "(rc4) a panel without /stream/audio (404): the page stops the sound and says why (%r)" % why[:80])
-        # (rc5) FILMS WHOSE SOUND THE BROWSER CANNOT DECODE: whmcast converts it
         # (the 404 above turned 'on the panels' off: on again, as a person would)
         pg.evaluate("document.getElementById('sp').checked=true;"
                     "document.getElementById('sp').dispatchEvent(new Event('change'))")
+        # (0.76.0-rc12) THE VOLUME IS THE CAST'S: the slider scales what the
+        # panels get (until rc12 only what played here) - at 50 the tone
+        # reaches the panel at a quarter of its level (the slider's square)
+        slide = ("(v=>{const e=document.getElementById('svol');e.value=v;"
+                 "e.dispatchEvent(new Event('input'));e.dispatchEvent(new Event('change'))})(%d)")
+        d0 = pg.evaluate("document.getElementById('svol').value")
+        pg.evaluate(slide % 50)
+        with fp.lock:
+            fp.sound.clear()
+        pg.click("#go")
+        time.sleep(3.5)
+        g50 = pg.evaluate("[vg?vg.gain.value:-1,gh?gh.gain.value:-1,document.getElementById('svolv').textContent]")
+        pg.click("#go")
+        time.sleep(0.5)
+        with fp.lock:
+            snd = list(fp.sound)
+        pg.evaluate(slide % 100)             # as it was, and kept so (the films below)
+        rms50 = 0
+        if have_dec and snd:
+            raw = os.path.join(tmp, "snd50.pk")
+            with open(raw, "wb") as f:
+                for x in snd[2:]:            # not the gain's 50 ms ramp at the start
+                    for pk in x[5]:
+                        f.write(bytes([len(pk) & 255, len(pk) >> 8]) + pk)
+            r = subprocess.run([dec, "raw", raw, raw + ".s16", "312"], capture_output=True, text=True)
+            fq50, rms50 = tone(open(raw + ".s16", "rb").read()) if r.returncode == 0 else (0, 0)
+            check(fq50 == 440 and abs(rms50 - 0.25 * want) < 0.06 * want,
+                  "(rc12) the volume slider is the cast's: at 50 the panel gets the tone at a quarter of "
+                  "its level (the slider's square) - RMS %.0f of the file's %.0f (%.2f); until rc12 it "
+                  "got all of it, whatever the slider said" % (rms50, want, rms50 / max(1.0, want)))
+        else:
+            check(False, "(rc12) the sound at half volume reached the panel and decodes (%d bundles)" % len(snd))
+        check(d0 == "100" and abs(g50[0] - 0.25) < 0.01 and g50[1] == 1 and g50[2] == "50",
+              "(rc12) ...one gain before the tap and the delay: the slider starts at 100 (the sound as "
+              "it is), 50 is a gain of 0.25 for the panels and here alike, its number beside it (%s, %s)"
+              % (d0, g50))
+        # (rc12) THE PANELS' OWN SPEAKER LEVEL, the ceiling: shown as a
+        # number, typed and Set - never a slider (the owner). The fake panel
+        # has 70 saved; through --serve the token is whmcast's
+        hv = pg.evaluate("[document.getElementById('hv').textContent,document.getElementById('hvi').value,"
+                         "document.getElementById('hvi').type,document.getElementById('hvs').tagName]")
+        row = pg.evaluate("document.getElementById('hv').parentElement.textContent")
+        check(hv == ["70", "70", "number", "BUTTON"] and "panel speakers: max" in row and
+              "ceiling" in row and "volume slider works under it" in row,
+              "(rc12) the panels' own speaker level is on the page: 'panel speakers: max 70', a number "
+              "field and a Set button, said to be the ceiling over the volume slider (%s; %r)" % (hv, row[:110]))
+        n_set = len(fp.vol_sets)
+        pg.fill("#hvi", "55")
+        time.sleep(0.4)
+        untouched = fp.vol == 70 and len(fp.vol_sets) == n_set     # typing alone sets nothing
+        pg.click("#hvs")
+        time.sleep(0.6)
+        hv2 = [txt(pg, "#hv"), txt(pg, "#hvn")]
+        check(untouched and fp.vol == 55 and fp.vol_sets[n_set:] == [("55", True)] and hv2[0] == "55" and
+              "every panel" in hv2[1],
+              "(rc12) ...typed and Set: nothing goes until Set; then POST /stream/volume?v=55 with the "
+              "token, once, and the page shows the new level and that every panel took it (%s; sets %s)"
+              % (hv2, [v for v, _ in fp.vol_sets[n_set:]]))
+        pg.fill("#hvi", "150")
+        pg.click("#hvs")
+        time.sleep(0.4)
+        bad = txt(pg, "#hvn")
+        fp.vol_fleet = False
+        pg.fill("#hvi", "60")
+        pg.press("#hvi", "Enter")
+        time.sleep(0.6)
+        alone = txt(pg, "#hvn")
+        fp.vol_fleet = True
+        check("0 to 100" in bad and fp.vol == 60 and [v for v, _ in fp.vol_sets[n_set:]] == ["55", "60"] and
+              "this panel only" in alone,
+              "(rc12) ...150 is refused on the page (nothing sent: %r); Enter sets too; a panel whose sync "
+              "is off sets itself alone, and the page says so (%r)" % (bad[:40], alone[:50]))
+        fp.vol = None                        # a panel before rc12: 404
+        pg.evaluate("hvAsk()")
+        time.sleep(0.5)
+        old = txt(pg, "#hvn")
+        fp.vol = 70
+        pg.evaluate("hvAsk()")
+        time.sleep(0.5)
+        check("before 0.76.0-rc12" in old and "mp3 fleet vol" in old and txt(pg, "#hv") == "70",
+              "(rc12) ...a panel before rc12 (404): the page says so and names the console's way (%r)" % old[:80])
+        # (rc5) FILMS WHOSE SOUND THE BROWSER CANNOT DECODE: whmcast converts it
         enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
         films = ([("dts", "dca", "5.1")] if " dca " in enc else []) + [("ac3", "ac3", "stereo")]
         for name, codec, lay in films:
@@ -809,7 +890,7 @@ try:
         srv5 = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
                                  "127.0.0.1:%d" % one.port, "--serve", str(port5), "--token", one.token],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        so5, st5 = "", ""
+        so5, st5, q5, snap5 = "", "", [], {}
         try:
             for _ in range(50):
                 try:
@@ -829,6 +910,28 @@ try:
             st5 = txt(pg5, "#st")
             pg5.click("#go")
             time.sleep(1.5)
+            snap5 = {}
+            for f in (one, two, three):
+                with f.lock:
+                    snap5[f.name] = list(f.queries)
+            # (0.76.0-rc12) THE PAGE KNOWS WHEN A PANEL STOPS: Two goes deaf
+            # (its Wi-Fi) - whmcast still answers the page at once, and says
+            # in its answer that Two has taken no frame; the page says so in
+            # red; when Two is back the notice goes
+            pg5.click("#go")
+            time.sleep(2.5)
+            q5 = [(txt(pg5, "#er"), txt(pg5, "#pill"))]
+            two.deaf = True
+            time.sleep(5.5)
+            q5.append((txt(pg5, "#er"), txt(pg5, "#pill")))
+            two.deaf = False
+            for _ in range(60):                  # back: its stream opened again, or went on
+                time.sleep(0.25)
+                if not txt(pg5, "#er"):
+                    break
+            q5.append((txt(pg5, "#er"), txt(pg5, "#pill")))
+            pg5.click("#go")
+            time.sleep(1.0)
             pg5.close()
         finally:
             srv5.terminate()
@@ -836,7 +939,7 @@ try:
                 so5 = srv5.communicate(timeout=10)[0]
             except subprocess.TimeoutExpired:
                 srv5.kill()
-        fq = {f.name: [q for k, q in f.queries if k == "frame"] for f in (one, two, three)}
+        fq = {f.name: [q for k, q in snap5.get(f.name, []) if k == "frame"] for f in (one, two, three)}
         n1 = len(fq["One"])
         okq = n1 >= 15
         for i, f in enumerate((one, two, three)):
@@ -876,6 +979,13 @@ try:
               "(rc10) the page through --serve: its frames reach every panel 1000 ms ahead, the "
               "frames setting the anchor (the median %s ms; rc9: 600, and ~220 more when the sound "
               "came first; --lead 600 for a camera)" % lm)
+        check(len(q5) == 3 and q5[0] == ("", "casting") and
+              "NOT SHOWING: no frames taken by Two for" in q5[1][0] and "One" not in q5[1][0] and
+              "Three" not in q5[1][0] and q5[1][1] == "panels quiet" and q5[2] == ("", "casting") and
+              "Two takes no frames" in so5 and "Two takes frames again" in so5,
+              "(rc12) the page knows when a panel stops: Two deaf for 5.5 s - whmcast's answer names it, "
+              "the page says NOT SHOWING in red and 'panels quiet', One and Three are not named; Two "
+              "back, the notice goes (%r -> %r -> %r)" % tuple((e[:60], pl) for e, pl in (q5 + [("", "")] * 3)[:3]))
         for f in (one, two, three):
             f.strip, f.clock = None, False
             f.close()

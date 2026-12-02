@@ -119,7 +119,8 @@ static int cmd_wifi(int argc, char **argv)
     if (strcmp(argv[1], "air") == 0) { whm_wifi_air_line(); return 0; }
     if (strcmp(argv[1], "ampdu") == 0) return whm_wifi_ampdu_cmd(argc, argv);
     if (strcmp(argv[1], "stats") == 0) { whm_wifi_driver_stats(); return 0; }
-    printf("usage: wifi <status|join|ap|clear|scan|air|ampdu|stats>\n");
+    if (strcmp(argv[1], "width") == 0) return whm_wifi_width_cmd(argc, argv);   /* (rc12) */
+    printf("usage: wifi <status|join|ap|clear|scan|air|ampdu|stats|width>\n");
     return 1;
 }
 
@@ -2323,7 +2324,7 @@ static int cmd_ssh_row(int argc, char **argv)
 
 static const cmd_ent_t k_cmds[] = {
     { "help",       "help [cmd]",                     "this list",                     cmd_help },
-    { "wifi",       "wifi status|scan|join <ssid> [pw]|ap [ssid] [pw]|clear|air|ampdu [tx|rx on|off]|stats",
+    { "wifi",       "wifi status|scan|join <ssid> [pw]|ap [ssid] [pw]|clear|air|ampdu [tx|rx on|off]|stats|width [20|40]",
                                                       "wifi control (NVS)",            cmd_wifi },
     { "tsf",        "tsf",                            "TSF clock + drift ppm",         cmd_tsf },
     { "sensors",    "sensors",                        "IMU / temp+RH / RTC one-shot",  cmd_sensors },

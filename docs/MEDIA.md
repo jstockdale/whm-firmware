@@ -887,7 +887,9 @@ the review of 2026-12-01, F8. The probe holds the count against a known
 number: a panel that answered N pings must have counted N transmissions
 at least.)
 
-      air: tx 48211 sent, 37 failed; ampdu tx on rx on; bluetooth off; rssi -50
+      air: tx 48211 sent, 37 failed; ampdu tx on rx on; bluetooth off; rssi -50; 20 MHz (ch 11), 0 channel changes, 0 beacon timeouts
+
+(The width, the channel and the two counts are rc12's - below.)
 
 `wifi ampdu tx|rx on|off` (saved, from the next boot) turns the
 aggregation off for a test; `wifi stats` prints the driver's own counters
@@ -899,6 +901,75 @@ first when Bluetooth was never started – the owner's fleet since
 0.74.2-rc4; its "idle | window closed" read as a radio on and quiet.
 `tools/whm_watch.py` reads the new lines (`TX-FAILED n` beside a second;
 the totals in its summary and JSON).
+
+### Twenty megahertz; the volume; a quiet panel (0.76.0-rc12)
+
+**Twenty megahertz.** rc11's probes left one thing open: moments of
+0.3-2.5 s, two or three a minute, in which every panel's downlink stopped
+at the same instant and came back at once - the panels alive and sending
+throughout (their stream lines reached the sender inside the holds; 3 of
+58,663 and 0 of 65,745 of their own transmissions failed), the releases
+shared between panels and on the gateway's beacon beat (102.4 ms). The
+gateway holds what it has for them; why is not measured. The leading
+suspect is the channel's width: an ESP32-S3 station takes a 40 MHz
+channel when the access point offers one (Espressif's default), the
+owner's gateway offered it on 2.4 GHz (channel 11, and 7 below it), and a
+40 MHz transmission waits for both halves to be idle on a band where the
+neighbours sit on 6. A panel needs about 1 Mbit/s of the 72 that 20 MHz
+carries.
+
+So from rc12 a panel asks for 20 MHz - as a station, and for its own
+network as an access point - whatever is offered
+(`esp_wifi_set_bandwidth`, before the Wi-Fi starts). The `air:` line says
+the width in use (the driver's word: no second channel is 20 MHz), the
+channel, and two counts since boot that went by unsaid until now: the
+access point moving or changing its width (`WIFI_EVENT_HOME_CHANNEL_
+CHANGE`) and the driver's beacon timeout. Each is logged when it
+happens, and `tools/whm_watch.py` marks the second (`CHANNEL-CHANGED`,
+`BEACON-TIMEOUT n`). `wifi width 40` (saved, from the next boot) takes 40
+MHz again where it is offered - for a test; `wifi width 20` is the
+default.
+
+Not verified here: that the pin holds on the owner's gateway (the virtual
+fleet has no radio - its driver stub says what was asked), and that the
+holds go with it. The `air:` line on the panels is the first check; the
+probe's quiet moments are the second.
+
+**The volume is the cast's.** Until rc12 the page's volume slider set
+only what played at the computer; the panels got the sound as it was.
+Now one gain sits before the tap that feeds the Opus encoder and before
+the delay that plays it here: the slider sets both. Its law is the
+slider's square (50 is a gain of 0.25, -12 dB: about half as loud); it
+starts at 100, the sound as it is. `whmcast.py --file ... --volume 50`
+does the same to a file's sound before ffmpeg encodes it.
+
+**The panels' own speaker level is the ceiling.** Each panel has a saved
+speaker level (`mp3 vol <0-100>`; `mp3 fleet vol` for all), which a
+cast's sound plays at. The page shows it - `panel speakers: max 70` - with
+a number field and a Set button: a setting, typed and set once, not a
+slider; the volume slider works under it. `GET /stream/volume` (the
+token) answers `vol <n>`, what the panel the page talks to has saved;
+`POST /stream/volume?v=<0-100>` (the token, no body) sends the signed
+fleet line `mp3 vol <n>`: every panel takes it at one deadline and saves
+it, and the answer is `vol <n> fleet` - or `vol <n> here` when that
+panel's sync is off and it set itself alone. whmcast `--serve` passes
+both on with its token, from its own page only. The sixteenth handler
+(one for both methods); the server is full.
+
+**The page knows when the panels stop.** Through `whmcast --serve` the
+page's green line is whmcast's answer, given at once - never a panel's.
+The owner's Wi-Fi went mid-cast and the page stayed green ("the browser
+is happy but no frames are displayed"). Now whmcast keeps, for every
+panel, when a frame last went to it and when it last said it took one
+(the stream's counts, or a request's 200 - the panel's own word, not
+what was written to a socket). A panel that has taken none for 3 s while
+frames went to it - longer than the longest hold the owner's network
+showed - is named in every answer (`; NO FRAMES TAKEN by Two for 4 s`),
+and the page says so in red (`NOT SHOWING: no frames taken by ...`, the
+pill `panels quiet`) until it takes frames again. whmcast's terminal
+says it too, once when it starts and once when it ends, and a file's
+cast marks the panel in its five-second line. whmcast keeps sending
+throughout.
 
 ### The frames
 

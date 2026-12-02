@@ -108,6 +108,24 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc11 (0.76.0-rc12): twenty megahertz, the volume, a quiet
+panel. A panel asks for a 20 MHz channel - as a station and for its own
+network - whatever the access point offers (until rc12 it took 40 MHz
+where offered; on a 2.4 GHz gateway set to 40 MHz the fleet's downlink was
+held for 0.3-2.5 s at a time). After the flash, `wifi air` on each panel
+should end `...; 20 MHz (ch <n>), 0 channel changes, 0 beacon timeouts`;
+if it says 40 MHz, tell us (`wifi width 40` asks for that on purpose - a
+test; `wifi width 20`, the default; either from the next boot). The cast
+page's volume slider now sets the panels' sound as well as the computer's
+(it starts at 100, the sound as it is; `whmcast.py --volume` for a file),
+and shows the panels' own saved speaker level - `panel speakers: max 70` -
+with a field and a Set button (`GET`/`POST /stream/volume`, the write
+token; it sets every panel, as `mp3 fleet vol`). Through `whmcast.py
+--serve` the page says in red when a panel has taken no frame for 3 s.
+Flash every panel; take rc12's whmcast and whm_watch from the source
+tarball (the page is the panel's own: an rc11 panel serves rc11's). One
+new setting, off unless asked for (`w_bw40`); no new key.
+
 From 0.76.0-rc10 (0.76.0-rc11): the stream. A cast is one long upload a
 panel (`POST /stream/push`) with no reply a frame waits for - rc10's stall
 was a reply the air lost, sent again only when the panel's TCP timer fired

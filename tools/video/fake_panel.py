@@ -163,6 +163,15 @@ class FakePanel:
         self.sound = []             # (rc4) (sid, s, pts_us, n, skip, [packets], t)
         self.sound_bad = 0          # (rc4) bundles refused (not n 20 ms packets)
         self.no_sound = False       # (rc4) answer /stream/audio as an older firmware: 404
+        # (rc12) /stream/volume: the panel's own speaker level ('mp3 vol'),
+        # read (GET) and set (POST ?v=) with the token; None: a panel before
+        # rc12 (404). vol_sets: every POST's (value, token ok); vol_fleet:
+        # False answers "here" (the sync off: this panel alone)
+        self.vol, self.vol_sets, self.vol_fleet = 70, [], True
+        # (rc12) DEAF: while True this panel takes nothing and says nothing
+        # (a stream's records are not read, its lines not written, a new
+        # stream's or a request's answer waits) - a panel whose Wi-Fi went
+        self.deaf = False
         self.last = None            # (rc2) the last good frame: (w, h, RGB bytes)
         self.last_body = None       # (rc3) and as it came: (enc, bytes)
         self.late = False           # (rc3) reply as a panel whose fan-out is late
@@ -234,6 +243,10 @@ class FakePanel:
                     return self.reply(200, "tsf %d\n%s%s" % (
                         fake_tsf(), "slots %d\nahead %d\n" % fp.ring if fp.ring else "",
                         "push 1\n" if fp.push else ""))
+                if u.path == "/stream/volume" and fp.vol is not None:   # (rc12)
+                    if not self.tok_ok():
+                        return self.reply(401, "token required - run 'http token' on the panel")
+                    return self.reply(200, "vol %d\n" % fp.vol)
                 if u.path == "/stream/peers" and not fp.old:      # (rc7)
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
@@ -260,6 +273,8 @@ class FakePanel:
                     return self.reply(401, "token required - run 'http token' on the panel")
                 if not q0.get("via"):
                     return self.reply(400, "a stream takes via")
+                while fp.deaf:                    # (rc12) no answer while deaf
+                    time.sleep(0.05)
                 st = {"records": 0, "ended": "", "lines": 0, "via": q0["via"]}
                 with fp.lock:
                     fp.streams.append(st)
@@ -274,7 +289,7 @@ class FakePanel:
                 def line(force=False):
                     nonlocal last, left
                     now = time.monotonic()
-                    if now < hold or (not force and now - last < 0.2):
+                    if fp.deaf or now < hold or (not force and now - last < 0.2):
                         return
                     self.wfile.write(("s %d f %d %d %d %d %d %d l %d %d %d a %d %d %d t %d\n" % (
                         c["seq"], c["f_ok"], c["f_dup"], c["f_late"], c["f_full"], c["f_bad"],
@@ -286,6 +301,8 @@ class FakePanel:
                     last, left = now, []
                 try:
                     while True:
+                        while fp.deaf:            # (rc12) nothing read while deaf
+                            time.sleep(0.05)
                         h = self.rfile.read(32)
                         if len(h) < 32:
                             st["ended"] = "the sender closed"
@@ -363,6 +380,16 @@ class FakePanel:
                 if u.path == "/stream/push" and fp.push:                # (rc11) the stream
                     return self.push_stream(q)
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if u.path == "/stream/volume" and fp.vol is not None:   # (rc12)
+                    ok = self.tok_ok()
+                    with fp.lock:
+                        fp.vol_sets.append((q.get("v"), ok))
+                    if not ok:
+                        return self.reply(401, "token required - run 'http token' on the panel")
+                    if body or not (q.get("v") or "").isdigit() or int(q["v"]) > 100:
+                        return self.reply(400, "POST /stream/volume?v=<0-100>, no body")
+                    fp.vol = int(q["v"])
+                    return self.reply(200, "vol %d %s\n" % (fp.vol, "fleet" if fp.vol_fleet else "here"))
                 if u.path == "/stream/audio" and not fp.no_sound:       # (rc4) the sound
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
@@ -371,6 +398,9 @@ class FakePanel:
                     return self.reply(404, "no")
                 if not self.tok_ok():
                     return self.reply(401, "token required - run 'http token' on the panel")
+                import time
+                while fp.deaf:                    # (rc12) no answer while deaf
+                    time.sleep(0.05)
                 self.reply(*fp.take_frame(q, body))
 
             def do_PUT(self):
