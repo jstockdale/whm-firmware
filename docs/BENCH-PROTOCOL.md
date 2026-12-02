@@ -563,12 +563,14 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        pin did not hold (record the line and the boot log's `the channel
        width was not set`, if there).
     b. The holds. `whm_probe_rc12.sh` (~10 min; this computer on 5 GHz
-       as in the third rc11 probe): its last lines count the quiet
-       moments - two panels or more held over 250 ms at once - against
-       rc11b's run (2.4 a minute with all three, the median ~470 ms, the
-       longest 2.4 s). PASS: under one a minute and none over a second.
-       Record the count, the longest, every panel's `chan_changes` and
-       `bcn_timeouts`.
+       as in the third rc11 probe): `THE QUIET MOMENTS` in its last
+       lines counts the moments with two panels or more held over 250 ms
+       at once, against the third rc11 probe by the same count (30 in
+       five minutes, 18 with every panel, the longest 0.7 s; the second
+       probe 19, the longest 2.6 s). PASS: 7 or fewer in five minutes (a
+       quarter). 8-15: fewer, not gone. More: the width was not it.
+       Record the count, the longest, and `THE WIDTH` line (each panel's
+       width and channel, the channel changes and beacon timeouts).
     c. The volume. The page through `--serve`, a film with sound: the
        slider at 100, 50, 20 - the panels and this computer go down
        together, in step. `panel speakers: max <n>` shows the panels'
