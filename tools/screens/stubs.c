@@ -12,6 +12,7 @@
  * comes after): what ui.c drew, pixel for pixel. */
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
@@ -53,14 +54,24 @@ static void cap_put(const char *b, size_t n)
     s_capn += n;
     s_cap[s_capn] = 0;
 }
+/* (0.76.0-rc15) the whole text, whatever its length, as the panel's own
+   printf gives it: 'mp3 help' is one printf, and with rc15's lines it is
+   longer than the 2048 bytes this once cut it to */
 int sx_printf(const char *fmt, ...)
 {
     char b[2048];
-    va_list ap;
+    va_list ap, ap2;
     va_start(ap, fmt);
+    va_copy(ap2, ap);
     int n = vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
-    if (n > 0) cap_put(b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1);
+    if (n > 0 && (size_t)n < sizeof(b)) cap_put(b, (size_t)n);
+    else if (n > 0) {
+        char *h = malloc((size_t)n + 1);
+        if (h) { vsnprintf(h, (size_t)n + 1, fmt, ap2); cap_put(h, (size_t)n); free(h); }
+        else cap_put(b, sizeof(b) - 1);
+    }
+    va_end(ap2);
     return n;
 }
 int sx_puts(const char *s) { cap_put(s, strlen(s)); cap_put("\n", 1); return 1; }
