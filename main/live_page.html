@@ -426,9 +426,20 @@ body:JSON.stringify({size:f.size,name:f.name})});if(!r.ok)return null;
 const c={id:(await r.json()).id,f};conv=c;lend(c);
 const p=await(await fetch('/media/probe?id='+c.id)).json();
 if(conv!==c)return null;if(!p.ok||!p.convert)lendStop();else c.p=p;return p}catch(e){lendStop();return null}}
-function convSrc(t){if(!conv||!conv.p)return;seeking=true;V.src='/media/play?id='+conv.id+'&t='+Math.max(0,t).toFixed(3)
+function convSrc(t){if(!conv||!conv.p)return;seeking=true;clkFix=0;V.src='/media/play?id='+conv.id+'&t='+Math.max(0,t).toFixed(3)
 +'&a='+conv.p.a;V.play().then(()=>{$('pp').textContent='Pause'}).catch(()=>{})}
-V.addEventListener('loadeddata',()=>{seeking=false});
+// (rc13) THE CLOCK AT THE STREAM'S START. whmcast's remux carries the file's
+// own timestamps: after a seek to 0:30 its first data is at 30 s. For some
+// streams Chrome runs its clock from 0 all the same (an H.264 film from an
+// MP4 through rc12's whmcast, which wrote no length into the stream): the
+// first frame shows, frozen, and the playhead counts from 0:00 towards it -
+// the owner could not scrub. The clock over a second before the first
+// buffered time is that state: put there, it plays (tried at most 3 times a
+// load - at its first data and from the status tick)
+let clkFix=0;
+function convClock(){if(!conv||!conv.p||clkFix>=3||!V.buffered.length)return;const b=V.buffered.start(0);
+if(b-V.currentTime>1){clkFix++;V.currentTime=b+0.05}}
+V.addEventListener('loadeddata',()=>{convClock();seeking=false});
 const dur=()=>isFinite(V.duration)&&V.duration>0?V.duration:conv&&conv.p?conv.p.duration:0;
 async function cap(fn,k){try{const s=await fn();endStream();lendStop();fsn('');stream=s;V.removeAttribute('src');V.srcObject=s;
 V.onloadeddata=()=>ready(k);V.play().catch(()=>{});
@@ -533,7 +544,7 @@ for(let p=0;p<n;p++){const sw_=Math.min(PW,w-p*PW);ovx.drawImage(FC,p*PW,0,sw_,h
 // ---- the preview loop (always) and the cast (in the worker, when casting)
 function tick(){if(src&&sw()){if(fitNew){fitNew=false;load()}
 drawPv();if(!run){frame();drawOv()}
-if(kind==='file'&&dur()){if(!seeking)$('seek').value=Math.round(1000*V.currentTime/dur());
+if(kind==='file'&&dur()){convClock();if(!seeking)$('seek').value=Math.round(1000*V.currentTime/dur());
 $('tm').textContent=mmss(V.currentTime)+' / '+mmss(dur());
 if(SND&&!noSnd&&!conv&&V.currentTime>2&&'webkitAudioDecodedByteCount' in V){noSnd=1;
 if(!V.webkitAudioDecodedByteCount)fsn('This browser decodes no sound from this file: it has none, or its sound is '

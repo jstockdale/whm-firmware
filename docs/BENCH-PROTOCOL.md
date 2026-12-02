@@ -583,6 +583,15 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        taken by <panel>` in red and whmcast's terminal `<panel> takes no
        frames`; back on, the notice goes and the terminal says `takes
        frames again`.
+20. (0.76.0-rc13) A film scrubs. The page through rc13's `--serve`, a
+    film whose sound it converts (the note under the file says so) - an
+    MP4 if there is one, and the film that could not be scrubbed on
+    rc12. Drag the slider to the middle, then near the end, then back:
+    PASS: each time the picture and the sound go on from the new place
+    within ~2 s and the time beside the slider reads that place (not
+    0:00), on the panels too. FAIL: the picture stands still, or the time
+    counts from 0:00 - record the file's container and codecs (`ffprobe
+    <file>`), and the browser's version.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after

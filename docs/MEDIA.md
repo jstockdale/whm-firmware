@@ -971,6 +971,34 @@ says it too, once when it starts and once when it ends, and a file's
 cast marks the panel in its five-second line. whmcast keeps sending
 throughout.
 
+### A film's clock after a seek (0.76.0-rc13)
+
+A film whose sound the browser cannot decode plays as whmcast's remux
+(above, rc5): a Matroska stream from the time asked for, the file's own
+timestamps in it. The owner could not scrub one: "It seeks but the
+playhead still thinks it's starting from the beginning." Reproduced in
+Chromium 158 with an H.264 film in an MP4, sought to 0:30: the stream's
+data was buffered from 30 s and the browser's clock ran from 0 - the
+first frame of the new place shown, frozen, the playhead counting from
+0:00 towards it. The same film from a Matroska file did not do it, nor
+did a VP9 film from an MP4. The difference found: the remux of a
+Matroska source had a length in its header and the MP4's had none (a
+stream written to a pipe has a Duration only if ffmpeg's muxer knows one
+up front, and it takes one only from a stream's `DURATION` tag - which
+Matroska files carry and MP4s do not). What inside Chrome decides is not
+established. Two cures, each enough alone here:
+
+- whmcast's remux says the film's length (a `DURATION` tag on the sound's
+  stream, from the probe): the browser starts its clock at the stream's
+  first time.
+- The page puts the clock right itself: with the clock over a second
+  before the first buffered time of a remux, it sets it there (at the
+  first data and from the status tick, three times a load at most) - for
+  an older whmcast, and for a stream that shows the same for a reason not
+  met yet.
+
+Not tried: HEVC (this Chromium decodes none in software), and Firefox.
+
 ### The frames
 
 - **JPEG** (`e=jpeg`): baseline (SOF0/SOF1), 8 bits, 1 or 3 components,

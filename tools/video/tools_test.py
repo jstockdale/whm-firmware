@@ -316,9 +316,12 @@ try:
     check(st == 200 and json.loads(b).get("ffmpeg") is True, "(rc5) --serve: /media/hello says it can convert (%s)"
           % b.decode()[:60])
     enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
-    films = [("ac3", "ac3", 2)] + ([("dts", "dca", 6)] if " dca " in enc else [])
-    for name, codec, ch in films:
-        film = os.path.join(tmp, "film_%s.mkv" % name)
+    films = [("ac3", "ac3", 2, "mkv")] + ([("dts", "dca", 6, "mkv")] if " dca " in enc else [])
+    # (rc13) and the same film as an MP4: no DURATION tags in it for
+    # ffmpeg's Matroska muxer to take the remux's length from
+    films.append(("ac3", "ac3", 2, "mp4"))
+    for name, codec, ch, ext in films:
+        film = os.path.join(tmp, "film_%s.%s" % (name, ext))
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f", "lavfi",
                         "-i", "sine=f=440:sample_rate=48000", "-af",
                         "aformat=channel_layouts=%s" % ("5.1" if ch == 6 else "stereo"), "-t", "6", "-c:v",
@@ -355,6 +358,17 @@ try:
         pts = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
                               "packet=pts_time", "-read_intervals", "%+#1", "-of", "csv=p=0", mkv],
                              capture_output=True, text=True).stdout.split()
+        # (rc13) THE REMUX SAYS HOW LONG THE FILM IS: without a
+        # Duration in its header Chrome takes the stream for a live one and
+        # runs its clock from 0 whatever the first timestamp (the owner: "It
+        # seeks but the playhead still thinks it's starting from the
+        # beginning"). From an MP4 rc12's remux had none
+        hd_dur = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+                                 "csv=p=0", mkv], capture_output=True, text=True).stdout.strip()
+        check(hd_dur not in ("", "N/A") and abs(float(hd_dur) - 6.0) < 0.2,
+              "(rc13) /media/play of a %s film from an %s: the remux's header says the film's "
+              "length (%s s) - the browser's clock starts at the stream's own first time, not at 0" % (
+                  name.upper(), ext.upper(), hd_dur or "none"))
         check(r.status == 200 and r.getheader("Content-Type") == "video/x-matroska" and pr == ["h264", "opus,2"] and
               pts and abs(float(pts[0]) - 2.0) < 0.05,
               "(rc5) /media/play from 2 s: Matroska, the picture copied, the sound stereo Opus, its clock the "

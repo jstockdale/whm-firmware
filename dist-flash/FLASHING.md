@@ -108,6 +108,17 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc12 (0.76.0-rc13): a film scrubs. On the cast page a film
+whose sound whmcast converts (DTS, AC-3) could not be scrubbed when it was
+an MP4 (or a Matroska file without duration tags): after a seek the
+picture stood at the new place and the playhead ran from 0:00. rc13's
+whmcast writes the film's length into the stream it gives the browser,
+and rc13's page puts the browser's clock right if it starts at 0 all the
+same. Nothing else changes on the panels: rc12's notes below hold (the
+20 MHz channel, the volume, the quiet panel). Flash every panel; take
+rc13's whmcast from the source tarball. No setting changes, no new key.
+(Straight from rc11 to rc13 is fine: read both notes.)
+
 From 0.76.0-rc11 (0.76.0-rc12): twenty megahertz, the volume, a quiet
 panel. A panel asks for a 20 MHz channel - as a station and for its own
 network - whatever the access point offers (until rc12 it took 40 MHz

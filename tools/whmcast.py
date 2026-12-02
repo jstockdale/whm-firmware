@@ -2002,6 +2002,7 @@ class Lent:
         self.cv = threading.Condition()
         self.want, self.got, self.dropped, self.q = [], {}, set(), 0
         self.seen, self.closed, self.procs = time.monotonic(), False, set()
+        self.duration = 0.0               # (rc13) the film's length, from its probe (remux)
 
     def ask(self, off, n):
         with self.cv:
@@ -2136,6 +2137,7 @@ class Media:
         except ValueError:
             dur = 0.0
         a = au[pick] if au else None
+        f.duration = dur                  # (rc13) the remux says it (Media.remux)
         return {"ok": 1, "duration": dur, "video": vi[0].get("codec_name") if vi else None,
                 "audio": [{"codec": s.get("codec_name"), "ch": s.get("channels"),
                            "lang": (s.get("tags") or {}).get("language")} for s in au],
@@ -2156,6 +2158,27 @@ class Media:
         cmd += ["-copyts", "-i", self.url(f), "-map", "0:v:0?", "-map", "0:a:%d" % a, "-c:v", "copy",
                 "-af", "aformat=channel_layouts=stereo,alimiter=limit=0.944:level=0:latency=1"]
         cmd += (["-c:a", "libopus", "-b:a", "192k"] if self.opus else ["-c:a", "aac", "-b:a", "256k"])
+        # (0.76.0-rc13) THE REMUX SAYS HOW LONG THE FILM IS. The owner: "I cannot
+        # scrub the ... video ... It seeks but the playhead still thinks it's
+        # starting from the beginning". A Matroska stream written to a pipe
+        # has no Duration unless the muxer knows one up front, and ffmpeg's
+        # knows one only from a stream's DURATION tag - which a Matroska
+        # source carries (ffmpeg's and mkvmerge's files) and an MP4 does not.
+        # Reproduced in Chromium 158: an H.264 film from an MP4, sought to
+        # 0:30 - the data buffered from 30 s, the browser's clock running
+        # from 0 (the first frame shown, frozen, the playhead counting from
+        # 0:00 towards it); the same film from a Matroska file, or with the
+        # Duration, starts its clock at 30 s. (VP9 from an MP4 did not show
+        # it: what in Chrome decides is not established - the page also puts
+        # the clock right itself, rc13.) The tag: the film's whole length
+        # (the timestamps are the file's, -copyts, and run to it), on the
+        # sound's stream, which is always there. WHM_REMUX_NO_DURATION=1
+        # leaves it out - rc12's stream, for the page test's check of the
+        # page's own cure
+        if f.duration > 0 and not os.environ.get("WHM_REMUX_NO_DURATION"):
+            d = int(round(f.duration * 1000))
+            cmd += ["-metadata:s:a:0", "DURATION=%02d:%02d:%02d.%03d000000" % (
+                d // 3600000, d // 60000 % 60, d // 1000 % 60, d % 1000)]
         return cmd + ["-f", "matroska", "pipe:1"]
 
 

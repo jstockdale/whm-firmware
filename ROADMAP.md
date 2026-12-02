@@ -183,6 +183,10 @@ the walker; OTA, SSH, reboots).
   page; the page says when a panel takes no frames. Noted, not done: the
   TSF read is a round trip through the Wi-Fi task (the audit, S1); the
   event task sleeps 1 s on a disconnect (S4).
+  0.76.0-rc13: a converted film could not be scrubbed from an MP4 (the
+  browser's clock from 0 after a seek): the remux says the film's length,
+  and the page puts the clock at the stream's start itself. Not tried:
+  HEVC, Firefox.
   Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-16).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's

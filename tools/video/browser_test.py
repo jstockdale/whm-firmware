@@ -666,12 +666,19 @@ try:
               "(rc12) ...a panel before rc12 (404): the page says so and names the console's way (%r)" % old[:80])
         # (rc5) FILMS WHOSE SOUND THE BROWSER CANNOT DECODE: whmcast converts it
         enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
-        films = ([("dts", "dca", "5.1")] if " dca " in enc else []) + [("ac3", "ac3", "stereo")]
-        for name, codec, lay in films:
-            film = os.path.join(tmp, "film_%s.mkv" % name)
+        films = ([("dts", "dca", "5.1", "mkv")] if " dca " in enc else []) + [("ac3", "ac3", "stereo", "mkv")]
+        # (rc13) and an H.264 film in an MP4: the owner could not scrub one -
+        # rc12's remux of it carried no length, and Chrome ran the playhead
+        # from 0:00 after every seek (the picture frozen at the new place).
+        # Here whmcast's remux says the length; section 4b: the page's own cure
+        films.append(("ac3", "ac3", "stereo", "mp4"))
+        for name, codec, lay, ext in films:
+            film = os.path.join(tmp, "film_%s.%s" % (name, ext))
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f",
                             "lavfi", "-i", "sine=f=440:sample_rate=48000", "-af",
-                            "volume=0.6,aformat=channel_layouts=%s" % lay, "-t", "12", "-c:v", "libvpx-vp9",
+                            "volume=0.6,aformat=channel_layouts=%s" % lay, "-t", "12"] + (
+                                ["-c:v", "libx264", "-pix_fmt", "yuv420p"] if ext == "mp4" else
+                                ["-c:v", "libvpx-vp9"]) + [
                             "-g", "25", "-c:a", codec, "-strict", "-2", "-y", film], check=True)
             with fp.lock:
                 fp.sound.clear()
@@ -708,9 +715,11 @@ try:
             check(sum(x[3] for x in snd) >= 125 and fq == 440 and abs(rms - want) < 0.15 * want,
                   "(rc5) ...and the panel gets the film's own sound: %d packets, %d Hz, RMS %.0f (the film's %.0f, "
                   "downmixed as a browser does)" % (sum(x[3] for x in snd), fq, rms, want))
-            check(3.0 <= ct <= 5.5 and "&t=6.000" in sk[0] and 6.0 <= sk[1] <= 8.5 and sk[2].endswith("/ 0:12"),
-                  "(rc5) ...its clock is the film's: %.1f s after 4 s; a seek to half restarts the remux at 6 s "
-                  "(%.1f s 1.5 s later, %r)" % (ct, sk[1], sk[2]))
+            check(3.0 <= ct <= 5.5 and re.search(r"&t=6\.0\d\d&", sk[0]) and 6.0 <= sk[1] <= 8.5 and
+                  sk[2].endswith("/ 0:12") and sk[2].startswith("0:0") and int(sk[2][3]) >= 6,
+                  "(rc5) ...its clock is the film's (%s): %.1f s after 4 s; a seek to half restarts the remux "
+                  "at 6 s and the playhead goes on from there (%.1f s 1.5 s later, %r)" % (
+                      ext, ct, sk[1], sk[2]))
         aac = os.path.join(tmp, "film_aac.mkv")
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f", "lavfi",
                         "-i", "sine=f=440:sample_rate=48000", "-t", "4", "-c:v", "libvpx-vp9", "-c:a", "libopus",
@@ -766,6 +775,58 @@ try:
         finally:
             srv2.terminate()
             srv2.wait()
+        # ---- 4b: (0.76.0-rc13) THE CLOCK AT THE STREAM'S START, the page's own
+        # cure: rc12's remux (no length in it: WHM_REMUX_NO_DURATION) of the
+        # H.264 MP4 - after a seek the browser's clock runs from 0 with the
+        # data at 6 s (shown first, the cure held off); the page puts the
+        # clock at the first buffered time and the film plays on from there
+        port2b = free_port()
+        srv2b = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
+                                  "127.0.0.1:%d" % fp.port, "--serve", str(port2b), "--token", fp.token],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 env=dict(os.environ, WHM_REMUX_NO_DURATION="1"))
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port2b), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            pg2 = b.new_page()
+            pg2.goto("http://localhost:%d/live" % port2b)
+            pg2.set_input_files("#bf", os.path.join(tmp, "film_ac3.mp4"))
+            pg2.wait_for_selector("#go:enabled", timeout=8000)
+            time.sleep(1.0)
+            seek_half = ("(()=>{const s=document.getElementById('seek');s.value=500;"
+                         "s.dispatchEvent(new Event('input'))})()")
+            state = ("(()=>{const v=document.getElementById('v');return [v.currentTime,v.buffered.length?"
+                     "v.buffered.start(0):-1,document.getElementById('tm').textContent,clkFix,v.duration===Infinity]})()")
+            pg2.evaluate("clkFix=3")              # the cure held off: rc12's page
+            pg2.evaluate(seek_half)
+            time.sleep(0.25)
+            pg2.evaluate("clkFix=3")              # (convSrc set it to 0 as the seek began)
+            time.sleep(1.6)
+            bad = pg2.evaluate(state)
+            pg2.evaluate("(()=>{const s=document.getElementById('seek');s.value=0;"
+                         "s.dispatchEvent(new Event('input'))})()")
+            time.sleep(1.5)
+            pg2.evaluate(seek_half)               # and with the cure
+            time.sleep(1.9)
+            good = pg2.evaluate(state)
+            check(bad[4] and bad[0] < 3.0 and 5.5 <= bad[1] <= 6.1 and bad[2].startswith("0:0") and
+                  int(bad[2][3]) < 3,
+                  "(rc13) rc12's remux of an H.264 MP4 (no length in the stream), sought to 0:06, the page's "
+                  "cure held off: the data is at %.1f s and the browser's clock runs from 0 (%.1f s, %r) - "
+                  "the owner's 'the playhead still thinks it's starting from the beginning'" % (
+                      bad[1], bad[0], bad[2]))
+            check(good[4] and 6.0 <= good[0] <= 8.6 and 1 <= good[3] <= 3 and good[2].startswith("0:0") and
+                  int(good[2][3]) >= 6,
+                  "(rc13) ...and the page's cure: it puts the clock at the first buffered time (%d time(s)) "
+                  "and the film plays on from the seek (%.1f s 1.7 s later, %r)" % (good[3], good[0], good[2]))
+            pg2.close()
+        finally:
+            srv2b.terminate()
+            srv2b.wait()
         # ---- 5: (0.76.0-rc7) THE DIRECT LANE via --serve: the page's frames
         # and sound go to One (the ingest, &direct=1) and from whmcast to Two
         # and Three themselves, due at One's tsf, via One, One's seq
