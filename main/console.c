@@ -664,6 +664,11 @@ static void mp3_usage(void)
 "    mp3 play [n]            play track n (default: current, else first)\n"
 "    mp3 next | prev | pause | stop\n"
 "    mp3 vol <0-100>         volume (saved)\n"
+"    mp3 spread [on|off]     the stereo across the panels (saved): on, this\n"
+"                            unit plays its share of the two channels by\n"
+"                            its place in the strip ('wander') - the left\n"
+"                            end the left, the right end the right, the\n"
+"                            middle both; off, both mixed, on every unit\n"
 "  THE WHOLE FLEET (Mode A: sample-synced; this unit conducts):\n"
 "    mp3 fleet play [n]      start track n on every unit together\n"
 "    mp3 fleet next | prev   move every unit to the next/previous track\n"
@@ -671,6 +676,7 @@ static void mp3_usage(void)
 "    mp3 fleet resume        resume every unit from that spot\n"
 "    mp3 fleet stop          stop every unit (solo ones too)\n"
 "    mp3 fleet vol <0-100>   set every unit's volume (each saves it)\n"
+"    mp3 fleet spread on|off the stereo across the panels, on every unit\n"
 "    mp3 fleet [status]      conductor, sync error, servo, beacons\n"
 "  NOTES:\n"
 "    'fleet mp3 play|next|prev' = 'mp3 fleet ...': the sender conducts.\n"
@@ -907,6 +913,52 @@ static int __attribute__((noinline)) mp3_fleet_vol(const char *arg,
     return 0;
 }
 
+/* (0.76.0-rc15) 'mp3 spread': this unit's word on the music's two channels */
+static void mp3_spread_say(void)
+{
+    int l, r;
+    uint8_t i, n;
+    whm_mp3_spread_share(&l, &r, &i, &n);
+    if (!whm_mp3_spread())
+        printf("mp3 spread: off - every unit plays both channels mixed\n");
+    else if (n < 2)
+        printf("mp3 spread: on - this unit is not in a strip ('wander <i> <n>'): "
+               "it plays both channels mixed\n");
+    else
+        printf("mp3 spread: on - this unit, %u of %u in the strip, plays %d%% of "
+               "the left and %d%% of the right\n", (unsigned)i + 1, (unsigned)n, l, r);
+}
+
+/* 'mp3 fleet spread on|off' (0.76.0-rc15): every unit's, as 'mp3 fleet vol'
+   - the signed fleet line 'mp3 spread on|off', the sender included; a copy
+   that arrived as a broadcast sets this unit only */
+static int __attribute__((noinline)) mp3_fleet_spread(const char *arg,
+                                                      bool bcast)
+{
+    int on = !arg ? -1 : strcmp(arg, "on") == 0 ? 1
+           : strcmp(arg, "off") == 0 ? 0 : -1;
+    if (on < 0) {
+        printf("mp3 fleet spread <on|off>  (this unit: %s)\n",
+               whm_mp3_spread() ? "on" : "off");
+        return arg ? 1 : 0;
+    }
+    if (bcast) {
+        whm_mp3_set_spread(on == 1);
+        mp3_spread_say();
+        return 0;
+    }
+    if (whm_sync_fleet_send_to(NULL, on ? "mp3 spread on"
+                                        : "mp3 spread off") != ESP_OK) {
+        whm_mp3_set_spread(on == 1);
+        printf("mp3 fleet spread: fleet send failed (sync off?) - set on this "
+               "unit only: %s\n", on ? "on" : "off");
+        return 1;
+    }
+    printf("mp3 fleet spread: %s on every unit (each saves it)\n",
+           on ? "on" : "off");
+    return 0;
+}
+
 static int cmd_mp3(int argc, char **argv)
 {
     const char *v = argc >= 2 ? argv[1] : "status";
@@ -969,6 +1021,8 @@ static int cmd_mp3(int argc, char **argv)
         }
         if (!strcmp(fv, "vol")) return mp3_fleet_vol(argc >= 4 ? argv[3]
                                                                : NULL, bc);
+        if (!strcmp(fv, "spread"))        /* (rc15) */
+            return mp3_fleet_spread(argc >= 4 ? argv[3] : NULL, bc);
         printf("mp3 fleet: unknown '%s'\n", fv);
         mp3_usage();
         return 1;
@@ -986,6 +1040,15 @@ static int cmd_mp3(int argc, char **argv)
         whm_ui_music_layout(lay, -1);
         printf("music layout: %s (saved)\n", argv[2]);
         mp3_look();
+        return 0;
+    }
+    if (!strcmp(v, "spread")) {           /* (rc15) the music's two channels */
+        int8_t on = argc < 3 ? -1
+                  : strcmp(argv[2], "on") == 0 ? 1
+                  : strcmp(argv[2], "off") == 0 ? 0 : -2;
+        if (on == -2) { printf("mp3 spread <on|off>\n"); return 1; }
+        if (on >= 0) whm_mp3_set_spread(on == 1);
+        mp3_spread_say();
         return 0;
     }
     if (!strcmp(v, "span")) {             /* (rc10) */
@@ -2367,7 +2430,7 @@ static const cmd_ent_t k_cmds[] = {
                                                       "SSH server (pubkey-only, :22) status + keys", cmd_ssh_row },
     { "ble",        "ble [status|pair [secs]|off|forget|feed on|off|enable|disable]", "wh-link BLE (pair window/status)", cmd_ble },
     { "life",       "life [pal|next|reset]",          "game-of-life colors",           cmd_life },
-    { "mp3",        "mp3 [status|list|scan|play [n]|next|prev|pause|stop|vol <n>|layout full|art|info|wall|span on|off|overlay on|off|dj [n|stop]|diag on|off|fleet play [n]|next|prev|pause|resume|stop|vol <n>|status|help]",
+    { "mp3",        "mp3 [status|list|scan|play [n]|next|prev|pause|stop|vol <n>|spread [on|off]|layout full|art|info|wall|span on|off|overlay on|off|dj [n|stop]|diag on|off|fleet play [n]|next|prev|pause|resume|stop|vol <n>|spread on|off|status|help]",
                                                       "music; 'mp3 help': solo vs fleet show, the screen", cmd_mp3 },
     { "timer",      "timer [start|stop|pause|reset|set <mm:ss>|default <mm:ss>]",
                                                       "countdown; beeps + grabs screen", cmd_timer },

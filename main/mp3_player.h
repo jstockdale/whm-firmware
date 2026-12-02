@@ -73,6 +73,12 @@ void      whm_mp3_next(void);
 void      whm_mp3_prev(void);
 void      whm_mp3_set_vol(uint8_t pct);
 uint8_t   whm_mp3_vol(void);
+/* (0.76.0-rc15) the stereo across the panels for the music: off (the
+   default) every panel plays both channels mixed; on, each its share by its
+   place in the strip (whm_spread.h). Saved (NVS mp3_spread). */
+void      whm_mp3_set_spread(bool on);
+bool      whm_mp3_spread(void);
+void      whm_mp3_spread_share(int *left_pct, int *right_pct, uint8_t *idx, uint8_t *n);
 whm_mp3_state_t whm_mp3_state(int *idx);
 const uint8_t *whm_mp3_art(void);      /* 64*64*3 RGB888 or NULL */
 void      whm_mp3_progress(uint32_t *pos_s, uint32_t *dur_s);

@@ -1054,6 +1054,35 @@ Not judged here: how it sounds. Three panels span about half a metre;
 across a room the separation is small. A width beyond L and R at the
 ends (some of the opposite channel taken away) is not built.
 
+**The music too (0.76.0-rc15).** The owner: "Can we make it so our stereo
+implementation is an option for the fleet mp3 playback as well" - and of
+what off is: "make off a proper mix of both channels". The music a panel
+decodes itself (`mp3 play`, a show - `mp3 fleet play` - or a DJ's set)
+has no sender to mix for it, so each panel mixes its own
+(`main/whm_spread.h`): the same law, its place taken from its own strip
+setting (`wander <i> <n>`: index i of n), in Q15 gains that sum to 1.0
+exactly.
+
+- OFF (the default): half of each channel, on every panel. Until rc15
+  the music went to the codec as it was decoded - the left in one slot,
+  the right in the other - and the codec (ES8311) is a one-channel DAC
+  that plays one of the two slots: the other channel of every track was
+  not heard. (Which slot: the left, by the register default its driver
+  leaves - read, not measured on a panel.) Now both slots carry the mix.
+- ON: `mp3 spread on` (saved; `mp3 spread` says this panel's share),
+  `mp3 fleet spread on|off` for every panel - the signed fleet line, as
+  `mp3 fleet vol`. The left end plays the left channel alone, the right
+  end the right, a panel between them its blend; a panel not in a strip,
+  both mixed.
+- Where: every block the player decodes, after the DJ's tee (a DJ's
+  followers get the two channels and mix their own share) and before the
+  engine - which counts samples and never looks at them; the show's sync
+  is as it was. A one-channel track is the same in both slots before and
+  after. The cast's sound does not pass here (mixed since rc8, or spread
+  by its sender, rc14).
+- It follows `wander` as it stands (read at every block), and the two
+  settings are separate: the cast's box on the page, the music's verb.
+
 **A film still downloading.** The owner: "can we improve our file reader
 so that we can start playing most filetypes while they are still
 downloading? ... its partial right now and we cannot load it". The page

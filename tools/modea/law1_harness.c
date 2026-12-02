@@ -136,6 +136,9 @@ static void whm_ltsf(const char *fmt, ...)        /* (rc12) */
     hprintf("%s", b);
 }
 static void dj_tee(const int16_t *pcm, int frames) { (void)pcm; (void)frames; }
+/* (0.76.0-rc15) the panel's mix of the two channels: no sample count in it
+   (main/whm_spread.h has its own test, tools/audio/spread_test.c) */
+static void spread_out(int16_t *pcm, int frames) { (void)pcm; (void)frames; }
 static void art_load(const track_t *t, const char *path) { (void)t; (void)path; }
 
 /* ---- law-1 ground truth: count frames consumed from the file ---- */

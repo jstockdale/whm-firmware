@@ -613,6 +613,23 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        was there when it began. An MP4 that does not start: the note says
        why (its index is at its end). Record the film's container and
        how the download wrote it (in order, or pieces).
+22. (0.76.0-rc15) The music's two channels. Three panels on rc15 in a
+    row, their strips set, a left-right test track on every card (`ffmpeg
+    -f lavfi -i sine=f=440 -f lavfi -i sine=f=880 -filter_complex
+    join=inputs=2:channel_layout=stereo -t 60 -b:a 192k lr.mp3`, then
+    `whmcast.py --upload lr.mp3`).
+    a. Before flashing, on rc14 if a panel is still on it: `mp3 play` the
+       track - record which tone is heard (the low one: the codec plays
+       the left slot, as read from its driver; the high one: the right).
+    b. Off (the default): `mp3 play` on each panel - both tones from each.
+       A stereo track that sounded thin or one-sided before is whole.
+    c. `mp3 fleet spread on`, then `mp3 fleet play <n>`: the low tone
+       from the left panel alone, the high from the right alone, both
+       from the middle; `mp3 spread` on each says its share (100/0,
+       50/50, 0/100). The show stays in step (`mp3 fleet`: the
+       followers' err under a millisecond, as before).
+    d. `mp3 fleet spread off`: both tones from every panel again.
+    PASS by ear on b-d; record a.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after

@@ -108,6 +108,19 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc14 (0.76.0-rc15): the music's two channels. MP3s the panels
+play themselves (`mp3 play`, `mp3 fleet play`, a DJ's set) now reach the
+speaker as a mix of both channels on every panel - until rc15 the two
+channels went to a one-channel codec, which plays one of them, so half of
+every stereo track was not heard. THIS CHANGES HOW MUSIC SOUNDS on a
+flashed panel: what was in the other channel is there now, and what was
+only in the one channel is 6 dB lower. And the stereo across the panels
+for the music: `mp3 fleet spread on` (saved on every panel; `off` to go
+back; `mp3 spread` says a panel's share) - the left end plays the left
+channel, the right end the right, the middle both, by each panel's place
+in the strip (`wander <i> <n>`). One new setting, off unless asked for
+(`mp3_spread`); no new key. Flash every panel.
+
 From 0.76.0-rc13 (0.76.0-rc14): the stereo across the panels; a film
 still downloading. Both are the sender's work - on the panels only the
 cast page changes. The page's sound row has a new box, `stereo across the

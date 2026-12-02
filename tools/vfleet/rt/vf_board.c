@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <stdbool.h>
 #include "esp_log.h"
 #include "vf.h"
 #include "vf_drv.h"
@@ -433,9 +435,40 @@ static double s_sum_sq;
 static uint64_t s_sum_n;
 static int s_peak;
 
+/* (0.76.0-rc15) THE SPEAKER, RECORDED - slice 2's first step: while the
+   runner's <dir>/speaker.on is there, what the firmware writes to the codec
+   goes to <dir>/speaker.s16 as it is (two slots, 16 bits; the codec's own
+   volume is the codec's - not applied here), 32 MB at most. Looked for
+   every 50 ms of writes; flushed at every write, so the runner reads it
+   once the music has stopped too. */
+static FILE *s_rec;
+static size_t s_rec_bytes;
+static int64_t s_rec_looked;
+static void speaker_rec(const int16_t *s, size_t frames, unsigned ch)
+{
+    int64_t now = vf_mono_ns();
+    if (now - s_rec_looked > 50000000LL) {
+        char p[512];
+        s_rec_looked = now;
+        bool want = access(vf_path("speaker.on", p, sizeof(p)), F_OK) == 0;
+        if (want && !s_rec) {
+            s_rec = fopen(vf_path("speaker.s16", p, sizeof(p)), "wb");
+            s_rec_bytes = 0;
+        } else if (!want && s_rec) {
+            fclose(s_rec);
+            s_rec = NULL;
+        }
+    }
+    if (s_rec && ch == 2 && s_rec_bytes < (32u << 20)) {
+        s_rec_bytes += 4 * fwrite(s, 4, frames, s_rec);
+        fflush(s_rec);
+    }
+}
+
 static void speaker_take(const int16_t *s, size_t frames, unsigned ch, uint32_t rate)
 {
     if (!rate) rate = 48000;
+    speaker_rec(s, frames, ch);
     int64_t dur = (int64_t)frames * 1000000000LL / rate;
     int64_t ring = (int64_t)(s_tx.frames ? s_tx.frames : 240) * (s_tx.descs ? s_tx.descs : 6) *
                    1000000000LL / rate;

@@ -1656,6 +1656,171 @@ def cmd_cover(a):
     coverage(os.path.join(STATE, "coverage"))
 
 
+def _tone_amp(x, f, rate):
+    """the amplitude of f Hz in the samples x (Goertzel)"""
+    import math
+    if not x:
+        return 0.0
+    w = 2 * math.cos(2 * math.pi * f / rate)
+    s1 = s2 = 0.0
+    for v in x:
+        s1, s2 = v + w * s1 - s2, s1
+    return 2.0 * math.sqrt(max(0.0, s1 * s1 + s2 * s2 - w * s1 * s2)) / len(x)
+
+
+def _tone_med(x, f, rate):
+    """the amplitude of f Hz in x as the median over its 50 ms stretches (a
+    whole number of cycles of 440 and 880 Hz at 44.1 kHz): a break in the
+    stream - an underrun's silence - spoils one stretch, not the figure"""
+    w = rate // 20
+    v = sorted(_tone_amp(x[k:k + w], f, rate) for k in range(0, len(x) - w + 1, w))
+    return v[len(v) // 2] if v else 0.0
+
+
+def cmd_music(a):
+    """(0.76.0-rc15) THE MUSIC'S TWO CHANNELS, end to end on the firmware's
+    own player: a track with 440 Hz on the left and 880 Hz on the right on
+    every panel's card, played solo and as a show (Mode A: One conducts, Two
+    and Three follow through the engine), and what each panel WRITES TO ITS
+    CODEC recorded (the virtual speaker: both slots, as written). Off: both
+    tones at half in both slots, on every panel. On: each panel's share by
+    its place - One the left alone, Two both, Three the right alone."""
+    import array
+    need_tools(["ffmpeg"])
+    rate, amp, n = 44100, 4096.0, len(PANELS)
+    src = os.path.join(STATE, "lr-440-880.mp3")
+    os.makedirs(STATE, exist_ok=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=f=440:sample_rate=%d" % rate, "-f", "lavfi", "-i", "sine=f=880:sample_rate=%d" % rate,
+                    "-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]", "-map", "[a]",
+                    "-t", "40", "-c:a", "libmp3lame", "-b:a", "192k", "-joint_stereo", "0", src], check=True)
+    for name in PANELS:                     # on every card, before the panels look
+        d = os.path.join(STATE, "panels", name, "sd", "media")
+        os.makedirs(d, exist_ok=True)
+        shutil.copy(src, os.path.join(d, "lr-440-880.mp3"))
+    fleet = start_fleet("music")
+    ok_ready, got = fleet_ready(fleet, 60)
+    if not ok_ready:
+        say("the fleet is not ready: %s" % got)
+    fails = []
+
+    def check(ok, what):
+        say(("PASS  " if ok else "FAIL  ") + what)
+        if not ok:
+            fails.append(what)
+
+    def record(secs):
+        """every panel's speaker for secs: {name: (440 Hz, 880 Hz in slot 0; the same in slot 1;
+        samples where the slots differ; seconds recorded)}"""
+        for p in fleet.panels:
+            try:
+                os.remove(os.path.join(p.dir, "speaker.s16"))
+            except OSError:
+                pass
+            open(os.path.join(p.dir, "speaker.on"), "w").close()
+        time.sleep(secs)
+        out = {}
+        for p in fleet.panels:
+            os.remove(os.path.join(p.dir, "speaker.on"))
+        time.sleep(0.3)
+        for p in fleet.panels:
+            try:
+                raw = open(os.path.join(p.dir, "speaker.s16"), "rb").read()
+            except OSError:
+                raw = b""
+            x = array.array("h")
+            x.frombytes(raw[:len(raw) // 4 * 4])
+            l, r = x[0::2], x[1::2]
+            k0 = rate // 2                  # past the first half second
+            ls, rs = l[k0:k0 + 2 * rate], r[k0:k0 + 2 * rate]
+            out[p.name] = (_tone_med(ls, 440, rate), _tone_med(ls, 880, rate), _tone_med(rs, 440, rate),
+                           _tone_med(rs, 880, rate), sum(1 for u, v in zip(l, r) if u != v), len(l) / rate)
+        return out
+
+    def near(v, w):
+        return abs(v - w) < 0.06 * amp
+
+    def fmt(res):
+        return ", ".join("%s %.0f/%.0f" % (p.name, res[p.name][0], res[p.name][1]) for p in fleet.panels)
+    one = fleet.panels[0]
+    try:
+        for i, p in enumerate(fleet.panels):
+            p.cmd("wander %d %d" % (i, n), r"wander", 5)
+        idx = {}
+        for p in fleet.panels:
+            m = p.cmd("mp3 scan", r"(?m)^\s*(\d+): lr-440-880", 10)
+            idx[p.name] = int(m.group(1)) if m else -1
+        check(all(v >= 0 for v in idx.values()), "every panel's card has the track ('mp3 scan': %s)" % idx)
+        # ---- off: solo on each panel
+        for p in fleet.panels:
+            p.cmd("mp3 spread off", r"mp3 spread: off", 5)
+            p.cmd("mp3 play %d" % idx[p.name], r"playing \[", 8)
+        time.sleep(1.0)
+        off = record(3.2)
+        for p in fleet.panels:
+            p.cmd("mp3 stop", r"mp3", 5)
+        check(all(off[p.name][5] > 2.6 and off[p.name][4] == 0 and near(off[p.name][0], amp / 2) and
+                  near(off[p.name][1], amp / 2) for p in fleet.panels),
+              "(rc15) off (the default), each panel playing alone: what it writes to its codec is both "
+              "channels mixed - 440 and 880 Hz each at half, the same in both slots (440/880 Hz: %s; a "
+              "tone alone is %d)" % (fmt(off), amp))
+        # ---- on: the show - One conducts, Two and Three follow through the engine
+        one.cmd("mp3 fleet spread on", r"mp3 fleet spread: on on every unit", 6)
+        time.sleep(1.5)
+        one.cmd("mp3 fleet play %d" % idx[one.name], r"conducting", 10)
+        time.sleep(5.0)                     # the downbeat, the followers settled
+        on = record(3.2)
+        fol = []
+        for p in fleet.panels[1:]:          # the followers' own word on their sync
+            with p.lk:
+                e = [x for _, x in p.lines if "[A] F err=" in x]
+            m = re.search(r"err=([+-][\d.]+)ms", e[-1]) if e else None
+            fol.append(float(m.group(1)) if m else None)
+        want = [(amp * (n - 1 - i) / (n - 1), amp * i / (n - 1)) for i in range(n)]
+        check(all(on[p.name][5] > 2.6 and on[p.name][4] == 0 and near(on[p.name][0], want[i][0]) and
+                  near(on[p.name][1], want[i][1]) for i, p in enumerate(fleet.panels)),
+              "(rc15) 'mp3 fleet spread on' and a show ('mp3 fleet play'): each panel writes its share "
+              "by its place in the strip - One the left (440 Hz) alone, Three the right (880 Hz) alone, "
+              "Two both at half - in both slots (440/880 Hz: %s)" % fmt(on))
+        check(all(x is not None and abs(x) < 2.0 for x in fol),
+              "(rc15) ...the show in step all the same: the followers' own error %s ms (the engine "
+              "sees sample counts, not the mix)" % ", ".join("%+.2f" % x if x is not None else "?"
+                                                             for x in fol))
+        one.cmd("mp3 fleet stop", r"mp3", 6)
+        time.sleep(1.0)
+        # ---- off again, the show: every panel the mix
+        one.cmd("mp3 fleet spread off", r"mp3 fleet spread: off on every unit", 6)
+        time.sleep(1.5)
+        one.cmd("mp3 fleet play %d" % idx[one.name], r"conducting", 10)
+        time.sleep(5.0)
+        off2 = record(3.2)
+        one.cmd("mp3 fleet stop", r"mp3", 6)
+        check(all(off2[p.name][5] > 2.6 and off2[p.name][4] == 0 and near(off2[p.name][0], amp / 2) and
+                  near(off2[p.name][1], amp / 2) for p in fleet.panels),
+              "(rc15) off again, the same show: every panel both channels mixed (440/880 Hz: %s)" % fmt(off2))
+        # ---- on, a DJ's set (Mode B): One decodes and streams the two
+        # channels; Two and Three, idle, tune in and each mixes its own share
+        one.cmd("mp3 fleet spread on", r"mp3 fleet spread: on on every unit", 6)
+        time.sleep(1.5)
+        one.cmd("mp3 dj %d" % idx[one.name], r"dj|playing", 10)
+        time.sleep(6.0)
+        dj = record(3.2)
+        one.cmd("mp3 dj stop", r"dj: stopped", 6)
+        time.sleep(1.0)
+        one.cmd("mp3 fleet spread off", r"mp3 fleet spread: off on every unit", 6)
+        time.sleep(1.5)
+        check(all(dj[p.name][5] > 2.6 and dj[p.name][4] == 0 and near(dj[p.name][0], want[i][0]) and
+                  near(dj[p.name][1], want[i][1]) for i, p in enumerate(fleet.panels)),
+              "(rc15) on, a DJ's set ('mp3 dj': One streams what it decodes, the others tune in): the "
+              "stream carries the two channels and each follower mixes its own share - Two both at "
+              "half, Three the right alone; One, the DJ, the left alone (440/880 Hz: %s)" % fmt(dj))
+    finally:
+        snapshot(fleet, os.path.join(fleet.run_dir, "end.png"))
+        fleet.stop()
+    say("the run: %s - %s" % (fleet.run_dir, "ALL PASS" if not fails else "%d FAIL" % len(fails)))
+    sys.exit(1 if fails else 0)
+
+
 def cmd_reset(a):
     for d in ("panels", "gcov", "cov-work"):
         shutil.rmtree(os.path.join(STATE, d), ignore_errors=True)
@@ -1978,6 +2143,30 @@ def cmd_cast(a):
               "POST ?v=%d on One sets every panel (%s -> %s, the signed fleet line); without the "
               "token, out of range, with no v or by another method nothing changes (%s)" % (
                   g0[1], v_new, v_was, v_now, refused))
+        # (0.76.0-rc15) the stereo across the panels for the music: 'mp3 fleet
+        # spread on' on One is every panel's 'mp3 spread on' (the signed
+        # fleet line), each saying its own share by its place in the strip
+        def spread_says():
+            out = []
+            for p in fleet.panels:
+                m = p.cmd("mp3 spread", r"mp3 spread: [^\r\n]*", 5)
+                out.append(m.group(0) if m else "")
+            return out
+        sp0 = spread_says()
+        one.cmd("mp3 fleet spread on", r"mp3 fleet spread: on on every unit", 6)
+        time.sleep(2.0)
+        sp1 = spread_says()
+        one.cmd("mp3 fleet spread off", r"mp3 fleet spread: off on every unit", 6)
+        time.sleep(2.0)
+        sp2 = spread_says()
+        want = ["mp3 spread: on - this unit, %d of 3 in the strip, plays %d%% of the left and %d%% of the right"
+                % (i + 1, l, r) for i, (l, r) in enumerate(((100, 0), (50, 50), (0, 100)))]
+        check(len(fleet.panels) == 3 and all("off - every unit plays both channels mixed" in x for x in sp0 + sp2)
+              and sp1 == want,
+              "(rc15) the music's stereo across the panels: off, every panel says both channels mixed; "
+              "'mp3 fleet spread on' on One and each says its share by its place - One 100%% of the "
+              "left, Two half of each, Three 100%% of the right; off again, all mixed (%s)" % (
+                  "; ".join(x[x.find("plays"):] for x in sp1)))
         vol_http("POST", "/stream/volume?v=%d" % v_was[0])      # as it was
         time.sleep(1.5)
         airs = []
@@ -2025,6 +2214,9 @@ def main():
     ca.add_argument("--fps", type=int, default=15)
     ca.add_argument("--secs", type=int, default=8)
     ca.set_defaults(fn=cmd_cast)
+    mu = sub.add_parser("music", help="the music's two channels: a left/right track played solo and "
+                        "as a show, each panel's speaker recorded (0.76.0-rc15)")
+    mu.set_defaults(fn=cmd_music)
     ga = sub.add_parser("gallery", help="what the panels show, as PNGs: the screens, the "
                         "walker, wander, the fire's modes (0.76.0)")
     ga.add_argument("--out", default="docs/img", help="the folder (default: docs/img)")

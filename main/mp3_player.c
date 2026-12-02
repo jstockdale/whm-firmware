@@ -45,6 +45,8 @@
 #include "freertos/semphr.h"
 #include "storage_test.h"
 #include "settings.h"
+#include "ui.h"                           /* (rc15) this panel's place in the strip */
+#include "whm_spread.h"                   /* (rc15) the stereo across the panels */
 
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_ONLY_MP3
@@ -82,6 +84,33 @@ static int s_cur = -1;
 static volatile whm_mp3_state_t s_state = WHM_MP3_STOPPED;
 static QueueHandle_t s_q = NULL;
 static uint8_t s_vol = 70;
+
+/* (0.76.0-rc15) THE MUSIC'S TWO CHANNELS. The owner: "Can we make it so our
+   stereo implementation is an option for the fleet mp3 playback as well" -
+   and, of what "off" is: "make off a proper mix of both channels".
+   Until rc15 the music went to the codec as it was decoded - two channels -
+   and the codec (ES8311) is a one-channel DAC: it plays one of the two
+   slots (the left, by its register's default as its driver leaves it; not
+   measured on a panel), so the other channel of every track was not heard.
+   Now every block is this panel's mix of the two, in both slots
+   (whm_spread.h): OFF, half of each - on every panel; ON ('mp3 spread on',
+   saved; 'mp3 fleet spread on' for all), this panel's share by its place
+   in the strip ('wander <i> <n>') - the left end the left alone, the right
+   end the right alone, the middle both. Where the blocks meet the engine
+   (the decode loop, a DJ's follower), after the DJ's tee - its followers
+   get the two channels and mix their own. The engine and its laws see
+   sample counts only: untouched. A one-channel track is the same in both
+   slots before and after; the live lane's sound comes mixed (rc8) or
+   spread by its sender (rc14) and does not pass here. */
+static volatile uint8_t s_spread;         /* NVS mp3_spread: 1 = by this panel's place */
+static void spread_out(int16_t *pcm, int frames)
+{
+    uint8_t idx = 0, n = 1;
+    if (s_spread) whm_ui_wander_get(&idx, &n, NULL);
+    int32_t a, b;
+    whm_spread_gains(s_spread != 0, idx, n, &a, &b);
+    whm_spread_mix(pcm, frames, a, b);
+}
 
 static uint8_t *s_art = NULL;            /* 64*64*3, PSRAM */
 static bool s_art_valid = false;
@@ -573,6 +602,7 @@ static void bf_pump_task(void *arg)
                     s_bf.pcm[2 * k + 1] = s_bf.ring[2 * p + 1];
                 }
                 s_bf.ridx += want;
+                spread_out(s_bf.pcm, want);       /* (rc15) the DJ's two channels: this panel's mix */
                 eng_write(s_bf.pcm, want);
             }
             if (s_e.fault) {              /* the engine lost the stream's
@@ -2344,6 +2374,10 @@ static bool pump(void)
             out = s_pcm2;
         }
         dj_tee(out, samples);
+        /* (rc15) two channels: this panel's mix of them, in both slots (the
+           tee above carries the two as decoded; a one-channel track is in
+           both slots already) */
+        if (fi.channels != 1) spread_out(s_pcm, samples);
         eng_write(out, samples);
     } else if (fi.hz > 0 && s_eng_mode != ENG_OFF && s_e.armed) {
         /* LAW 1 AT THE SEAM (0.73.3 - found by the adversarial review,
@@ -3007,6 +3041,9 @@ esp_err_t whm_mp3_init(void)
     uint32_t v = 70;
     whm_settings_get_u32("mp3_vol", &v);
     s_vol = (uint8_t)(v > 100 ? 100 : v);
+    uint8_t sp8 = 0;                      /* (rc15) off unless asked for */
+    (void)whm_settings_get_u8("mp3_spread", &sp8);
+    s_spread = sp8 ? 1 : 0;
     s_q = xQueueCreate(8, sizeof(cmd_t));
     if (!s_q) return ESP_ERR_NO_MEM;
     /* minimp3's decode locals + the codec-open call chain need real
@@ -3069,6 +3106,24 @@ void whm_mp3_toggle(void)
 }
 void whm_mp3_set_vol(uint8_t pct) { post(OP_VOL, pct > 100 ? 100 : pct); }
 uint8_t whm_mp3_vol(void) { return s_vol; }
+/* (rc15) the stereo across the panels, for the music this panel decodes */
+void whm_mp3_set_spread(bool on)
+{
+    s_spread = on ? 1 : 0;
+    (void)whm_settings_set_u8("mp3_spread", on ? 1 : 0);
+}
+bool whm_mp3_spread(void) { return s_spread != 0; }
+void whm_mp3_spread_share(int *left_pct, int *right_pct, uint8_t *idx, uint8_t *n)
+{
+    uint8_t i = 0, c = 1;
+    whm_ui_wander_get(&i, &c, NULL);
+    int32_t a, b;
+    whm_spread_gains(s_spread != 0, i, c, &a, &b);
+    if (left_pct) *left_pct = (int)((a * 100 + 16384) >> 15);
+    if (right_pct) *right_pct = (int)((b * 100 + 16384) >> 15);
+    if (idx) *idx = i;
+    if (n) *n = c;
+}
 
 const uint8_t *whm_mp3_art(void) { return s_art_valid ? s_art : NULL; }
 

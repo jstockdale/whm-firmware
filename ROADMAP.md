@@ -194,6 +194,11 @@ the walker; OTA, SSH, reboots).
   sounds at half a metre's width (a width beyond L and R is not built);
   whether a one-channel stream costs a panel less to decode; a torrent's
   pieces out of order (plays to the first gap).
+  0.76.0-rc15: the music's two channels - each panel mixes what it
+  decodes: both channels on every panel (the one-channel codec played
+  one of the two), or its share by its place in the strip (mp3 fleet
+  spread on). The virtual fleet records what a panel writes to its codec
+  (vfleet.py music: slice 2's first step). Open: by ear (BENCH 22).
   Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-16).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's
