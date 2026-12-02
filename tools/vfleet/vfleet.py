@@ -1680,12 +1680,15 @@ def _media_counts(p):
     p.wait(r"^upload: PUT /media", m, 6)
     t = "\n".join(p.since(m))
     r = re.search(r"frames ready (\d+) shown (\d+) skipped (\d+)", t)
-    pk = re.search(r"packets: (\d+) in, (\d+) played", t)
+    pk = re.search(r"packets: (\d+) in, (\d+) played, (\d+) concealed, \d+ late, \d+ twice, (\d+) refused", t)
     dn = re.search(r"direct: (\d+) of them stamped here", t)
     di = re.search(r"direct: (\d+) of them sent here", t)
     fan = re.search(r"^fan-out: (\d+) sent", t, re.M)
     ln = re.search(r"lines: (\d+) decoded ahead of their line, (\d+) on it", t)   # (rc11)
     return {"shown": int(r.group(2)) if r else -1, "pk_in": int(pk.group(1)) if pk else 0,
+            # (rc14) the sound played, concealed, refused
+            "pk_played": int(pk.group(2)) if pk else 0, "pk_plc": int(pk.group(3)) if pk else 0,
+            "pk_ref": int(pk.group(4)) if pk else 0,
             "dn": int(dn.group(1)) if dn else 0, "di": int(di.group(1)) if di else 0,
             "fan": int(fan.group(1)) if fan else 0,
             "ahead": int(ln.group(1)) if ln else 0, "online": int(ln.group(2)) if ln else 0}
@@ -1719,12 +1722,17 @@ def cmd_cast(a):
         # (rc9) strips and direct: stamped by whmcast (the fleet's clock, every
         # panel sent its own - One too); ingest: rc8's way (--clock ingest);
         # relayed: --relay
-        for mode in ("strips", "direct", "ingest", "relayed"):
+        # (rc14) spread: the stereo across the panels - a one-channel stream a
+        # panel, taken and played by the firmware's own sound code
+        snd_by = {}
+        for mode in ("strips", "spread", "direct", "ingest", "relayed"):
             before = {p.name: _media_counts(p) for p in fleet.panels}
             cmd = [sys.executable, "-I", os.path.join(REPO, "tools", "whmcast.py"), "--host",
                    one.ip, "--file", clip, "--size", "192x64", "--fps", str(a.fps)]
             if mode == "relayed":
                 cmd.append("--relay")
+            elif mode == "spread":
+                cmd.append("--spread")
             elif mode == "direct":
                 cmd.append("--whole")           # (rc8) rc7's way: every panel the whole frame
             elif mode == "ingest":
@@ -1764,6 +1772,22 @@ def cmd_cast(a):
                       mode, ", ".join("%s %d" % (p.name, d[p.name]["shown"]) for p in fleet.panels)))
             check(all(d[p.name]["pk_in"] > 0 for p in fleet.panels),
                   "%s: every panel took the sound" % mode)
+            snd_by[mode] = d
+            if mode == "spread":                 # (rc14)
+                st_, sp_ = snd_by.get("strips", {}), d
+                check("the stereo across the panels: One 100% L + 0% R, Two 50% L + 50% R, Three 0% L + 100% R"
+                      in out and all(
+                          sp_[p.name]["pk_ref"] == 0 and sp_[p.name]["pk_in"] >= 0.95 * st_[p.name]["pk_in"] and
+                          sp_[p.name]["pk_played"] >= 0.95 * sp_[p.name]["pk_in"] and
+                          sp_[p.name]["pk_plc"] <= st_[p.name]["pk_plc"] + 5 for p in fleet.panels),
+                      "(rc14) the stereo across the panels, on the firmware's own sound code: each panel "
+                      "its own one-channel stream (One the left, Two both, Three the right) - taken, none "
+                      "refused, and played as the two-channel stream was (packets in/played/concealed: "
+                      "%s; the two-channel cast before it: %s)" % (
+                          ", ".join("%s %d/%d/%d" % (p.name, sp_[p.name]["pk_in"], sp_[p.name]["pk_played"],
+                                                     sp_[p.name]["pk_plc"]) for p in fleet.panels),
+                          ", ".join("%s %d/%d/%d" % (p.name, st_[p.name]["pk_in"], st_[p.name]["pk_played"],
+                                                     st_[p.name]["pk_plc"]) for p in fleet.panels)))
             if watch:                            # (rc9) what the watcher saw
                 try:
                     wjs = json.load(open(wj))
@@ -1781,7 +1805,7 @@ def cmd_cast(a):
                       in out and "1500 ms ahead (rc9's" not in out,
                       "strips: (rc10) every panel said its ring (34 frames, 1500 ms ahead) and "
                       "whmcast's lead fits it: %d ms at %d fps" % (lw, a.fps))
-            if mode in ("direct", "strips"):     # (rc9) stamped by whmcast
+            if mode in ("direct", "strips", "spread"):     # (rc9) stamped by whmcast
                 # (rc11) THE STREAM: one upload a panel; its last record ends
                 # the cast on every panel at one TSF; frames decoded ahead
                 ends = []
@@ -1805,9 +1829,9 @@ def cmd_cast(a):
                       "%s: (rc11) the frames were decoded ahead of their line (%d of %d shown; %d "
                       "on their line)" % (mode, tot_ah, tot_sh, tot_on))
                 check("stamped: whmcast keeps the clock" in out and "sent to One" in out and
-                      (("each its own strip (One 0, Two 1, Three 2)" in out) == (mode == "strips")),
+                      (("each its own strip (One 0, Two 1, Three 2)" in out) == (mode in ("strips", "spread"))),
                       "%s: whmcast says so%s, and what each panel took" % (
-                          mode, " - each panel its own strip" if mode == "strips" else ""))
+                          mode, " - each panel its own strip" if mode in ("strips", "spread") else ""))
                 check(d[one.name]["dn"] == 0 and d[one.name]["fan"] == 0 and
                       all(d[p.name]["di"] >= acc * 0.9 for p in fleet.panels),
                       "%s: stamped by whmcast - every panel, One too, was sent its frames (%s); One "

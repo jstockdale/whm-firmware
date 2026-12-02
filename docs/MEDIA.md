@@ -1030,8 +1030,10 @@ code is rc13's - their packet check takes a one-channel stream as it
 takes a two-channel one, and their decoder was already asked for one
 channel. Every stream runs on the one sample clock: the same stream id,
 the same first sample and count in each bundle, the same pre-skip (312).
-Whether a one-channel stream is cheaper for a panel to decode than the
-two-channel one mixed down (`decode` in `media sound`) is not measured.
+The virtual fleet's panels - the firmware's own sound code - take and
+play such streams as they play the two-channel one. Whether one is
+cheaper for a panel to decode than the two-channel one mixed down
+(`decode` in `media sound`) is not measured.
 
 - `whmcast.py --file ... --spread`: a coder a panel (ffmpeg's `pan`
   after the usual downmix to stereo), each panel's bundles its own.
