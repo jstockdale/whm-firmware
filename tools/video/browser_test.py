@@ -40,6 +40,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -62,7 +63,7 @@ except ImportError:
 import io
 import random
 sys.path.insert(0, HERE)
-from fake_panel import FakePanel  # noqa: E402
+from fake_panel import FakePanel, panel_pcm, tone_amp  # noqa: E402
 
 fails = 0
 
@@ -133,6 +134,7 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160
                 "-t", "6", "-c:v", "libvpx", "-c:a", "libopus", "-b:a", "192k", "-y", clipa], check=True)
 ROOT = os.path.abspath(os.path.join(SRC, ".."))
 dec = os.path.join(tmp, "opusdec")
+OPUS_DEC = dec                    # (rc14) 'dec' is a result's name further down
 
 
 def build_dec():
@@ -827,6 +829,94 @@ try:
         finally:
             srv2b.terminate()
             srv2b.wait()
+        # ---- 4c: (0.76.0-rc14) A FILM STILL DOWNLOADING, from the page: whmcast
+        # --serve --media-dir lists the folder's films; the page picks the
+        # one being written (a quarter there, the rest arriving over 12 s)
+        # and plays whmcast's remux of it - on past what was there when it
+        # began, to the panel too, saying how far the download has got
+        mdir = os.path.join(tmp, "films")
+        os.makedirs(mdir)
+        long_ = os.path.join(tmp, "long.mkv")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f",
+                        "lavfi", "-i", "sine=f=440:sample_rate=48000", "-t", "24", "-c:v", "libx264", "-g",
+                        "25", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-y", long_], check=True)
+        ldata = open(long_, "rb").read()
+        gfile = open(os.path.join(mdir, "arriving.mkv"), "wb")
+        gfile.write(ldata[:len(ldata) // 4])
+        gfile.flush()
+
+        def feed():
+            off, n = len(ldata) // 4, max(1, int(len(ldata) * 0.75 / 120))
+            while off < len(ldata):
+                gfile.write(ldata[off:off + n])
+                gfile.flush()
+                off += n
+                time.sleep(0.1)
+            gfile.close()
+        port2c = free_port()
+        srv2c = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
+                                  "127.0.0.1:%d" % fp.port, "--serve", str(port2c), "--token", fp.token,
+                                  "--media-dir", mdir], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True)
+        try:
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port2c), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            pg2 = b.new_page()
+            errs2 = []
+            pg2.on("pageerror", lambda e: errs2.append(str(e)))
+            pg2.goto("http://localhost:%d/live" % port2c)
+            pg2.wait_for_selector("#dk:not(.hide)", timeout=5000)
+            row = pg2.evaluate("[document.getElementById('dkn').textContent,"
+                               "[...document.getElementById('dks').options].map(o=>o.textContent)]")
+            threading.Thread(target=feed, daemon=True).start()
+            n0 = fp.stats()["frames"]
+            with fp.lock:
+                fp.sound.clear()
+            pg2.click("#dkp")
+            pg2.wait_for_selector("#go:enabled", timeout=10000)
+            note = txt(pg2, "#fsn")
+            pg2.click("#go")
+            time.sleep(3.0)
+            tm_mid = txt(pg2, "#tm")
+            pg2.evaluate("(()=>{const s=document.getElementById('seek');s.value=950;"
+                         "s.dispatchEvent(new Event('input'))})()")     # beyond what is there: held inside it
+            time.sleep(1.5)
+            vs_seek = pg2.evaluate("document.getElementById('v').src")
+            pg2.evaluate("(()=>{const s=document.getElementById('seek');s.value=0;"
+                         "s.dispatchEvent(new Event('input'))})()")
+            time.sleep(11.0)
+            ct = pg2.evaluate("document.getElementById('v').currentTime")
+            tm_end = txt(pg2, "#tm")
+            pg2.click("#go")
+            time.sleep(0.5)
+            with fp.lock:
+                npk = sum(x[3] for x in fp.sound)
+            m = re.search(r"[?&]t=([\d.]+)", vs_seek)
+            check(row[0] == "films" and len(row[1]) == 1 and row[1][0].startswith("arriving.mkv") and
+                  "downloading" in row[1][0],
+                  "(rc14) --media-dir on the page: the folder's name and its film, marked as downloading "
+                  "(%r)" % (row,))
+            check("Read from the disk by whmcast while it downloads" in note and "AC3" in note and
+                  "converted to Opus" in note and "downloaded to about" in tm_mid and
+                  fp.stats()["frames"] - n0 >= 60 and npk >= 300,
+                  "(rc14) ...picked while a quarter of it is there: the page plays whmcast's remux and "
+                  "casts it - %d frames and %d sound packets to the panel - and says how far the "
+                  "download has got (%r; %r)" % (fp.stats()["frames"] - n0, npk, note[:70], tm_mid))
+            check(m is not None and float(m.group(1)) < 21.0,
+                  "(rc14) ...a seek to 95%% while less is there is held inside what has arrived "
+                  "(the remux asked from %s s of 24, not 22.8)" % (m.group(1) if m else "?"))
+            check(ct > 8.0 and "downloaded" not in tm_end and not errs2,
+                  "(rc14) ...and it plays on past what was there when it began (a quarter: 6 s) - "
+                  "%.1f s, 11 s after a seek back to the start; the download whole, the note gone (%r)" % (
+                      ct, tm_end))
+            pg2.close()
+        finally:
+            srv2c.terminate()
+            srv2c.wait()
         # ---- 5: (0.76.0-rc7) THE DIRECT LANE via --serve: the page's frames
         # and sound go to One (the ingest, &direct=1) and from whmcast to Two
         # and Three themselves, due at One's tsf, via One, One's seq
@@ -951,7 +1041,7 @@ try:
         srv5 = subprocess.Popen([sys.executable, "-I", os.path.join(TOOLS, "whmcast.py"), "--host",
                                  "127.0.0.1:%d" % one.port, "--serve", str(port5), "--token", one.token],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        so5, st5, q5, snap5 = "", "", [], {}
+        so5, st5, q5, snap5, sn5, spk = "", "", [], {}, {}, {}
         try:
             for _ in range(50):
                 try:
@@ -993,6 +1083,44 @@ try:
             q5.append((txt(pg5, "#er"), txt(pg5, "#pill")))
             pg5.click("#go")
             time.sleep(1.0)
+            # (0.76.0-rc14) THE STEREO ACROSS THE PANELS, from the page: the
+            # box ticked, a coder a strip in the worker, each panel its own
+            # one-channel stream by its place - 440 Hz (the clip's left) on
+            # One alone, 880 Hz (its right) on Three alone, both at half on
+            # Two, as every panel plays them with the box clear
+            clip_lr = os.path.join(tmp, "clip_lr.webm")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f",
+                            "lavfi", "-i", "sine=f=440:sample_rate=48000", "-f", "lavfi", "-i",
+                            "sine=f=880:sample_rate=48000", "-filter_complex",
+                            "[1:a][2:a]join=inputs=2:channel_layout=stereo[a]", "-map", "0:v", "-map", "[a]",
+                            "-t", "40", "-c:v", "libvpx", "-c:a", "libopus", "-b:a", "192k", "-y", clip_lr],
+                           check=True)       # long: the film does not loop in a measured second
+            pg5.set_input_files("#bf", clip_lr)
+            pg5.wait_for_selector("#go:enabled", timeout=5000)
+            time.sleep(0.5)
+            for tick in (False, True):
+                if tick:
+                    pg5.check("#spx")
+                for f in (one, two, three):
+                    with f.lock:
+                        f.sound.clear()
+                pg5.click("#go")
+                time.sleep(5.0)
+                sn5[tick] = txt(pg5, "#sn")
+                pg5.click("#go")
+                time.sleep(1.2)
+                for f in (one, two, three):
+                    with f.lock:
+                        sx = list(f.sound)
+                    v = [p for x in sx for p in x[5]]
+                    pcm = panel_pcm(OPUS_DEC, v) if have_dec and v else b""
+                    # one stream, every sample counted: its ids, and the bundles not
+                    # begun where the one before ended
+                    whole = (len({x[0] for x in sx}), sum(1 for k in range(len(sx) - 1)
+                                                         if sx[k + 1][1] != sx[k][1] + 960 * sx[k][3]))
+                    spk[(tick, f.name)] = (len(v), all(p[0] & 4 for p in v) if v else None,
+                                           tone_amp(pcm, 440), tone_amp(pcm, 880), whole)
+            pg5.uncheck("#spx")
             pg5.close()
         finally:
             srv5.terminate()
@@ -1047,6 +1175,27 @@ try:
               "(rc12) the page knows when a panel stops: Two deaf for 5.5 s - whmcast's answer names it, "
               "the page says NOT SHOWING in red and 'panels quiet', One and Three are not named; Two "
               "back, the notice goes (%r -> %r -> %r)" % tuple((e[:60], pl) for e, pl in (q5 + [("", "")] * 3)[:3]))
+        full = 2.0 * spk.get((False, "Two"), (0, 0, 0, 0))[2] or 1.0   # a tone alone on its side
+        near = lambda v, w: abs(v - w) < 0.15 * full                   # noqa: E731
+        g = lambda t, n: spk.get((t, n), (0, None, -1e9, -1e9, (0, 0)))   # noqa: E731
+        check(all(g(False, n)[0] >= 150 and g(False, n)[1] is True and near(g(False, n)[2], full / 2) and
+                  near(g(False, n)[3], full / 2) for n in ("One", "Two", "Three")) and
+              "stereo across" not in sn5.get(False, "x"),
+              "(rc14) the box clear: every panel the one two-channel stream - 440 and 880 Hz each at "
+              "half on all three, as before (%s)" % ", ".join(
+                  "%s %.0f/%.0f" % (n, g(False, n)[2], g(False, n)[3]) for n in ("One", "Two", "Three")))
+        check(all(g(True, n)[0] >= 150 and g(True, n)[1] is False and g(True, n)[4] == (1, 0)
+                  for n in ("One", "Two", "Three")) and
+              near(g(True, "One")[2], full) and near(g(True, "One")[3], 0) and
+              near(g(True, "Two")[2], full / 2) and near(g(True, "Two")[3], full / 2) and
+              near(g(True, "Three")[2], 0) and near(g(True, "Three")[3], full) and
+              "(stereo across 3 panels)" in sn5.get(True, ""),
+              "(rc14) 'stereo across the panels' ticked: each panel its own one-channel stream from the "
+              "page - One the left (440 Hz) alone, Three the right (880 Hz) alone, Two both at half; "
+              "one stream each, every sample counted; the page says so (440/880 Hz: %s; full %.0f; "
+              "streams and breaks %s; %r)" % (", ".join(
+                  "%s %.0f/%.0f" % (n, g(True, n)[2], g(True, n)[3]) for n in ("One", "Two", "Three")),
+                  full, [g(True, n)[4] for n in ("One", "Two", "Three")], sn5.get(True, "")[:60]))
         for f in (one, two, three):
             f.strip, f.clock = None, False
             f.close()

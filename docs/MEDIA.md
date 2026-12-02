@@ -999,6 +999,104 @@ established. Two cures, each enough alone here:
 
 Not tried: HEVC (this Chromium decodes none in software), and Firefox.
 
+### The stereo across the panels; a film still downloading (0.76.0-rc14)
+
+**The stereo across the panels.** Every panel has one speaker, and until
+rc14 every panel played the same thing: the two channels mixed. The
+owner: "Let's do a smart stereo mix across the soundbar ... anchor a
+virtual center for the stereo imaging and do a smart mixdown in the
+center, and then give me stereo separation across however many panels we
+have" - optional: "without it, the panels keep the current stereo
+mixdown mono across the fleet".
+
+A panel's place in the strip, left to right, is p in -1..+1 - evenly
+spaced, by its strip's rank among the strips the panels show (`wander
+<i> <n>`). It plays
+
+    out = (1 - p)/2 * L + (1 + p)/2 * R
+
+- the middle, (L+R)/2, which is what every panel plays without this, and
+p times the side, (R-L)/2. The middle panel plays exactly today's mix;
+the left end the left channel alone, the right end the right alone;
+between them the blend is linear. What is panned to the centre - a voice
+- is as loud on every panel as it is today, so the centre stays where it
+was; what is panned to a side leans to that side. Two panels are L and
+R; three L, both, R; four 100, 67, 33 and 0% of the left; one stays
+mono. The two gains sum to 1: nothing clips that did not clip in L or R.
+
+The mix is the sender's, as each panel's 64 columns are: each panel is
+sent its own stream, coded as ONE channel (96 kbit/s). The panels' sound
+code is rc13's - their packet check takes a one-channel stream as it
+takes a two-channel one, and their decoder was already asked for one
+channel. Every stream runs on the one sample clock: the same stream id,
+the same first sample and count in each bundle, the same pre-skip (312).
+Whether a one-channel stream is cheaper for a panel to decode than the
+two-channel one mixed down (`decode` in `media sound`) is not measured.
+
+- `whmcast.py --file ... --spread`: a coder a panel (ffmpeg's `pan`
+  after the usual downmix to stereo), each panel's bundles its own.
+- The page: the box `stereo across the panels` in the sound row (off
+  unless ticked; kept with the page's other settings). The cast worker
+  runs a coder a strip and sends a bundle a strip (`POST /stream/audio
+  ...&x=<strip>`); `GET /stream/lane` names the strips to mix for
+  (`spread`).
+- Only where whmcast stamps (every panel on rc9 or later) and every
+  panel shows a strip; else every panel gets the mono mix as before, and
+  whmcast - or the page, in the sound's line - says so. A page served by
+  a panel itself (no whmcast) cannot: that panel sends one stream on to
+  the rest.
+- What plays at the computer (`here, in step with them`) stays two
+  channels.
+
+Not judged here: how it sounds. Three panels span about half a metre;
+across a room the separation is small. A width beyond L and R at the
+ends (some of the opposite channel taken away) is not built.
+
+**A film still downloading.** The owner: "can we improve our file reader
+so that we can start playing most filetypes while they are still
+downloading? ... its partial right now and we cannot load it". The page
+cannot read such a file at all: once a file changes after it was picked,
+the browser refuses every read of it (tried in Chromium: a picked file
+read, grown by one write, then `NotReadableError`), and a download
+changes it all the time - the page's own player and the lending to
+whmcast both fail at the first read.
+
+So whmcast reads it: `whmcast.py --serve <port> --media-dir <folder>`
+names the one folder it may read films from. The page lists them (`GET
+/media/dir`: the folder's and one level under it, the newest first, the
+ones being written marked) under the source buttons, and picks one by
+its name in that listing (`POST /media/open {"disk": name}`) - never a
+path of the page's making; a name not in the listing, a link out of the
+folder, a hidden file: 404; another site's page: 403, as for every
+`/media/` path. From then on it is a film as a lent one is: probed,
+remuxed from a time, its sound converted if the browser cannot decode it
+(or copied as it is where it can) - ffmpeg reading it through
+`/media/f/<id>` as before, whmcast answering from the disk. The page
+always plays the remux (it has no file of its own to play).
+
+What "still downloading" asks of those reads:
+- The file's size is said as what it WILL be - a Matroska file says so
+  in its first bytes (the Segment's size) - so ffmpeg does not take
+  today's end for the film's. A growing file that does not say (an MP4,
+  a transport stream) is read as open-ended.
+- A read that begins beyond what is there fails at once (416): ffmpeg's
+  look for a Matroska file's index at its end, which it then does
+  without.
+- A read that reaches what is there waits for the download, while the
+  file still grows (20 s without a byte is "no longer"): the film plays
+  on into what arrives.
+- "What is there" is the file's first run of data: of a sparse file (a
+  torrent's, its pieces out of order) it reaches to the first hole
+  (`SEEK_HOLE`; a filesystem that reports none counts the whole file).
+- The page asks how much is there every 2 s (`GET /media/have`), shows
+  it beside the time (`downloaded to about 0:42` - by bytes, so about),
+  and holds a seek inside it.
+
+Not cured: an MP4 whose index is at its end cannot start before it is
+whole (the page says so); a torrent's pieces out of order play to the
+first gap and wait there (sequential download in the client avoids it);
+a picture codec the browser cannot decode stays undecoded.
+
 ### The frames
 
 - **JPEG** (`e=jpeg`): baseline (SOF0/SOF1), 8 bits, 1 or 3 components,

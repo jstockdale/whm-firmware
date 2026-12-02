@@ -592,6 +592,27 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
     0:00), on the panels too. FAIL: the picture stands still, or the time
     counts from 0:00 - record the file's container and codecs (`ffprobe
     <file>`), and the browser's version.
+21. (0.76.0-rc14) The stereo across the panels; a film still downloading.
+    Three panels on rc14 in a row, their strips set; rc14's whmcast.
+    a. The stereo. The page through `--serve`, a film with a wide mix (or
+       a left-right test: `ffmpeg -f lavfi -i sine=f=440 -f lavfi -i
+       sine=f=880 -filter_complex join=inputs=2:channel_layout=stereo
+       -t 30 lr.wav`). The box clear: the same on every panel. Ticked:
+       the left tone from the left panel alone, the right from the right,
+       both from the middle; a voice in the centre from all three as
+       before. The sound's line reads `(stereo across 3 panels)`. PASS by
+       ear; record whether the separation is enough at the usual
+       distance (a width control is the follow-up if not).
+    b. Its cost. `media sound` on a panel with the box clear and ticked:
+       record `decode ... ms a packet` both ways.
+    c. A film still downloading. Start whmcast with `--media-dir
+       ~/Downloads`, begin a download (sequential, if it is a torrent),
+       and pick the film under the source buttons while it is marked
+       `downloading`: PASS: it starts, the time reads `downloaded to
+       about ...`, a seek stays inside that, and it plays on past what
+       was there when it began. An MP4 that does not start: the note says
+       why (its index is at its end). Record the film's container and
+       how the download wrote it (in order, or pieces).
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after

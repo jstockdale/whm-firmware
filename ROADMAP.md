@@ -187,6 +187,13 @@ the walker; OTA, SSH, reboots).
   browser's clock from 0 after a seek): the remux says the film's length,
   and the page puts the clock at the stream's start itself. Not tried:
   HEVC, Firefox.
+  0.76.0-rc14: the stereo across the panels (each panel sent its own
+  one-channel mix by its place: L at the left end, R at the right, both
+  in the middle; off unless asked for) and a film still downloading,
+  read from the disk by whmcast (--media-dir). Open: how the stereo
+  sounds at half a metre's width (a width beyond L and R is not built);
+  whether a one-channel stream costs a panel less to decode; a torrent's
+  pieces out of order (plays to the first gap).
   Bench verdict pending: BENCH-PROTOCOL T15 (steps 11-16).
 - HTTPS on the panels (chosen 2026-11-30, the next build after rc4): a
   fleet certificate authority the owner installs once, each panel's

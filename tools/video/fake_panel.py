@@ -124,6 +124,63 @@ def opus_samples(p):
     return fs * count if last <= 1275 else -1
 
 
+def build_opus_dec(dec):
+    """(rc14) components/opus as a panel builds it, with tools/audio/
+    opus_test.c, at the path dec: True if it built (cc on PATH)"""
+    import os
+    import subprocess
+    root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+    src, o = os.path.join(root, "main"), os.path.join(root, "components", "opus")
+    cm = open(os.path.join(o, "CMakeLists.txt")).read()
+    srcs = re.findall(r'"([^"]+\.c)"', cm[cm.index("SRCS"):cm.index("INCLUDE_DIRS")])
+    cmd = ["cc", "-O2", "-w", "-DOPUS_BUILD", "-DFIXED_POINT", "-DDISABLE_FLOAT_API",
+           "-DNONTHREADSAFE_PSEUDOSTACK", "-DENABLE_HARDENING", "-DCUSTOM_SUPPORT",
+           '-DPACKAGE_VERSION="1.5.2"'] + ["-I" + os.path.join(o, d) for d in
+                                          ("include", "whm", "celt", "silk", "src")] + \
+          ["-I" + src, "-o", dec, os.path.join(root, "tools", "audio", "opus_test.c"),
+           os.path.join(src, "whm_la_pkt.c")] + [os.path.join(o, x) for x in srcs] + ["-lm"]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    except OSError:
+        return False
+
+
+def panel_pcm(dec, packets, skip=312):
+    """the packets decoded by the panels' decoder (opus_test's raw mode: two
+    channels): s16 stereo bytes, or b"" if it refused. The panel itself asks
+    the decoder for ONE channel - the two mixed (docs/MEDIA.md, "The sound
+    decoded as one channel": equal to their average to 48-73 dB) - which
+    tone_amp takes as the average of the two slots here"""
+    import os
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        raw = os.path.join(d, "p.pk")
+        with open(raw, "wb") as f:
+            for pk in packets:
+                f.write(bytes([len(pk) & 255, len(pk) >> 8]) + pk)
+        r = subprocess.run([dec, "raw", raw, raw + ".s16", str(skip)], capture_output=True, text=True)
+        return open(raw + ".s16", "rb").read() if r.returncode == 0 else b""
+
+
+def tone_amp(pcm, f):
+    """the amplitude of f Hz in what a panel's speaker gets of s16 stereo
+    pcm - the two channels' average (Goertzel over a second, past the first
+    half second): 0..32767"""
+    import array
+    import math
+    a = array.array("h")
+    a.frombytes(pcm[:len(pcm) // 4 * 4])
+    x = [(l + r) / 2.0 for l, r in zip(a[0::2][24000:72000], a[1::2][24000:72000])]
+    if len(x) < 4800:
+        return 0.0
+    w = 2 * math.cos(2 * math.pi * f / 48000)
+    s1 = s2 = 0.0
+    for v in x:
+        s1, s2 = v + w * s1 - s2, s1
+    return 2.0 * math.sqrt(max(0.0, s1 * s1 + s2 * s2 - w * s1 * s2)) / len(x)
+
+
 def fake_tsf():
     """(rc9) the fake panels' shared show clock: one TSF for every fake
     panel in the process, as every panel on an AP shares the AP's"""

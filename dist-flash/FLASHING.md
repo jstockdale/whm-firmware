@@ -108,6 +108,20 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc13 (0.76.0-rc14): the stereo across the panels; a film
+still downloading. Both are the sender's work - on the panels only the
+cast page changes. The page's sound row has a new box, `stereo across the
+panels` (off unless ticked): each panel then plays its own mix by its
+place in the strip - the left end the left channel, the right end the
+right, the middle both, which is what every panel plays without it;
+`whmcast.py --file ... --spread` does it for a file's cast. It needs
+whmcast in the path and panels showing their strips (`wander <i> <n>`).
+And `whmcast.py --serve <port> --media-dir <folder>`: the page lists that
+folder's films and whmcast reads the one picked from the disk itself - a
+film still downloading plays as it arrives (a browser cannot read a file
+that is still being written). Flash every panel for the page; take rc14's
+whmcast from the source tarball. No setting changes, no new key.
+
 From 0.76.0-rc12 (0.76.0-rc13): a film scrubs. On the cast page a film
 whose sound whmcast converts (DTS, AC-3) could not be scrubbed when it was
 an MP4 (or a Matroska file without duration tags): after a seek the

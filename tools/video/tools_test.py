@@ -36,7 +36,7 @@ for mod in ("PIL",):
 if not shutil.which("ffmpeg"):
     print("MISSING dependency: ffmpeg")
     sys.exit(2)
-from fake_panel import FakePanel  # noqa: E402
+from fake_panel import FakePanel, build_opus_dec, panel_pcm, tone_amp  # noqa: E402
 from PIL import Image  # noqa: E402
 
 fails = 0
@@ -420,6 +420,202 @@ try:
     srv.terminate()
     so_ = srv.communicate(timeout=10)[0]
     check("Traceback" not in so_, "(rc5) --serve: no traceback (%r)" % so_[-120:])
+
+    # ---- (0.76.0-rc14) A FILE STILL DOWNLOADING: --media-dir. whmcast reads
+    # the folder's films from the disk itself (a browser refuses every read
+    # of a file that changed after it was picked): the page picks one by its
+    # name in the folder's listing, and one still being written plays on as
+    # it arrives. The folder here: a whole film, one in a folder of its own,
+    # an MP4 cut short (its index, at the end, not there), one growing as a
+    # download does - and what must NOT be reached: a text file, a hidden
+    # one, a link out of the folder
+    sys.path.insert(0, TOOLS)
+    import whmcast as wcd                   # noqa: E402
+    mdir = os.path.join(tmp, "films")
+    os.makedirs(os.path.join(mdir, "sub"))
+    long_ = os.path.join(tmp, "long.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x80:rate=25", "-f", "lavfi",
+                    "-i", "sine=f=440:sample_rate=48000", "-t", "24", "-c:v", "libx264", "-g", "25", "-pix_fmt",
+                    "yuv420p", "-c:a", "ac3", "-y", long_], check=True)
+    whole = os.path.join(mdir, "whole.mkv")
+    shutil.copy(os.path.join(tmp, "film_ac3.mkv"), whole)
+    subprocess.run(["ffmpeg", "-v", "error", "-i", whole, "-c:v", "copy", "-c:a", "aac", "-movflags",
+                    "+faststart", "-y", os.path.join(mdir, "sub", "aac.mp4")], check=True)
+    # an MP4 whose index (moov) is at its end, cut before it: the file type,
+    # then the first part of the media data (this ffmpeg writes the index
+    # first for a small file: taken out here, as a download's first part of
+    # an MP4 not made "fast start" is)
+    cut = os.path.join(mdir, "cut.mp4")
+    data = open(os.path.join(tmp, "film_ac3.mp4"), "rb").read()
+    boxes, bo = {}, 0
+    while bo + 8 <= len(data):
+        bn, bt = struct.unpack(">I4s", data[bo:bo + 8])
+        if bn < 8:
+            break
+        boxes[bt] = data[bo:bo + bn]
+        bo += bn
+    open(cut, "wb").write(boxes.get(b"ftyp", b"") + boxes.get(b"mdat", b"")[:len(data) * 6 // 10])
+    open(os.path.join(mdir, "notes.txt"), "w").write("not a film")
+    shutil.copy(whole, os.path.join(mdir, ".hidden.mkv"))
+    outside = os.path.join(tmp, "outside.mkv")
+    shutil.copy(whole, outside)
+    os.symlink(outside, os.path.join(mdir, "out.mkv"))
+    for pth in (whole, os.path.join(mdir, "sub", "aac.mp4"), cut):
+        os.utime(pth, (time.time() - 300, time.time() - 300))     # not written to just now
+    ldata = open(long_, "rb").read()
+    grow = os.path.join(mdir, "growing.mkv")
+    gf = open(grow, "wb")
+    gf.write(ldata[:len(ldata) // 4])
+    gf.flush()
+    feed_s = 12.0
+
+    def feed():
+        off, n = len(ldata) // 4, max(1, int(len(ldata) * 0.75 / (feed_s * 10)))
+        while off < len(ldata):
+            gf.write(ldata[off:off + n])
+            gf.flush()
+            off += n
+            time.sleep(0.1)
+        gf.close()
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        dport = so.getsockname()[1]
+    srvd = subprocess.Popen([sys.executable, "-I", "-u", os.path.join(TOOLS, "whmcast.py"), "--host", host,
+                             "--serve", str(dport), "--token", TOK, "--media-dir", mdir],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=e)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", dport), 0.2).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    DOWN = {"Host": "localhost:%d" % dport}
+
+    def dreq(m, path, body=None, hd=None, tmo=60):
+        c = http.client.HTTPConnection("127.0.0.1", dport, timeout=tmo)
+        c.request(m, path, body=body, headers=dict(DOWN, **(hd or {})))
+        r = c.getresponse()
+        return r.status, r.read()
+
+    def dopen(name, hd=None):
+        st, b = dreq("POST", "/media/open", json.dumps({"disk": name}).encode(),
+                     dict({"Content-Type": "application/json"}, **(hd or {})))
+        return st, (json.loads(b).get("id") if st == 200 else b.decode()[:60])
+
+    def dplay(fid, t, secs=60):
+        """the remux from t, read to its end (or secs): (its bytes, how long it took)"""
+        c = http.client.HTTPConnection("127.0.0.1", dport, timeout=secs)
+        c.request("GET", "/media/play?id=%s&t=%s&a=0" % (fid, t), headers=DOWN)
+        r, out, t0 = c.getresponse(), b"", time.time()
+        try:
+            while time.time() - t0 < secs:
+                x = r.read1(65536)
+                if not x:
+                    break
+                out += x
+        except OSError:
+            pass
+        c.close()
+        return out, time.time() - t0
+
+    def probe_of(out, name):
+        mk = os.path.join(tmp, name)
+        open(mk, "wb").write(out)
+        cod = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+                              mk], capture_output=True, text=True).stdout.split()
+        pts = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                              "packet=pts_time", "-of", "csv=p=0", mk], capture_output=True,
+                             text=True).stdout.split()
+        dur = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                              mk], capture_output=True, text=True).stdout.strip()
+        return cod, [float(x) for x in pts if x not in ("", "N/A")], dur
+    st, b = dreq("GET", "/media/hello")
+    st2, b2 = dreq("GET", "/media/dir")
+    ls = json.loads(b2).get("files", []) if st2 == 200 else []
+    names = sorted(x["name"] for x in ls)
+    check(st == 200 and json.loads(b).get("dir") == "films" and
+          names == ["cut.mp4", "growing.mkv", os.path.join("sub", "aac.mp4"), "whole.mkv"] and
+          [x["name"] for x in ls if x.get("growing")] == ["growing.mkv"] and mdir not in b.decode() + b2.decode(),
+          "(rc14) --media-dir: the page is told the folder's own name and its films - the folder's and "
+          "one level under it, the one being written marked - and not the text file, the hidden one, "
+          "the link out of it, or the folder's path (%s)" % names)
+    ref = [dopen("out.mkv")[0], dopen("../outside.mkv")[0], dopen(outside)[0], dopen("notes.txt")[0],
+           dopen(".hidden.mkv")[0], dopen("whole.mkv", {"Origin": "http://evil.example"})[0]]
+    check(ref == [404, 404, 404, 404, 404, 403],
+          "(rc14) ...only a film of that listing opens, by its name there: the link out, a path up or "
+          "from the root, the text file, the hidden film -> 404; another site's page -> 403 (%s)" % ref)
+    st, wid = dopen("whole.mkv")
+    st, b = dreq("GET", "/media/probe?id=%s" % wid)
+    pj = json.loads(b) if st == 200 else {}
+    out, took = dplay(wid, 2)
+    cod, vpts, dur = probe_of(out, "disk_whole.mkv")
+    check(pj.get("ok") and pj.get("disk") and pj.get("convert") and not pj.get("copy") and
+          not pj.get("growing") and abs(pj.get("duration", 0) - 6) < 0.2 and cod == ["h264", "opus"] and
+          vpts and 1.0 <= vpts[0] <= 2.05 and vpts[-1] > 5.5 and dur not in ("", "N/A") and
+          abs(float(dur) - 6) < 0.2,
+          "(rc14) a whole film read from the disk: probed, and its remux from 2 s as a lent film's - "
+          "the picture copied, AC-3 to Opus, the film's own clock and length (%s; %.1f..%.1f s; %s s)" % (
+              cod, vpts[0] if vpts else -1, vpts[-1] if vpts else -1, dur))
+    st, aid = dopen(os.path.join("sub", "aac.mp4"))
+    st, b = dreq("GET", "/media/probe?id=%s" % aid)
+    pa = json.loads(b) if st == 200 else {}
+    out, took = dplay(aid, 0)
+    cod, vpts, dur = probe_of(out, "disk_aac.mkv")
+    check(pa.get("ok") and pa.get("copy") and cod == ["h264", "aac"] and vpts and vpts[-1] > 5.5,
+          "(rc14) ...a film in a folder of its own, its sound one the browser decodes (AAC): the sound "
+          "as it is (%s)" % cod)
+    st, cid = dopen("cut.mp4")
+    st, b = dreq("GET", "/media/probe?id=%s" % cid)
+    pc = json.loads(b) if st == 200 else {}
+    check(st == 200 and not pc.get("ok") and pc.get("why"),
+          "(rc14) ...an MP4 cut short (its index, at the end, not there): the probe says it cannot "
+          "be read (%r) - it starts once it is whole" % str(pc.get("why"))[:60])
+    # the growing one: a quarter of it there, the rest arriving over 12 s
+    threading.Thread(target=feed, daemon=True).start()
+    time.sleep(0.5)
+    st, gid = dopen("growing.mkv")
+    st, b = dreq("GET", "/media/probe?id=%s" % gid)
+    pg_ = json.loads(b) if st == 200 else {}
+    t0 = time.time()
+    st416, _ = dreq("GET", "/media/f/%s" % gid, hd={"Range": "bytes=%d-" % (len(ldata) - 64)})
+    t416 = time.time() - t0
+    st, b = dreq("GET", "/media/have?id=%s" % gid)
+    h0 = json.loads(b) if st == 200 else {}
+    check(pg_.get("ok") and pg_.get("growing") and abs(pg_.get("duration", 0) - 24) < 0.5 and
+          pg_.get("size") == len(ldata) and 0 < pg_.get("have", 0) < len(ldata) * 0.6 and
+          h0.get("growing") and h0.get("size") == len(ldata),
+          "(rc14) a film still downloading (a quarter there): probed all the same - 24 s long, still "
+          "growing, %d of its %d bytes there (the whole size from the file's own first bytes)" % (
+              pg_.get("have", -1), len(ldata)))
+    check(st416 == 416 and t416 < 2.0,
+          "(rc14) ...a read that begins beyond what is there fails at once (%s in %.1f s): ffmpeg's "
+          "look for the index at the file's end does not wait for the download" % (st416, t416))
+    out, took = dplay(gid, 0, 60)
+    cod, vpts, dur = probe_of(out, "disk_grow.mkv")
+    st, b = dreq("GET", "/media/have?id=%s" % gid)
+    h1 = json.loads(b) if st == 200 else {}
+    check(cod == ["h264", "opus"] and vpts and vpts[-1] > 23.0 and took > feed_s * 0.6 and
+          h1.get("have") == len(ldata) and not h1.get("growing"),
+          "(rc14) ...played from its start while it arrives: the remux goes on into what the download "
+          "brings - to %.1f s of 24, waiting %.0f s for it (a quarter, ~6 s, was there at the start); "
+          "then the file is whole and said so" % (vpts[-1] if vpts else -1, took))
+    # what is there of a sparse file (pieces out of order): to its first hole
+    sp_ = os.path.join(tmp, "sparse.mkv")
+    with open(sp_, "wb") as f:
+        f.write(ldata[:200000])
+        f.truncate(len(ldata))
+    d_ = wcd.Disk(sp_, "sparse.mkv")
+    hole = d_.have()
+    check(wcd.ebml_total(long_) == len(ldata) and wcd.ebml_total(os.path.join(tmp, "film_ac3.mp4")) == 0 and
+          d_.size == len(ldata) and (200000 <= hole <= 200000 + 65536 or hole == len(ldata)),
+          "(rc14) a Matroska file says its whole size in its first bytes (%d; an MP4 does not); of a "
+          "sparse file - a torrent's, pieces out of order - what is there is its first run of data "
+          "(%d of %d%s)" % (len(ldata), hole, len(ldata),
+                            "" if hole < len(ldata) else ": this filesystem reports no holes"))
+    srvd.terminate()
+    sod = srvd.communicate(timeout=10)[0]
+    check("Traceback" not in sod and "reading the page's pick from --media-dir itself - it is still being "
+          "written" in sod, "(rc14) --media-dir: no traceback, and whmcast says what it reads (%r)" % sod[-100:])
     fp.close()
 
     # (rc7) THE DIRECT LANE: whmcast sends every panel its copy itself, the
@@ -1007,6 +1203,77 @@ try:
           "none taken is said (%r); its stream's count moving ends it; a cast over is no quiet, and "
           "the next counts from its first frame (%.1f %.1f %.1f %.1f %.1f %.1f %.1f)" % (
               say3, q0, q1, q2, q3, q4, q5, q6))
+    # (0.76.0-rc14) THE STEREO ACROSS THE PANELS, a file's cast (--spread):
+    # each panel its own stream, one channel, mixed for its place - the left
+    # end the left channel, the right end the right, the middle both, as
+    # every panel plays without it. The clip: 440 Hz on the left, 880 Hz on
+    # the right. Decoded as a panel decodes it (components/opus, built here)
+    reset_push()
+    clip_lr = os.path.join(tmp, "clip_lr.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x64:rate=25", "-f", "lavfi",
+                    "-i", "sine=f=440:sample_rate=48000", "-f", "lavfi", "-i", "sine=f=880:sample_rate=48000",
+                    "-filter_complex", "[1:a][2:a]join=inputs=2:channel_layout=stereo[a]", "-map", "0:v",
+                    "-map", "[a]", "-t", "4", "-c:v", "ffv1", "-c:a", "flac", "-y", clip_lr], check=True)
+    dec = os.path.join(tmp, "opusdec")
+    have_dec = build_opus_dec(dec)
+
+    def lr_cast(*extra):
+        for f in (one, two, three):
+            with f.lock:
+                f.frames.clear(); f.sound.clear(); f.queries.clear()
+        rc, out = run("whmcast.py", "--host", oh, "--file", clip_lr, "--fps", "10", "--token", TOK,
+                      "--size", "192x64", *extra)
+        pk = dict((f.name, [p for x in f.sound for p in x[5]]) for f in (one, two, three))
+        amp = {}
+        for n, v in pk.items():
+            pcm = panel_pcm(dec, v) if have_dec and v else b""
+            amp[n] = (tone_amp(pcm, 440), tone_amp(pcm, 880))
+        return rc, out, pk, amp
+    rc0, out0, pk0, amp0 = lr_cast()
+    rc1, out1, pk1, amp1 = lr_cast("--spread")
+    full = 2.0 * amp0["Two"][0] if amp0["Two"][0] else 1.0     # a tone alone on its side: twice its half
+    near = lambda v, w: abs(v - w) < 0.12 * full               # noqa: E731
+    check(have_dec, "(rc14) the panels' decoder built here (cc, components/opus)")
+    check(rc0 == 0 and pk0["One"] and pk0["One"] == pk0["Two"] == pk0["Three"] and
+          all(p[0] & 4 for p in pk0["One"]) and all(near(a, full / 2) and near(b, full / 2)
+                                                    for a, b in amp0.values())
+          and "stereo across" not in out0,
+          "(rc14) without --spread every panel gets the one two-channel stream and plays the mix of "
+          "both, as before: 440 and 880 Hz each at half (%s)" % ", ".join(
+              "%s %.0f/%.0f" % (n, a, b) for n, (a, b) in amp0.items()))
+    check(rc1 == 0 and all(pk1[n] and not any(p[0] & 4 for p in pk1[n]) for n in pk1) and
+          len(pk1["One"]) == len(pk1["Two"]) == len(pk1["Three"]) and
+          near(amp1["One"][0], full) and near(amp1["One"][1], 0) and
+          near(amp1["Two"][0], full / 2) and near(amp1["Two"][1], full / 2) and
+          near(amp1["Three"][0], 0) and near(amp1["Three"][1], full) and
+          "the stereo across the panels: One 100% L + 0% R, Two 50% L + 50% R, Three 0% L + 100% R" in out1
+          and "(the stereo across the panels)" in out1,
+          "(rc14) --spread: each panel its own one-channel stream, mixed for its place - One the left "
+          "(440 Hz) alone, Three the right (880 Hz) alone, Two both at half, as it played before "
+          "(440/880 Hz: %s; full is %.0f)" % (", ".join("%s %.0f/%.0f" % (n, a, b)
+                                                         for n, (a, b) in amp1.items()), full))
+    s1 = dict((f.name, [(x[1], x[3]) for x in f.sound]) for f in (one, two, three))
+    check(s1["One"] and s1["One"] == s1["Two"] == s1["Three"] and
+          len(set(x[0] for f in (one, two, three) for x in f.sound)) == 1,
+          "(rc14) ...the three streams on one sample clock: the same stream id, each bundle the same "
+          "first sample and count on every panel (%d bundles)" % len(s1["One"]))
+    for f in (one, two, three):
+        f.strip = None
+    rc2, out2, pk2, amp2 = lr_cast("--spread")
+    for i, f in enumerate((one, two, three)):
+        f.strip = i
+    check(rc2 == 0 and pk2["One"] and pk2["One"] == pk2["Two"] == pk2["Three"] and
+          all(p[0] & 4 for p in pk2["One"]) and "--spread: the panels show no strips" in out2,
+          "(rc14) --spread where the panels show no strips: whmcast says so, and every panel gets "
+          "the mono mix as before")
+    check(wc.spread_gains(0, [0]) == (0.5, 0.5) and wc.spread_gains(0, [0, 1]) == (1.0, 0.0) and
+          wc.spread_gains(1, [0, 1]) == (0.0, 1.0) and
+          [round(a, 3) for a, _ in (wc.spread_gains(i, range(4)) for i in range(4))] == [1.0, 0.667, 0.333, 0.0]
+          and wc.spread_gains(5, [2, 5, 9]) == (0.5, 0.5) and wc.spread_gains(7, [0, 1, 2]) == (0.5, 0.5)
+          and all(abs(sum(wc.spread_gains(i, range(n))) - 1.0) < 1e-9 for n in range(1, 9) for i in range(n)),
+          "(rc14) the law: a panel's place by its strip's rank, evenly spaced - 2 panels L and R; 4: "
+          "100, 67, 33, 0% of the left; one panel, or a strip not among them, the mono mix; the two "
+          "gains sum to 1 for any count")
     reset_push(False)
     for f in (one, two, three):
         f.clock, f.strip = False, None

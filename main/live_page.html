@@ -44,6 +44,8 @@ label{display:inline-flex;gap:4px;align-items:center}
 <button id=bs>Share screen</button>
 <button id=bc>Camera</button><select id=cam class=hide></select>
 </div>
+<div id=dk class="row hide"><span class=dim>or a film in <b id=dkn></b>, read by whmcast itself &ndash; one still downloading too</span>
+<select id=dks style="max-width:420px"></select><button id=dkp>Play it</button><button id=dkr title="list the folder again">List again</button></div>
 <div id=sc class=note></div>
 <div id=fc class="row hide">
 <button id=pp>Pause</button><input type=range id=seek min=0 max=1000 value=0>
@@ -76,6 +78,7 @@ label{display:inline-flex;gap:4px;align-items:center}
 <label><input type=checkbox id=sh checked> here, in step with them</label>
 <select id=sbr><option value=128000 selected>Opus 128 kbps</option><option value=160000>Opus 160 kbps</option></select>
 <label><input type=checkbox id=mic> the camera's microphone</label>
+<label title="each panel its own mix by its place in the strip: the left end the left channel, the right end the right, the middle both"><input type=checkbox id=spx> stereo across the panels</label>
 </div>
 <div class=row><span class=dim>volume</span><input type=range id=svol min=0 max=100 value=100 style="max-width:220px"> <span id=svolv>100</span>
 <span class=dim>the cast's sound, on the panels and here</span></div>
@@ -227,11 +230,11 @@ const s=[...lats].sort((a,b)=>a-b);say({t:'lat',ms:s[s.length>>1]})}
 // LE), w (u16), the coding (u8: 1 JPEG, 0 RLE), the length (u32), the bytes.
 // whmcast gives the ingest its own (it stamps) and the others theirs. Served
 // by a panel, or when whmcast says whole frames (409), the whole frame.
-async function lane(){C.ss=null;
+async function lane(){C.ss=null;C.spr=[];
 try{const r=await fetch(C.origin+'/stream/lane',{headers:hdrs()});if(!r.ok)throw 0;   // whole frames, and said
-const j=await r.json(),w=C.w;
+const j=await r.json(),w=C.w;C.spr=Array.isArray(j.spread)?j.spread:[];   // (rc14) the strips to mix for
 if(j.direct&&j.strips&&j.strips.length&&j.ingest!==null&&64*j.ingest<w)C.ss=j.strips.filter(i=>64*i<w)}catch(x){}
-say({t:'lane',ss:C.ss})}
+say({t:'lane',ss:C.ss,spr:C.spr})}
 function crop(d,w,h,x,sw){const c=new Uint8ClampedArray(sw*h*4);
 for(let y=0;y<h;y++)c.set(d.subarray((y*w+x)*4,(y*w+x+sw)*4),y*sw*4);return c}
 function strips(d,w,h,ss){const parts=[];let tot=0;
@@ -278,52 +281,74 @@ k++;const t=now();let due=T0+k*1000/f;
 if(due<t){k=Math.ceil((t-T0)*f/1000);due=T0+k*1000/f}
 setTimeout(vloop,Math.max(0,due-t))}
 // ---- the sound
-let A=null;
+// (rc14) THE STEREO ACROSS THE PANELS (the box in the sound row; through
+// whmcast --serve where it says the strips to mix for - /stream/lane's
+// spread): a coder a panel, one channel each, fed that panel's own mix -
+// its place p in -1..+1 by its strip's rank: (1-p)/2 of the left and
+// (1+p)/2 of the right. The middle is what every panel plays without this;
+// the ends are the left and the right alone. Every coder gets the same
+// blocks, so packet i of each holds the same 20 ms; a bundle is ten of
+// them, one POST a strip (&x=). Without the box, or where whmcast names no
+// strips: one two-channel stream for every panel, as before.
+let A=null,laneP=null;
 function aStart(port,rate){aStop();
-A={port,rate,F0:-1,n:0,q:[],busy:false,sid:(Math.random()*4294967296)>>>0,skip:312,offs:[],ok:0,late:0,bad:0,last:'',
-enc:new AudioEncoder({output:aOut,error:x=>{A&&(A.last='the encoder: '+x);aSay()}})};
-const cfg={codec:'opus',sampleRate:rate,numberOfChannels:2,bitrate:C.sbr,opus:{frameDuration:20000,complexity:10,application:'audio'}};
-AudioEncoder.isConfigSupported(cfg).then(s=>{if(!A)return;if(!s.supported){A.last='this browser has no Opus encoder at '+rate+' Hz';aSay();return}
-A.enc.configure(cfg);port.onmessage=e=>aIn(e.data)}).catch(x=>{A&&(A.last=''+x);aSay()})}
-function aStop(){if(!A)return;try{A.port.onmessage=null;A.port.close()}catch(e){}try{A.enc.close()}catch(e){}A=null}
+const a=A={port,rate,F0:-1,E:[],busy:false,sid:(Math.random()*4294967296)>>>0,offs:[],ok:0,late:0,bad:0,last:''};
+(laneP||Promise.resolve()).then(()=>{if(A!==a)return;
+const sp=C.spx&&C.spr&&C.spr.length>=2?C.spr:null,n=sp?sp.length:1;
+for(let r=0;r<n;r++){const p=sp?2*r/(n-1)-1:0,e={x:sp?sp[r]:null,ga:(1-p)/2,gb:(1+p)/2,q:[],n:0,skip:312,enc:null};
+e.enc=new AudioEncoder({output:(ch,meta)=>aOut(e,ch,meta),error:x=>{A&&(A.last='the encoder: '+x);aSay()}});a.E.push(e)}
+const cfg={codec:'opus',sampleRate:rate,numberOfChannels:sp?1:2,bitrate:sp?96000:C.sbr,opus:{frameDuration:20000,complexity:10,application:'audio'}};
+AudioEncoder.isConfigSupported(cfg).then(s=>{if(A!==a)return;if(!s.supported){a.last='this browser has no Opus encoder at '+rate+' Hz';aSay();return}
+for(const e of a.E)e.enc.configure(cfg);port.onmessage=e=>aIn(e.data);aSay()}).catch(x=>{A&&(A.last=''+x);aSay()})})}
+function aStop(){if(!A)return;try{A.port.onmessage=null;A.port.close()}catch(e){}for(const e of A.E)try{e.enc.close()}catch(x){}A=null}
 // the page's clock pairs: context time (s) <-> absolute ms; the least offset of the last 8
 function aClk(ct,pa){if(!A)return;A.offs.push(pa-ct*1000);if(A.offs.length>8)A.offs.shift()}
 const aOff=()=>Math.min(...A.offs);
-function aIn(m){if(!A||A.enc.state!=='configured'||!run)return;
-if(A.F0<0)A.F0=m.f;const n=m.L.length,d=new Float32Array(n*2);d.set(m.L,0);d.set(m.R,n);
-A.enc.encode(new AudioData({format:'f32-planar',sampleRate:A.rate,numberOfFrames:n,numberOfChannels:2,timestamp:Math.round((m.f-A.F0)/A.rate*1e6),data:d}))}
-function aOut(ch,meta){if(!A)return;const ds=meta&&meta.decoderConfig&&meta.decoderConfig.description;
-if(ds){const v=new Uint8Array(ds.buffer||ds,ds.byteOffset||0);if(v.length>=12&&v[0]===79&&v[4]===72)A.skip=v[10]|v[11]<<8}
+function aIn(m){if(!A||!A.E.length||A.E[0].enc.state!=='configured'||!run)return;
+if(A.F0<0)A.F0=m.f;const n=m.L.length,ts=Math.round((m.f-A.F0)/A.rate*1e6);
+for(const e of A.E){let d,nc=2;
+if(e.x===null){d=new Float32Array(n*2);d.set(m.L,0);d.set(m.R,n)}
+else{nc=1;d=new Float32Array(n);const ga=e.ga,gb=e.gb,L=m.L,R=m.R;for(let k=0;k<n;k++)d[k]=ga*L[k]+gb*R[k]}
+e.enc.encode(new AudioData({format:'f32-planar',sampleRate:A.rate,numberOfFrames:n,numberOfChannels:nc,timestamp:ts,data:d}))}}
+function aOut(e,ch,meta){if(!A)return;const ds=meta&&meta.decoderConfig&&meta.decoderConfig.description;
+if(ds){const v=new Uint8Array(ds.buffer||ds,ds.byteOffset||0);if(v.length>=12&&v[0]===79&&v[4]===72)e.skip=v[10]|v[11]<<8}
 const b=new Uint8Array(ch.byteLength);ch.copyTo(b);
-A.q.push({i:A.n++,ts:ch.timestamp,b});aSend()}
+e.q.push({i:e.n++,ts:ch.timestamp,b});aSend()}
 // (rc6) as many packets as fill the panel's two datagrams (1400 B of
 // packets each - sync.c's WHM_LIVE_FRAG_PAY; whole packets, as it packs
 // them): at 128 kbit/s eight (160 ms) in two full datagrams, not five in a
 // full one and a fifth alone - every datagram costs the ingest's fan-out
-// ~6 ms whatever its size, and the frames wait behind them
-function aFit(){let d=1,o=0,k=0;for(const p of A.q){const l=2+p.b.length;
+// ~6 ms whatever its size, and the frames wait behind them. (rc14) A
+// strip's own stream: ten packets a bundle (whmcast stamps it: no datagram
+// to fill), the same ten of every strip's
+function aFit(q){let d=1,o=0,k=0;for(const p of q){const l=2+p.b.length;
 if(o+l>1400&&o>0){if(d===2)break;d++;o=0}o+=l;k++;if(k===10)break}return k}
-async function aSend(){if(!A||A.busy||!A.offs.length||!C.sp)return;
-const t=now();while(A.q.length&&A.q.length>60)A.q.shift();   // over 1.2 s behind: late anyway
-const fit=aFit();
-if(fit<10&&A.q.length<=fit)return;   // the two datagrams not full yet
-const take=A.q.splice(0,fit),n=take.length;let len=0;for(const p of take)len+=2+p.b.length;
-const body=new Uint8Array(len);let o=0;for(const p of take){body[o]=p.b.length&255;body[o+1]=p.b.length>>8;body.set(p.b,o+2);o+=2+p.b.length}
-const a=A,tcap=a.F0/a.rate*1000+take[0].ts/1000+aOff();   // the first sample's capture instant (absolute ms)
+function aBody(take){let len=0;for(const p of take)len+=2+p.b.length;
+const body=new Uint8Array(len);let o=0;for(const p of take){body[o]=p.b.length&255;body[o+1]=p.b.length>>8;body.set(p.b,o+2);o+=2+p.b.length}return body}
+async function aSend(){if(!A||A.busy||!A.offs.length||!C.sp||!A.E.length)return;
+const a=A,E=a.E,sp=E[0].x!==null,have=Math.min(...E.map(e=>e.q.length));
+if(have>60)for(const e of E)e.q.splice(0,have-60);   // over 1.2 s behind: late anyway
+let fit;
+if(sp){if(have<10)return;fit=10}
+else{fit=aFit(E[0].q);if(fit<10&&E[0].q.length<=fit)return}   // the two datagrams not full yet
+const takes=E.map(e=>e.q.splice(0,fit)),t0=takes[0][0],n=fit;
+const tcap=a.F0/a.rate*1000+t0.ts/1000+aOff();   // the first sample's capture instant (absolute ms)
 const pts=Math.round((tcap-T0)*1000);if(pts<0){aSay();return}
 a.busy=true;
-try{const r=await post(`/stream/audio?sid=${a.sid}&s=${take[0].i*960}&pts=${pts}&n=${n}&skip=${a.skip}`,body);
+try{const rs=await Promise.all(E.map((e,k)=>post(`/stream/audio?sid=${a.sid}&s=${t0.i*960}&pts=${pts}&n=${n}&skip=${e.skip}`
++(sp?'&x='+e.x:''),aBody(takes[k]))));
+const r=rs.find(x=>!x.ok)||rs[0];
 if(r.ok){a.ok++;a.last=r.t;noteLat(r.t,r.t1,tcap)}
 else{a.bad++;if(/late/.test(r.t))a.late++;a.last='REFUSED HTTP '+r.st+': '+r.t;
 if(r.st===401||r.st===400||r.st===404||r.st===413){C.sp=false;say({t:'snoff',why:r.st===404?
 'this panel\'s firmware takes no sound (0.76.0-rc4 and later do)':a.last})}}}
 catch(x){a.bad++;a.last='error: '+x}
 a.busy=false;aSay();if(A===a)aSend()}
-function aSay(){if(A)say({t:'snd',ok:A.ok,bad:A.bad,late:A.late,last:A.last,q:A.q.length})}
+function aSay(){if(A)say({t:'snd',ok:A.ok,bad:A.bad,late:A.late,last:A.last,q:A.E.length?A.E[0].q.length:0,spread:A.E.length&&A.E[0].x!==null?A.E.length:0})}
 function stopAll(why){run=false;if(vR){vR.cancel().catch(()=>{});vR=null}if(vF){vF.close();vF=null}aStop();say({t:'stopped',why})}
 onmessage=e=>{const m=e.data;
 if(m.t==='cfg'){Object.assign(C,m.c);return}
-if(m.t==='start'){run=true;T0=m.t0;k=0;nok=0;nbad=0;hist=[];lats=[];lane().then(()=>{if(run)vloop()});return}
+if(m.t==='start'){run=true;T0=m.t0;k=0;nok=0;nbad=0;hist=[];lats=[];laneP=lane();laneP.then(()=>{if(run)vloop()});return}
 if(m.t==='stop'){stopAll('');return}
 if(m.t==='vstream'){if(vR)vR.cancel().catch(()=>{});vR=m.readable.getReader();pull(vR);return}
 if(m.t==='vnone'){if(vR){vR.cancel().catch(()=>{});vR=null}if(vF){vF.close();vF=null}return}
@@ -426,6 +451,37 @@ body:JSON.stringify({size:f.size,name:f.name})});if(!r.ok)return null;
 const c={id:(await r.json()).id,f};conv=c;lend(c);
 const p=await(await fetch('/media/probe?id='+c.id)).json();
 if(conv!==c)return null;if(!p.ok||!p.convert)lendStop();else c.p=p;return p}catch(e){lendStop();return null}}
+// ---- (rc14) A FILM WHMCAST READS ITSELF (--media-dir): the browser refuses
+// every read of a file that changed after it was picked, and a download
+// changes it all the time - so the page picks such a film by its name in
+// whmcast's folder and plays whmcast's remux of it, as it plays a film
+// whose sound it cannot decode. While it downloads, whmcast says how much
+// is there (GET /media/have, every 2 s): shown beside the time, and a seek
+// stays inside it
+async function diskList(){const h=await mediaHello();if(!h||!h.dir)return;
+$('dk').classList.remove('hide');$('dkn').textContent=h.dir;
+try{const j=await(await fetch('/media/dir')).json(),sel=$('dks'),was=sel.value;sel.innerHTML='';
+for(const f of j.files||[]){const o=new Option(f.name+' \u00b7 '+(f.size/1048576).toFixed(0)+' MB'+(f.growing?' \u00b7 downloading':''),f.name);sel.add(o)}
+if(was)sel.value=was;if(!sel.options.length)sel.add(new Option('no films there',''))}catch(e){}}
+$('dkr').onclick=diskList;
+$('dkp').onclick=async()=>{const name=$('dks').value;if(!name)return;endStream();lendStop();fsn('whmcast opens it...');
+V.srcObject=null;noSnd=0;
+try{const r=await fetch('/media/open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({disk:name})});
+if(!r.ok){fsn('whmcast does not open it: '+(await r.text()).slice(0,120));return}
+const c={id:(await r.json()).id,disk:true,have:null};conv=c;
+const p=await(await fetch('/media/probe?id='+c.id)).json();if(conv!==c)return;
+if(!p.ok){lendStop();fsn('whmcast cannot read this file yet'+(p.why?': '+p.why:'')+' - an MP4 with its index at the end starts only once it is whole.');return}
+c.p=p;V.loop=false;V.onloadeddata=()=>{V.onloadeddata=null;ready('file')};convSrc(0);diskHave(c);
+const a=p.audio[p.a]||{};
+fsn('Read from the disk by whmcast'+(p.growing?' while it downloads - it plays on as more arrives, and seeks within what is there':'')
++'. '+(p.nosound?'It has no sound.':'Its sound, '+(a.codec||'?').toUpperCase()+(a.ch?' ('+a.ch+' channels)':'')
++(p.copy?', as it is.':', converted to '+p.to+' as it plays.')))}catch(e){lendStop();fsn('whmcast did not answer: '+e)}};
+async function diskHave(c){while(conv===c){try{const r=await fetch('/media/have?id='+c.id);
+if(r.status===404){if(conv===c){conv=null;fsn('whmcast closed this film (idle, or whmcast ended): pick it again.')}return}
+if(r.ok)c.have=await r.json()}catch(e){}await new Promise(r=>setTimeout(r,2000))}}
+// how far into the film what is there reaches (s), or 0: all of it, or not known
+function diskTo(){const c=conv,h=c&&c.disk&&c.have;if(!h||!h.growing||!h.size||!c.p||!c.p.duration)return 0;
+return Math.min(1,h.have/h.size)*c.p.duration}
 function convSrc(t){if(!conv||!conv.p)return;seeking=true;clkFix=0;V.src='/media/play?id='+conv.id+'&t='+Math.max(0,t).toFixed(3)
 +'&a='+conv.p.a;V.play().then(()=>{$('pp').textContent='Pause'}).catch(()=>{})}
 // (rc13) THE CLOCK AT THE STREAM'S START. whmcast's remux carries the file's
@@ -459,7 +515,8 @@ $('cam').onchange=()=>$('bc').click();
 $('pp').onclick=()=>{if(conv&&conv.p&&V.ended)return convSrc(0);   // (rc5) a live remux: from the start again
 if(V.paused){V.play();$('pp').textContent='Pause'}else{V.pause();$('pp').textContent='Play'}};
 $('lp').onchange=()=>{V.loop=$('lp').checked&&!(conv&&conv.p)};
-$('seek').oninput=()=>{const d=dur();if(!d)return;const t=d*$('seek').value/1000;
+$('seek').oninput=()=>{const d=dur();if(!d)return;let t=d*$('seek').value/1000;
+const to=diskTo();if(to&&t>to-5)t=Math.max(0,to-5);   // (rc14) inside what has been downloaded
 if(conv&&conv.p){seeking=true;clearTimeout(seekT);seekT=setTimeout(()=>convSrc(t),200)}else V.currentTime=t};
 V.addEventListener('ended',()=>{if(conv&&conv.p&&$('lp').checked)convSrc(0);else $('pp').textContent='Play'});
 const mmss=t=>isFinite(t)?Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0'):'-';
@@ -545,7 +602,7 @@ for(let p=0;p<n;p++){const sw_=Math.min(PW,w-p*PW);ovx.drawImage(FC,p*PW,0,sw_,h
 function tick(){if(src&&sw()){if(fitNew){fitNew=false;load()}
 drawPv();if(!run){frame();drawOv()}
 if(kind==='file'&&dur()){convClock();if(!seeking)$('seek').value=Math.round(1000*V.currentTime/dur());
-$('tm').textContent=mmss(V.currentTime)+' / '+mmss(dur());
+$('tm').textContent=mmss(V.currentTime)+' / '+mmss(dur())+(diskTo()?' \u00b7 downloaded to about '+mmss(diskTo()):'');
 if(SND&&!noSnd&&!conv&&V.currentTime>2&&'webkitAudioDecodedByteCount' in V){noSnd=1;
 if(!V.webkitAudioDecodedByteCount)fsn('This browser decodes no sound from this file: it has none, or its sound is '
 +'one this browser cannot decode (DTS, AC-3, E-AC-3 and TrueHD, in Chrome on Linux). whmcast.py --serve converts '
@@ -554,7 +611,8 @@ requestAnimationFrame(tick)}
 requestAnimationFrame(tick);
 let run=0,nok=0,nbad=0,noBmp=false;
 function cfg(){const[w,h]=size();W.postMessage({t:'cfg',c:{origin:location.origin,tok,w,h,fps:cl($('ifps').value,1,MAXFPS,15),
-enc:$('enc').value,q:cl($('q').value,1,100,90),jslack:JSLACK,cx,cy,cw,sp:SND&&$('sp').checked,sbr:+$('sbr').value}})}
+enc:$('enc').value,q:cl($('q').value,1,100,90),jslack:JSLACK,cx,cy,cw,sp:SND&&$('sp').checked,sbr:+$('sbr').value,
+spx:$('spx').checked}})}
 // the frames' path: the track itself to the worker where the browser can, else
 // the worker asks here for each frame
 function wire(){const tr=stream&&stream.getVideoTracks()[0];
@@ -572,7 +630,7 @@ W.onmessage=async e=>{const m=e.data;
 if(m.t==='grab'){const g=await grab();W.postMessage({t:'frame',g},g.bmp?[g.bmp]:g.rgba?[g.rgba]:[]);return}
 if(m.t==='px'){if(FC.width!==m.w||FC.height!==m.h){FC.width=m.w;FC.height=m.h}
 fcx.putImageData(new ImageData(new Uint8ClampedArray(m.d),m.w,m.h),0,0);drawOv();return}
-if(m.t==='lane'){laneSs=m.ss;return}   // (rc8) strips, or the whole frame
+if(m.t==='lane'){laneSs=m.ss;laneSpr=m.spr||[];sndSay();return}   // (rc8) strips, or the whole frame; (rc14) the strips to mix for
 if(m.t==='ok'){if(!run)return;nok=m.n;
 pill('casting','#264');st('casting: '+m.n+' frames, '+m.fps.toFixed(1)+' fps, '+Math.round(m.kb*10)/10+' KB a frame ('
 +(m.e==='jpeg'?'JPEG '+$('q').value:'lossless')+(laneSs?', each panel its own strip':'')+') - '+m.text+' [here: frame '+m.tm[0].toFixed(1)+' ms, encode '
@@ -596,7 +654,7 @@ if(m.t==='snoff'){$('sp').checked=false;sndWhy=m.why;sndSay();return}
 if(m.t==='lat'){setLat(m.ms);return}
 if(m.t==='err'){console.warn('cast worker:',m.text)}};
 W.onerror=e=>{st('the cast worker failed: '+(e.message||e),'var(--bad)')};
-let laneSs=null;
+let laneSs=null,laneSpr=[];
 function start(){if(!src||run)return;run=1;nok=0;nbad=0;$('er').textContent='';
 $('go').textContent='Stop casting';$('go').classList.add('stop');pill('casting','#264');
 cfg();wire();W.postMessage({t:'start',t0:performance.timeOrigin+performance.now()});soundStart()}
@@ -644,7 +702,10 @@ function setLat(ms){lat=ms;if(!dly)return;const d=Math.min(2.9,Math.max(0,(ms-ou
 if(Math.abs(d-dly.delayTime.value)>0.003)dly.delayTime.setTargetAtTime(d,ac.currentTime,0.25);sndSay()}
 function sndSay(){if(!srcN){if(sndWhy)sn('sound: not to the panels - '+sndWhy);return}const s=sndSt;
 sn((SND&&$('sp').checked?'sound to the panels: '+(s?s.ok+' bundles taken'+(s.bad?', '+s.bad+' refused ('+s.late+' late)':'')
-+(s.last&&!/^ok/.test(s.last)?' - '+s.last:''):'starting'):'sound: not to the panels'+(sndWhy?' - '+sndWhy:''))
++(s.last&&!/^ok/.test(s.last)?' - '+s.last:''):'starting')
++($('spx').checked?(s&&s.spread?' (stereo across '+s.spread+' panels)':run&&!(laneSpr&&laneSpr.length>=2)?
+' (stereo across the panels: not here - it needs whmcast --serve and panels showing their strips; every panel plays the mix of both)':''):'')
+:'sound: not to the panels'+(sndWhy?' - '+sndWhy:''))
 +' - here: '+($('sh').checked?'delayed '+(dly?Math.round(dly.delayTime.value*1000):'-')+' ms to meet them (this device\'s output '
 +Math.round(outLat())+' ms)':'off'))}
 $('sp').onchange=()=>{if($('sp').checked)sndWhy='';cfg();if(run&&!srcN)soundStart();sndSay()};
@@ -652,6 +713,7 @@ $('sh').onchange=()=>{gain();if(run&&!srcN)soundStart();sndSay()};
 $('svol').oninput=gain;
 $('sof').oninput=()=>{$('sofv').textContent=(+$('sof').value>0?'+':'')+$('sof').value+' ms';setLat(lat)};
 $('sbr').onchange=()=>{cfg();if(run){soundStop();soundStart()}};
+$('spx').onchange=()=>{cfg();if(run){soundStop();soundStart()}save();sndSay()};   // (rc14) the coders made again
 // ---- (rc12) the panels' own speaker level: GET /stream/volume says what the
 // panel this page talks to has saved; Set sends POST ?v= and every panel
 // takes it (the fleet line 'mp3 vol <n>'). A number and a button, not a
@@ -670,10 +732,10 @@ $('hvs').onclick=()=>{const v=$('hvi').value.trim();if(!/^\d+$/.test(v)||+v>100)
 $('hvi').onkeydown=e=>{if(e.key==='Enter')$('hvs').onclick()};
 // ---- the settings, kept here: the panels, the fps, the crop (per source kind)
 function save(){try{localStorage.setItem('whm_live',JSON.stringify({pre:$('pre').value,w:$('iw').value,h:$('ih').value,
-fps:$('ifps').value,enc:$('enc').value,q:$('q').value,sof:$('sof').value,svol:$('svol').value,sbr:$('sbr').value,
+fps:$('ifps').value,enc:$('enc').value,q:$('q').value,sof:$('sof').value,svol:$('svol').value,sbr:$('sbr').value,spx:$('spx').checked?1:0,
 [kind]:src&&sw()?{x:cx/sw(),y:cy/sh(),z:cw/wFill()}:undefined,...keep()}))}catch(e){}}
 function keep(){try{const o=JSON.parse(localStorage.getItem('whm_live')||'{}');delete o.pre;delete o.w;delete o.h;delete o.fps;
-delete o.enc;delete o.q;delete o.sof;delete o.svol;delete o.sbr;delete o[kind];return o}catch(e){return{}}}
+delete o.enc;delete o.q;delete o.sof;delete o.svol;delete o.sbr;delete o.spx;delete o[kind];return o}catch(e){return{}}}
 function load(){let o={};try{o=JSON.parse(localStorage.getItem('whm_live')||'{}')}catch(e){}
 const c=o[kind];if(c&&isFinite(c.x)&&isFinite(c.z)){cx=c.x*sw();cy=c.y*sh();cw=c.z*wFill();clamp()}else fill()}
 $('sof').onchange=$('svol').onchange=$('sbr').onchange=(f=>()=>{f&&f();save()})($('sbr').onchange);
@@ -681,7 +743,7 @@ $('sof').onchange=$('svol').onchange=$('sbr').onchange=(f=>()=>{f&&f();save()})(
 if(o.pre!==undefined)$('pre').value=o.pre;if(o.w)$('iw').value=o.w;if(o.h)$('ih').value=o.h;if(o.fps)$('ifps').value=o.fps;
 if(o.enc==='rle'||o.enc==='jpeg')$('enc').value=o.enc;if(o.q)$('q').value=cl(o.q,50,100,90);
 if(o.sof!==undefined)$('sof').value=cl(o.sof,-400,400,0);if(o.svol!==undefined)$('svol').value=cl(o.svol,0,100,100);$('svolv').textContent=$('svol').value;
-if(o.sbr==='128000'||o.sbr==='160000')$('sbr').value=o.sbr;$('sofv').textContent=(+$('sof').value>0?'+':'')+$('sof').value+' ms';
+if(o.sbr==='128000'||o.sbr==='160000')$('sbr').value=o.sbr;$('spx').checked=o.spx===1;$('sofv').textContent=(+$('sof').value>0?'+':'')+$('sof').value+' ms';
 $('cust').classList.toggle('hide',+$('pre').value!==0);$('ifps').value=cl($('ifps').value,1,MAXFPS,15);size();encUi()})();
-rt();window.addEventListener('hashchange',rt);
+rt();window.addEventListener('hashchange',rt);diskList();
 </script>

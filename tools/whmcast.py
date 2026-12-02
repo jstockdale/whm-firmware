@@ -1464,10 +1464,12 @@ class Fleet:
             mb.put("frame", path + "&due=%d&via=%s&seq=%d" % (due, self.me, seq), body, dl, mt)
         return seq
 
-    def stamp_sound(self, path, body, due, meta):
+    def stamp_sound(self, path, body, due, meta, only=None):
+        """only: (rc14) the one panel this bundle is for (its own mix)"""
         dl = self.clock.mono(due) - DUE_MARGIN
         for mb in self.all:
-            mb.put("sound", path + "&due=%d&via=%s" % (due, self.me), body, dl, meta)
+            if only is None or mb is only:
+                mb.put("sound", path + "&due=%d&via=%s" % (due, self.me), body, dl, meta)
 
     def page_due(self, pts_us, audio):
         """(rc9) the page's pts on the fleet's clock, through --serve: the
@@ -1713,13 +1715,55 @@ def volume_gain(v):
     return (max(0, min(100, v)) / 100.0) ** 2
 
 
-def ogg_opus(path, kbps):
+# ---- (0.76.0-rc14) THE STEREO ACROSS THE PANELS. The owner: "each panel has a
+# mono speaker and they are evenly spaced. Let's do a smart stereo mix across
+# the soundbar ... anchor a virtual center for the stereo imaging and do a
+# smart mixdown in the center, and then give me stereo separation across
+# however many panels we have" - "optional ... without it, the panels keep
+# the current stereo mixdown mono across the fleet".
+# A panel's place in the strip, left to right, is p in -1..+1 (evenly spaced:
+# its rank among the strips the panels show). It plays the middle, (L+R)/2 -
+# what every panel plays without this - and p times the side, (R-L)/2:
+#     out = (1-p)/2 * L + (1+p)/2 * R
+# The middle panel plays today's mix exactly; the left end L alone, the
+# right end R alone; between them the blend is linear. What is panned to
+# the centre (a voice) is as loud on every panel as it is today - the
+# centre stays where it was - and what is panned to a side leans to it.
+# Two panels are L and R; one stays mono. The two gains sum to 1: no sample
+# can clip that did not clip in L or R.
+# The mix is the SENDER's: each panel is sent its own stream, coded as one
+# channel (as each is sent its own 64 columns of the picture). The panels'
+# sound code is as it was - their packet check takes a one-channel stream
+# as it takes a two-channel one - and every stream runs on the one sample
+# clock. Only where whmcast stamps (every panel on rc9 or later) and the
+# panels show strips ('wander <i> <n>'); else every panel gets the mono mix
+# as before, and whmcast says why.
+SPREAD = False                    # --spread (a file's cast); the page asks per cast
+SPREAD_KBPS = 96                  # one channel a panel
+
+
+def spread_gains(strip, strips):
+    """(a, b): the panel showing strip plays a * L + b * R; (0.5, 0.5) - the
+    mono mix - where there is no strip to go by or only one"""
+    s = sorted(set(strips))
+    if len(s) < 2 or strip not in s:
+        return 0.5, 0.5
+    p = 2.0 * s.index(strip) / (len(s) - 1) - 1.0
+    return (1.0 - p) / 2.0, (1.0 + p) / 2.0
+
+
+def ogg_opus(path, kbps, mix=None):
     """(0.76.0-rc4) the file's sound as the panels take it: Opus, 48 kHz
     stereo, 20 ms packets (ffmpeg's libopus, as the page's encoder), read
     from an Ogg stream. Yields the pre-skip (OpusHead) first, then each
     packet; nothing if the file has no sound or ffmpeg cannot encode it."""
     vol = ["-af", "volume=%.4f" % volume_gain(VOLUME)] if VOLUME != 100 else []
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "2", "-ar", "48000"] + vol +
+    ch = "2"
+    if mix is not None:           # (rc14) this panel's own mix, one channel: stereo first
+        ch = "1"                  #   (a 5.1 film's usual downmix), then a * L + b * R
+        vol = ["-af", "aformat=channel_layouts=stereo,pan=mono|c0=%.4f*c0+%.4f*c1%s" % (
+            mix[0], mix[1], ",volume=%.4f" % volume_gain(VOLUME) if VOLUME != 100 else "")]
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", ch, "-ar", "48000"] + vol +
                          ["-c:a", "libopus", "-b:a", "%dk" % kbps, "-frame_duration", "20",
                           "-application", "audio", "-f", "ogg", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -1763,6 +1807,8 @@ class Sound(threading.Thread):
         super().__init__(daemon=True)
         self.p, self.tok, self.t0 = Panel(host), tok, t0
         self.fleet = fleet                      # (rc7) the direct lane
+        self.path, self.kbps = path, kbps
+        self.spread = ""                        # (rc14) how the panels' sound is mixed, said
         self.src = ogg_opus(path, kbps)
         self.sid = int.from_bytes(os.urandom(4), "little")
         self.stop_ = threading.Event()
@@ -1828,6 +1874,28 @@ class Sound(threading.Thread):
         sent to every panel a full lead before its first sample is due"""
         fl = self.fleet
         clk, lead, j = fl.clock, fl.sound_lead_ms * 1000, 0   # (rc10) its own lead
+        # (rc14) the stereo across the panels: a stream a panel, each its own
+        # mix; the same samples in every stream's packet j (one file, one
+        # coder's settings, one pre-skip)
+        per = None
+        if SPREAD:
+            strips = [m.strip for m in fl.all]
+            if None in strips or len(set(strips)) < 2:
+                self.spread = "--spread: the panels show no strips ('wander <i> <n>' on each) - the mono mix on every panel"
+            else:
+                per = {}
+                for m in fl.all:
+                    g = ogg_opus(self.path, SPREAD_KBPS, spread_gains(m.strip, strips))
+                    if next(g, None) != self.skip:        # its pre-skip: the same coder
+                        per = None
+                        self.spread = "--spread: the streams' pre-skips differ - the mono mix on every panel"
+                        break
+                    per[m] = g
+                if per:
+                    self.spread = "the stereo across the panels: " + ", ".join(
+                        "%s %.0f%% L + %.0f%% R" % ((m.name,) + tuple(100 * x for x in spread_gains(m.strip, strips)))
+                        for m in sorted(fl.all, key=lambda m: m.strip))
+            print("whmcast: %s" % self.spread)
         while not self.stop_.is_set():
             pk = []
             while len(pk) < 10:
@@ -1837,6 +1905,12 @@ class Sound(threading.Thread):
                 pk.append(x)
             if not pk:
                 return
+            mine = None
+            if per:                               # each panel's own 10 packets
+                mine = {m: [x for x in (next(g, None) for _ in range(len(pk))) if x is not None]
+                        for m, g in per.items()}
+                if any(len(v) != len(pk) for v in mine.values()):
+                    return                        # a stream ended short: the sound ends with it
             while fl.anchor is None:              # (rc11) set by the cast's first frame
                 if self.stop_.wait(0.005):
                     return
@@ -1847,7 +1921,13 @@ class Sound(threading.Thread):
             body = b"".join(bytes([len(x) & 255, len(x) >> 8]) + x for x in pk)
             path = "/stream/audio?sid=%d&s=%d&pts=%d&n=%d&skip=%d" % (
                 self.sid, j * 960, j * 20000, len(pk), self.skip)
-            if fl.stamped:
+            if fl.stamped and mine:               # (rc14)
+                for m, v in mine.items():
+                    fl.stamp_sound(path, b"".join(bytes([len(x) & 255, len(x) >> 8]) + x for x in v),
+                                   due, {"k": j // 10, "pts": j * 20}, only=m)
+                self.sent += 1
+                self.ok += 1
+            elif fl.stamped:
                 fl.stamp_sound(path, body, due, {"k": j // 10, "pts": j * 20})
                 self.sent += 1
                 self.ok += 1
@@ -1861,8 +1941,9 @@ class Sound(threading.Thread):
     def summary(self):
         if self.skip is None and not self.sent:
             return "; sound: none (%s)" % self.last if self.last else ""
-        return "; sound: %d bundles, %d taken, %d refused (%d late)%s" % (
-            self.sent, self.ok, self.bad, self.late, " - " + self.last if self.last else "")
+        return "; sound: %d bundles, %d taken, %d refused (%d late)%s%s" % (
+            self.sent, self.ok, self.bad, self.late, " - " + self.last if self.last else "",
+            " (the stereo across the panels)" if self.spread.startswith("the stereo") else "")
 
 
 def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None, direct=True):
@@ -2064,11 +2145,165 @@ class Lent:
                 pass
 
 
+# ---- (0.76.0-rc14) A FILE STILL DOWNLOADING. The owner: "can we improve our
+# file reader so that we can start playing most filetypes while they are still
+# downloading? ... its partial right now and we cannot load it". The page
+# cannot: once a file changes after it was picked, the browser refuses every
+# read of it (NotReadableError - tried: a picked file read, grown by one
+# write, then unreadable), and a download changes it all the time. So whmcast
+# reads the file itself: --media-dir <folder> names the one folder it may read
+# from, the page lists that folder's films (GET /media/dir) and picks one by
+# its name there (POST /media/open {"disk": name} - never a path of the
+# page's making), and from then on it is a file as a lent one is: probed,
+# remuxed from a time, its sound converted if the browser cannot decode it -
+# ffmpeg reading it through /media/f/<id> as before, from the disk now.
+# What "still downloading" asks of that read:
+#   - the file's size is said as what it WILL be (a Matroska file says so in
+#     its first bytes: the Segment's size), so ffmpeg does not take today's
+#     end for the film's;
+#   - a read that begins beyond what is there fails at once (416) - ffmpeg's
+#     look for the index at a Matroska file's end, which it then does
+#     without;
+#   - a read that reaches what is there WAITS for the download (while the
+#     file still grows: 20 s without a byte is "no longer"), so the film
+#     plays on into what arrives;
+#   - "what is there" is the file's first run of data: a sparse file (a
+#     torrent's, its pieces out of order) counts to its first hole.
+# Not cured: an MP4 with its index at the end cannot start before it is
+# whole; pieces out of order play to the first gap and wait there.
+MEDIA_EXT = {".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".mts", ".avi", ".mpg",
+             ".mpeg", ".ogv", ".flv", ".wmv", ".part", ".crdownload"}
+DISK_LIVE_S = 20                  # a file that grew in the last 20 s is still downloading
+DISK_CHUNK = 256 << 10            # its reads: small, to stay near the download's edge
+DISK_OPEN_END = 1 << 50           # the size said of a growing file that does not say its own
+
+
+def ebml_total(path):
+    """a Matroska (WebM) file's whole size as its first bytes say it - the
+    EBML header, then the Segment's size - or 0 (not Matroska, or a Segment
+    of unknown size: a live recording)"""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(64)
+    except OSError:
+        return 0
+
+    def vint(o):
+        if o >= len(b) or not b[o]:
+            return None, o
+        n = 9 - b[o].bit_length()
+        if o + n > len(b):
+            return None, o
+        v = b[o] & (0xFF >> n)
+        for x in b[o + 1:o + n]:
+            v = v << 8 | x
+        return (None if v == (1 << 7 * n) - 1 else v), o + n     # all ones: unknown
+    if b[:4] != b"\x1a\x45\xdf\xa3":
+        return 0
+    hl, o = vint(4)
+    if hl is None or o + hl + 4 > len(b) or b[o + hl:o + hl + 4] != b"\x18\x53\x80\x67":
+        return 0
+    sz, o2 = vint(o + hl + 4)
+    return o2 + sz if sz else 0
+
+
+class Disk:
+    """A file on this computer's disk, read as a lent one is (ask, wait,
+    drop) - and, while it is still being written, waited for."""
+
+    chunk = DISK_CHUNK
+
+    def __init__(self, path, name):
+        self.id = secrets.token_hex(16)
+        self.path, self.name = path, name
+        self.cv = threading.Condition()
+        self.seen, self.closed, self.procs = time.monotonic(), False, set()
+        self.duration = 0.0
+        self.acopy = self.nosound = False  # its sound as it is (the browser decodes it); none
+        self.n, self.t_change, self.t_open = -1, None, time.monotonic()   # the bytes there, when they grew
+        st = os.stat(path)
+        self.live0 = time.time() - st.st_mtime < DISK_LIVE_S     # written to just now
+        self.have()
+        tot = ebml_total(path)
+        self.size = max(tot, st.st_size) if tot else (DISK_OPEN_END if self.live0 else st.st_size)
+
+    def have(self):
+        """the bytes that are there: the file's first run of data"""
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+        except OSError:
+            return max(0, self.n)
+        try:
+            n = os.fstat(fd).st_size
+            try:
+                n = min(n, os.lseek(fd, 0, os.SEEK_HOLE))
+            except (OSError, AttributeError):
+                pass
+        finally:
+            os.close(fd)
+        if n != self.n:
+            if self.n >= 0:
+                self.t_change = time.monotonic()
+            self.n = n
+        return n
+
+    def live(self):
+        """still downloading: it grew in the last DISK_LIVE_S (or, not yet
+        watched that long, was written to just before it was opened)"""
+        if self.have() >= self.size:
+            return False
+        ref = self.t_change if self.t_change is not None else (self.t_open if self.live0 else None)
+        return ref is not None and time.monotonic() - ref < DISK_LIVE_S
+
+    def ask(self, off, n):
+        return (off, n)
+
+    def wait(self, q, tmo=60):
+        """n bytes at off: at once if they are there; waited for while the
+        file still grows; None when it does not (or this reader's file is
+        closed)"""
+        off, n = q
+        end = time.monotonic() + tmo
+        while not self.closed:
+            self.seen = time.monotonic()
+            if self.have() >= off + n:
+                try:
+                    with open(self.path, "rb") as f:
+                        f.seek(off)
+                        return f.read(n)
+                except OSError:
+                    return None
+            if not self.live() or time.monotonic() > end:
+                return None
+            time.sleep(0.2)
+        return None
+
+    def drop(self, qs):
+        pass
+
+    def need(self, tmo=20):               # the page lends nothing of it
+        self.seen = time.monotonic()
+        return []
+
+    def give(self, q, b):
+        pass
+
+    def close(self):
+        self.closed = True
+        for p in list(self.procs):
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+
 class Media:
     """--serve's /media/*: the files the page lends, their probe, their remux."""
 
-    def __init__(self, port):
+    def __init__(self, port, folder=None):
         self.port, self.lock, self.files = port, threading.Lock(), {}
+        # (rc14) --media-dir: the one folder whmcast reads films from itself
+        self.dir = os.path.realpath(os.path.expanduser(folder)) if folder else None
         self.ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
         self.opus = False
         if self.ffmpeg:
@@ -2085,6 +2320,44 @@ class Media:
 
     def open(self, size, name):
         f = Lent(size, name)
+        with self.lock:
+            self.files[f.id] = f
+            old = sorted(self.files.values(), key=lambda x: x.seen)[:-MEDIA_FILES]
+        for o in old:
+            self.close(o.id)
+        return f
+
+    def listing(self):
+        """(rc14) --media-dir's films: [{name, size, at, growing}] - the
+        folder itself and one level under it (a torrent's own folder), the
+        newest first, 300 at most; nothing hidden, no link followed out"""
+        out = []
+        if not self.dir:
+            return out
+        now = time.time()
+        for root, dirs, files in os.walk(self.dir):
+            depth = 0 if root == self.dir else root[len(self.dir):].count(os.sep)
+            dirs[:] = [d for d in dirs if not d.startswith(".")] if depth < 1 else []
+            for n in files:
+                if n.startswith(".") or os.path.splitext(n)[1].lower() not in MEDIA_EXT:
+                    continue
+                p = os.path.join(root, n)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if not os.path.isfile(p) or not os.path.realpath(p).startswith(self.dir + os.sep):
+                    continue
+                out.append({"name": os.path.relpath(p, self.dir), "size": st.st_size, "at": int(st.st_mtime),
+                            "growing": now - st.st_mtime < DISK_LIVE_S})
+        out.sort(key=lambda e: -e["at"])
+        return out[:300]
+
+    def open_disk(self, name):
+        """a film of the listing, by its name there: None if it is not one"""
+        if not self.dir or not any(e["name"] == name for e in self.listing()):
+            return None
+        f = Disk(os.path.join(self.dir, name), name)
         with self.lock:
             self.files[f.id] = f
             old = sorted(self.files.values(), key=lambda x: x.seen)[:-MEDIA_FILES]
@@ -2138,6 +2411,18 @@ class Media:
             dur = 0.0
         a = au[pick] if au else None
         f.duration = dur                  # (rc13) the remux says it (Media.remux)
+        if isinstance(f, Disk):
+            # (rc14) a file whmcast reads itself is always played as its
+            # remux (the page has no file to play); its sound as it is where
+            # the browser decodes it
+            f.acopy = bool(a) and a.get("codec_name") in BROWSER_SOUND
+            f.nosound = not au
+            return {"ok": 1, "duration": dur, "video": vi[0].get("codec_name") if vi else None,
+                    "audio": [{"codec": s.get("codec_name"), "ch": s.get("channels"),
+                               "lang": (s.get("tags") or {}).get("language")} for s in au],
+                    "a": pick, "convert": True, "disk": True, "copy": f.acopy, "nosound": not au,
+                    "to": "Opus" if self.opus else "AAC", "growing": f.live(),
+                    "have": f.have(), "size": f.size if f.size < DISK_OPEN_END else 0}
         return {"ok": 1, "duration": dur, "video": vi[0].get("codec_name") if vi else None,
                 "audio": [{"codec": s.get("codec_name"), "ch": s.get("channels"),
                            "lang": (s.get("tags") or {}).get("language")} for s in au],
@@ -2158,6 +2443,17 @@ class Media:
         cmd += ["-copyts", "-i", self.url(f), "-map", "0:v:0?", "-map", "0:a:%d" % a, "-c:v", "copy",
                 "-af", "aformat=channel_layouts=stereo,alimiter=limit=0.944:level=0:latency=1"]
         cmd += (["-c:a", "libopus", "-b:a", "192k"] if self.opus else ["-c:a", "aac", "-b:a", "256k"])
+        if getattr(f, "acopy", False):    # (rc14) a disk file's sound the browser decodes: as it is
+            i = cmd.index("-af")
+            cmd[i:] = ["-c:a", "copy"]
+        if getattr(f, "nosound", False):  # ...or a film without sound: the picture alone
+            i = cmd.index("-map")
+            cmd[i:] = ["-map", "0:v:0", "-c:v", "copy"]
+            if f.duration > 0 and not os.environ.get("WHM_REMUX_NO_DURATION"):
+                d = int(round(f.duration * 1000))
+                cmd += ["-metadata:s:v:0", "DURATION=%02d:%02d:%02d.%03d000000" % (
+                    d // 3600000, d // 60000 % 60, d // 1000 % 60, d % 1000)]
+            return cmd + ["-f", "matroska", "pipe:1"]
         # (0.76.0-rc13) THE REMUX SAYS HOW LONG THE FILM IS. The owner: "I cannot
         # scrub the ... video ... It seeks but the playhead still thinks it's
         # starting from the beginning". A Matroska stream written to a pipe
@@ -2217,7 +2513,7 @@ def page_fit(mb, path, body):
     return body, 100
 
 
-def serve(host, port, tokens, direct=True):
+def serve(host, port, tokens, direct=True, media_dir=None):
     tok = tokens.get(host)
     if not tok:
         return 1
@@ -2254,7 +2550,10 @@ def serve(host, port, tokens, direct=True):
                 print("whmcast: the page's cast goes %s" % fleet[0].say())
             fleet[1] = now
             return fleet[0]
-    media = Media(port)               # (rc5) sound the browser cannot decode
+    if media_dir and not os.path.isdir(os.path.expanduser(media_dir)):
+        print("whmcast: --media-dir %s is not a folder" % media_dir)
+        return 1
+    media = Media(port, media_dir)    # (rc5) sound the browser cannot decode; (rc14) the disk's films
     mine = ("localhost:%d" % port, "127.0.0.1:%d" % port)
 
     class H(http.server.BaseHTTPRequestHandler):
@@ -2402,8 +2701,13 @@ def serve(host, port, tokens, direct=True):
                 fl = the_fleet(hd, fresh=True)
                 d = fl.direct or fl.stamped
                 ss = fl.strip_set(64 * 32) if d and fl.strips else []
+                # (rc14) the stereo across the panels: the strips to mix for -
+                # where whmcast stamps and every panel shows one (two at least)
+                sp = sorted({m.strip for m in fl.all}) if fl.stamped and fl.all and all(
+                    m.strip is not None for m in fl.all) else []
                 return self.jreply(200, {"direct": d, "strips": ss, "stamped": fl.stamped,
-                                         "ingest": fl.strip if ss else None})
+                                         "ingest": fl.strip if ss else None,
+                                         "spread": sp if len(sp) >= 2 else []})
             if u.path == "/stream/volume":    # (rc12) the panels' own speaker level
                 return self.volume("GET")
             if not u.path.startswith("/media/"):
@@ -2412,7 +2716,12 @@ def serve(host, port, tokens, direct=True):
                 return self.reply(403, "text/plain", "whmcast --serve lends files only to its own page")
             q = dict(urllib.parse.parse_qsl(u.query))
             if u.path == "/media/hello":
-                return self.jreply(200, {"ok": 1, "ffmpeg": media.ffmpeg, "opus": media.opus})
+                return self.jreply(200, {"ok": 1, "ffmpeg": media.ffmpeg, "opus": media.opus,
+                                         # (rc14) --media-dir: its folder's own name (not its path)
+                                         "dir": os.path.basename(media.dir) if media.dir else None})
+            if u.path == "/media/dir":           # (rc14) the films whmcast may read itself
+                return self.jreply(200, {"dir": os.path.basename(media.dir) if media.dir else None,
+                                         "files": media.listing() if media.ffmpeg else []})
             if u.path.startswith("/media/f/"):
                 return self.lent(media.get(u.path[len("/media/f/"):]))
             f = media.get(q.get("id"))
@@ -2425,6 +2734,12 @@ def serve(host, port, tokens, direct=True):
                 return self.jreply(200, {"q": [{"q": i, "off": o, "len": n} for i, o, n in w]})
             if u.path == "/media/probe":
                 return self.jreply(200, media.probe(f))
+            if u.path == "/media/have":          # (rc14) how much of a disk file is there now
+                if not isinstance(f, Disk):
+                    return self.jreply(404, {"why": "not a file whmcast reads itself"})
+                f.seen = time.monotonic()
+                return self.jreply(200, {"have": f.have(), "growing": f.live(),
+                                         "size": f.size if f.size < DISK_OPEN_END else 0})
             if u.path == "/media/play":
                 try:
                     t, a = max(0.0, float(q.get("t", "0"))), max(0, int(q.get("a", "0")))
@@ -2445,7 +2760,9 @@ def serve(host, port, tokens, direct=True):
                 s0, e = int(m.group(1)), min(int(m.group(2) or f.size - 1), f.size - 1)
             else:                                    # the last n bytes
                 s0, e = max(0, f.size - int(m.group(2))), f.size - 1
-            if s0 >= f.size or e < s0:
+            # (rc14) a disk file still downloading: a read that begins beyond
+            # what is there fails at once (ffmpeg's look for an index at the end)
+            if s0 >= f.size or e < s0 or (isinstance(f, Disk) and s0 > f.have()):
                 self.send_response(416)
                 self.send_header("Content-Range", "bytes */%d" % f.size)
                 self.send_header("Content-Length", "0")
@@ -2462,7 +2779,7 @@ def serve(host, port, tokens, direct=True):
             try:
                 while off <= e:
                     while len(fly) < MEDIA_AHEAD and nxt <= e:
-                        n = min(MEDIA_CHUNK, e - nxt + 1)
+                        n = min(getattr(f, "chunk", MEDIA_CHUNK), e - nxt + 1)
                         fly.append((f.ask(nxt, n), n))
                         nxt += n
                     q, n = fly.pop(0)
@@ -2523,6 +2840,14 @@ def serve(host, port, tokens, direct=True):
                         return self.jreply(503, {"ok": 0, "why": "no ffmpeg/ffprobe on this computer"})
                     try:
                         j = json.loads(body or b"{}")
+                        if isinstance(j, dict) and "disk" in j:   # (rc14) a film of --media-dir, by its name there
+                            fd = media.open_disk(str(j["disk"]))
+                            if not fd:
+                                return self.reply(404, "text/plain", "not a film of the folder whmcast reads "
+                                                  "(--media-dir)")
+                            print("whmcast: reading the page's pick from --media-dir itself%s" % (
+                                " - it is still being written" if fd.live() else ""))
+                            return self.jreply(200, {"id": fd.id})
                         size = int(j["size"])
                     except (ValueError, KeyError, TypeError):
                         return self.reply(400, "text/plain", "{size, name}")
@@ -2565,10 +2890,20 @@ def serve(host, port, tokens, direct=True):
                 left = (due - fl.clock.now()) // 1000
                 if left < 0:
                     return self.reply(503, "text/plain", "late: this sound is due in %+d ms" % left)
-                fl.stamp_sound(self.path, body, due, {"pts": pts // 1000})
+                to = fl.all
+                path = self.path
+                if "x" in q:                 # (rc14) one strip's own mix: to the panels showing it
+                    to = [m for m in fl.all if m.strip is not None and str(m.strip) == q["x"]]
+                    if not to:
+                        return self.reply(400, "text/plain", "x: no panel shows that strip")
+                    path = re.sub(r"&x=\d+", "", path)
+                    for m in to:
+                        fl.stamp_sound(path, body, due, {"pts": pts // 1000}, only=m)
+                else:
+                    fl.stamp_sound(path, body, due, {"pts": pts // 1000})
                 return self.reply(200, "text/plain", "ok sound %s packets, due +%d ms; stamped by "
                                   "whmcast for %s" % (q.get("n", "?"), left,
-                                                      ", ".join(m.name for m in fl.all)))
+                                                      ", ".join(m.name for m in to)))
             with (slock if snd else lock):   # a connection each, in order
                 code, txt = (ps if snd else p).req("POST", fl.path(self.path), body=body, headers=hd)
             if code == 200:
@@ -2582,6 +2917,10 @@ def serve(host, port, tokens, direct=True):
           "panel directly; Ctrl-C ends)" % host)
     print("         (rc5) a file's sound the browser cannot decode (DTS, AC-3, E-AC-3, TrueHD) is " +
           ("converted here by ffmpeg" if media.ffmpeg else "NOT converted: no ffmpeg/ffprobe on PATH"))
+    if media.dir:                     # (rc14)
+        print("         (rc14) the page may pick a film from %s (%d there now): read from the disk here, "
+              "one still downloading too%s" % (media.dir, len(media.listing()),
+                                               "" if media.ffmpeg else " - NOT without ffmpeg/ffprobe"))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -2640,7 +2979,7 @@ def upload(hosts, files, tokens):
 
 
 def main():
-    global WHOLE, CLOCK, LEAD_MS, PAGE_LEAD_MS, ADAPT, QMIN, STREAM, VOLUME
+    global WHOLE, CLOCK, LEAD_MS, PAGE_LEAD_MS, ADAPT, QMIN, STREAM, VOLUME, SPREAD
     ap = argparse.ArgumentParser(description="live-cast, serve the cast page, upload (docs/MEDIA.md)")
     ap.add_argument("--host", default="one.local", help="panel (comma list for --upload)")
     ap.add_argument("--size", default="128x64")
@@ -2662,6 +3001,17 @@ def main():
                          "scaled before it is encoded (default 100: as it is). The panels' own "
                          "speaker level ('mp3 fleet vol', the page's 'panel speakers: max') is the "
                          "ceiling over it")
+    ap.add_argument("--media-dir", metavar="FOLDER",
+                    help="(rc14, --serve) a folder whose films whmcast reads from the disk itself: "
+                         "the page lists them, and one still downloading plays as it arrives (a "
+                         "browser cannot read a file that is still being written). The page sees "
+                         "the folder's film names and what whmcast makes of the one picked - "
+                         "nothing else of the disk")
+    ap.add_argument("--spread", action="store_true",
+                    help="(rc14, --file) the stereo across the panels: each panel its own mix by its "
+                         "place in the strip - the left end the left channel, the right end the "
+                         "right, the middle both (what every panel plays without this); the page "
+                         "has a box for it")
     ap.add_argument("--sound-kbps", type=int, choices=(128, 160), default=128,
                     help="the sound's Opus bitrate (default 128)")
     ap.add_argument("--relay", action="store_true",
@@ -2692,6 +3042,7 @@ def main():
     if not 0 <= a.volume <= 100:
         ap.error("--volume is 0..100")
     VOLUME = a.volume
+    SPREAD = a.spread
     WHOLE = a.whole
     CLOCK = a.clock
     ADAPT = a.adapt == "on"
@@ -2719,7 +3070,7 @@ def main():
     if len(hosts) != 1:
         ap.error("cast and serve take one --host (the ingest: the fleet's clock)")
     if a.serve:
-        sys.exit(serve(hosts[0], a.serve, tokens, not a.relay))
+        sys.exit(serve(hosts[0], a.serve, tokens, not a.relay, a.media_dir))
     w, h = parse_size(a.size)
     fps = a.fps
     if not 0 < fps:
