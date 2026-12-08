@@ -122,6 +122,9 @@ which. `tools/whm_split_check.sh` asks every panel and says whether the
 fleet is on one key and one clock. No new setting, no new key; the
 verified announce is the same size (an rc15 panel says no radio: flash
 every panel). A join takes about 2 s longer (it scans every channel).
+A fleet that is split when you flash it: One's `fleet ota` does not reach
+the panels on the other radio - on each, `ota one.local force` (over ssh:
+`ssh two.local ota one.local force`; by One's name, not its address).
 
 From 0.76.0-rc14 (0.76.0-rc15): the music's two channels. MP3s the panels
 play themselves (`mp3 play`, `mp3 fleet play`, a DJ's set) now reach the

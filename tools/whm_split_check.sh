@@ -9,8 +9,8 @@
 #   3. each panel's clock (GET /stream/clock), against this computer's
 #   4. this network's access points, as this computer hears them (nmcli, if
 #      here; the network's name is not printed or kept)
-#   5. One's USB console for LISTEN seconds, if One is on USB (its SEAL: and
-#      election lines)
+#   5. One's USB console for LISTEN seconds, if One is on USB (its SEAL:,
+#      FLEET: and election lines)
 # Everything lands in ~/Downloads/whm-split-<time>/ (split.txt is the summary).
 # ==================== EDIT IF NEEDED ====================
 DL="$HOME/Downloads"                 # where whm_serial.py is, and where the folder goes
@@ -74,7 +74,7 @@ for ip in $IPS; do
   TOKS="$TOKS ${T:--}"
   if grep -q "brief: fw=" "$F"; then
     say "   $(printf '%-6s' "$nm") $(grep -m1 'brief: fw=' "$F" | sed 's/^ *//' | cut -c1-150)"
-    grep -E "^(anchor|role|prio|tsf|peers):|^  [A-Za-z0-9_-]+ +[a-z]+ +fw " "$F" | \
+    grep -E "^(anchor|role|prio|tsf|ap|elsewhere|peers):|^  [A-Za-z0-9_-]+ +[a-z]+ +fw " "$F" | \
       sed 's/^/          /' | cut -c1-120 | tee -a "$R"
     grep -m1 "air:" "$F" | sed -e 's/^ */          /' | cut -c1-150 | tee -a "$R"
   else
@@ -214,12 +214,12 @@ fi
 
 # ---- 5. One's console ----
 if [ "$USB" = yes ]; then
-  say "== 5. One's console for $LISTEN s (its SEAL: and election lines) ..."
+  say "== 5. One's console for $LISTEN s (its SEAL:, FLEET: and election lines) ..."
   python3 "$DL/whm_serial.py" "$ONE_PORT" "$W/.one.raw" "sync status" "@$LISTEN" > /dev/null < /dev/null
   grep -vi 'ssid\|joining' "$W/.one.raw" > "$W/one.log" 2> /dev/null; rm -f "$W/.one.raw"
-  N=$(grep -c "SEAL:\|stepping down\|promoted to anchor\|taking over\|no anchor heard\|election held\|election in\|anchor: '" "$W/one.log")
+  N=$(grep -c "SEAL:\|FLEET:\|stepping down\|promoted to anchor\|taking over\|no anchor heard\|election held\|election in\|anchor: '" "$W/one.log")
   if [ "$N" -gt 0 ]; then
-    grep "SEAL:\|stepping down\|promoted to anchor\|taking over\|no anchor heard\|election held\|election in\|anchor: '" "$W/one.log" | \
+    grep "SEAL:\|FLEET:\|stepping down\|promoted to anchor\|taking over\|no anchor heard\|election held\|election in\|anchor: '" "$W/one.log" | \
       sed 's/^[^|]*| //' | sed 's/^/   /' | cut -c1-200 | tail -12 | tee -a "$R"
   else
     say "   no SEAL: or election line in $LISTEN s (the whole console: $W/one.log)"
