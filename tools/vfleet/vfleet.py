@@ -387,6 +387,14 @@ def lan_up(names, run_dir):
 # ---------------------------------------------------------------------------
 # a panel: its namespace, its process, its USB console
 # ---------------------------------------------------------------------------
+# ANOTHER ACCESS POINT (the owner's split, 2026-12-08): the panels named in
+# $VFLEET_OTHER_AP (a comma list) join the network through a second access
+# point - the same LAN, another radio, so ANOTHER TSF (this one started 37 s
+# later). Everything else is as ever.
+OTHER_AP = set(x for x in os.environ.get("VFLEET_OTHER_AP", "").split(",") if x)
+OTHER_AP_NS = 37_000_000_000
+
+
 class Panel:
     def __init__(self, fleet, i, name):
         self.fleet, self.i, self.name = fleet, i, name
@@ -494,7 +502,8 @@ class Panel:
                "GCOV_PREFIX_STRIP": "0", "LANG": "C"}
         cmd = ["nsenter", "--net=/proc/%d/ns/net" % self.holder.pid, "--", self.fleet.vpanel,
                "--dir", self.dir, "--name", self.name, "--index", str(self.i), "--mac", self.mac,
-               "--tsf-epoch-ns", str(self.fleet.tsf_epoch), "--reset", reset, "--ppm", str(self.ppm),
+               "--tsf-epoch-ns", str(self.fleet.tsf_epoch + (OTHER_AP_NS if self.name in OTHER_AP else 0)),
+               "--reset", reset, "--ppm", str(self.ppm),
                "--boots", str(self.boots), "--fw-image", FW_IMAGE, "--partitions", PARTITIONS]
         err = open(self.errlog_path, "ab")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
