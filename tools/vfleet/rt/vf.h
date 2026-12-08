@@ -23,6 +23,8 @@
 #define VF_EXIT_INT_WDT 78
 #define VF_EXIT_FATAL 79        /* the runtime itself could not go on */
 
+#define VF_AP1_LATE_NS 37000000000LL   /* the second access point's TSF 0, after the first's */
+
 typedef struct {
     char name[17];              /* the fleet name it is provisioned as (logs only) */
     int index;
@@ -30,6 +32,13 @@ typedef struct {
     uint8_t mac[6];
     int reset;                  /* esp_reset_reason_t of this boot */
     int64_t tsf_epoch_ns;       /* CLOCK_MONOTONIC ns at TSF 0: the fleet's, shared */
+    /* (0.76.0-rc16) TWO ACCESS POINTS: one network, two radios, two TSFs
+       (the second started VF_AP1_LATE_NS later). aps: how many the network
+       has (1: as ever); ap_boot: the one this panel hears strongest - what
+       an unpinned join takes; ap_hear: a bit for each it hears at all; ap:
+       the one it is on now (vf_net.c's association) */
+    int aps, ap_boot, ap_hear;
+    volatile int ap;
     int64_t boot_ns;            /* CLOCK_MONOTONIC ns at this boot */
     double ppm;                 /* this panel's crystal: its uptime runs (1 + ppm/1e6) fast */
     int64_t rtc_unix_us;        /* the system clock at boot (the RTC kept it), 0: none */

@@ -630,6 +630,25 @@ on One, `wander 1 2` on Two). A camera that films both panels at 120 or
        followers' err under a millisecond, as before).
     d. `mp3 fleet spread off`: both tones from every panel again.
     PASS by ear on b-d; record a.
+23. (0.76.0-rc16) One fleet, one access point. Three panels on rc16 on
+    a network whose name two radios serve (the owner's: both on channel
+    1), this computer on the same LAN.
+    a. `bash whm_split_check.sh`: ONE KEY, ONE CLOCK, one anchor (One);
+       each panel's `sync status` has `ap:` with the same two bytes.
+    b. Power-cycle Two and Three (not One). Within a minute run the
+       check again: ONE CLOCK. If either came back on the other radio,
+       its console (or `ssh <panel> sync status`: `1 move`) says it
+       moved; One's says `0 moves`. Record how long the fleet took to be
+       whole and whether a cast running on One's side stuttered while a
+       panel scanned.
+    c. If a panel can be put where it hears only the far radio: it stays
+       there, says `no move ... not heard from here`, and One's `sync
+       status` names it `elsewhere:`. Skip if it cannot be arranged.
+    d. A cast (`whmcast.py --file`) with the fleet whole: as before. If
+       b caught a moment with two clocks, whmcast said THE PANELS ARE ON
+       TWO CLOCKS and sent nothing.
+    PASS: a, b. Record c, d, and each panel's reset reason (`status
+    brief`: rst=) - Three said BROWNOUT on 2026-12-08.
 
 Record: the whmcast exit codes, `media status` from both panels after
 2 and 8, and the camera clips; (rc3) every panel's `media status` after

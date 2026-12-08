@@ -793,6 +793,7 @@ try:
         def __init__(self, host, tok, want=True, fps=10, quality=90):
             self.direct, self.strips, self.strip, self.me = True, True, 0, "One"
             self.stamped = False             # (rc9) the ingest stamps here
+            self.split = ""                  # (rc16) one clock
             fl_.append(self)
 
         def say(self):
@@ -1257,6 +1258,19 @@ try:
           len(set(x[0] for f in (one, two, three) for x in f.sound)) == 1,
           "(rc14) ...the three streams on one sample clock: the same stream id, each bundle the same "
           "first sample and count on every panel (%d bundles)" % len(s1["One"]))
+    # (rc16) TWO CLOCKS: Two and Three on another access point (the owner's
+    # split, 310 s apart) - whmcast says so and casts nothing
+    two.tsf_off = three.tsf_off = -310461000
+    rc5, out5, pk5, amp5 = lr_cast()
+    two.tsf_off = three.tsf_off = 0
+    check(rc5 == 1 and "THE PANELS ARE ON TWO CLOCKS: Two is -310.5 s, Three is -310.5 s from One's" in out5
+          and "whm_split_check.sh" in out5 and not any(pk5.values()) and
+          not any(f.frames for f in (one, two, three)),
+          "(rc16) panels on two access points' clocks (Two and Three 310 s from One): whmcast says "
+          "which and by how much, and sends no frame and no sound (exit 1)")
+    rc6, out6, pk6, amp6 = lr_cast()
+    check(rc6 == 0 and "TWO CLOCKS" not in out6 and pk6["One"] and pk6["One"] == pk6["Two"],
+          "(rc16) ...and on one clock again it casts as before")
     for f in (one, two, three):
         f.strip = None
     rc2, out2, pk2, amp2 = lr_cast("--spread")

@@ -194,6 +194,12 @@ the walker; OTA, SSH, reboots).
   sounds at half a metre's width (a width beyond L and R is not built);
   whether a one-channel stream costs a panel less to decode; a torrent's
   pieces out of order (plays to the first gap).
+  0.76.0-rc16: one fleet, one access point - the owner's split (One the
+  anchor of itself, Three of Two): panels on two radios of one network
+  have two TSFs. The join takes the strongest radio; the verified
+  announce says the radio; every panel moves to the best-ranked panel's.
+  vfleet.py split; whm_split_check.sh. Open: on the panels (BENCH 23); a
+  best-ranked panel on a radio the others do not hear.
   0.76.0-rc15: the music's two channels - each panel mixes what it
   decodes: both channels on every panel (the one-channel codec played
   one of the two), or its share by its place in the strip (mp3 fleet

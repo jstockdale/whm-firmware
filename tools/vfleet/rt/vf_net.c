@@ -283,7 +283,29 @@ static wifi_mode_t s_mode = WIFI_MODE_NULL;
 static wifi_config_t s_cfg_sta, s_cfg_ap;
 static wifi_ps_type_t s_ps = WIFI_PS_MIN_MODEM;
 static unsigned s_assoc_gen;           /* a connect/disconnect cancels an association in flight */
-static const uint8_t k_bssid[6] = { 0x02, 0x56, 0x46, 0x4c, 0x45, 0x54 };
+/* (rc16) the network's radios: one (as ever) or two - vf_panel.aps */
+static const uint8_t k_bssids[2][6] = { { 0x02, 0x56, 0x46, 0x4c, 0x45, 0x54 },
+                                        { 0x02, 0x56, 0x46, 0x4c, 0xa2, 0x02 } };
+#define k_bssid (k_bssids[vf_panel.ap])
+/* heard: by its --ap-hear bit, and not while <the panel's folder>/ap<i>.off
+   is there (a test takes a radio away from one panel as it runs) */
+static bool ap_heard(int i)
+{
+    if (i >= vf_panel.aps || !(vf_panel.ap_hear >> i & 1)) return false;
+    char f[600];
+    snprintf(f, sizeof(f), "%s/ap%d.off", vf_panel.dir, i);
+    return access(f, F_OK) != 0;
+}
+/* the radio a join takes: the pinned one (-1: not heard), else the strongest */
+static int ap_for_join(void)
+{
+    if (s_cfg_sta.sta.bssid_set) {
+        for (int i = 0; i < vf_panel.aps; i++)
+            if (!memcmp(s_cfg_sta.sta.bssid, k_bssids[i], 6)) return ap_heard(i) ? i : -1;
+        return -1;
+    }
+    return vf_panel.ap_boot;
+}
 #define AP_SSID "vfleet"
 #define AP_CHANNEL 6
 
@@ -316,6 +338,15 @@ static void assoc_task(void *arg)
         pthread_mutex_unlock(&s_wm);
         if (cancelled) vTaskDelete(NULL);
         uint32_t ip, mask;
+        if (ap_for_join() < 0) {                /* (rc16) the pinned radio is not heard */
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            pthread_mutex_lock(&s_wm);
+            bool mine = gen == s_assoc_gen;
+            if (mine) s_connecting = false;
+            pthread_mutex_unlock(&s_wm);
+            if (mine) post_disconnected(201);  /* NO_AP_FOUND */
+            vTaskDelete(NULL);
+        }
         if (link_up() && link_addr(&ip, &mask)) break;
         if (vf_mono_ns() > give_up) {
             pthread_mutex_lock(&s_wm);
@@ -332,6 +363,7 @@ static void assoc_task(void *arg)
         vTaskDelete(NULL);
     }
     s_connecting = false;
+    vf_panel.ap = ap_for_join() < 0 ? vf_panel.ap_boot : ap_for_join();   /* (rc16) */
     s_sta_connected = true;
     pthread_mutex_unlock(&s_wm);
     wifi_event_sta_connected_t c;
@@ -560,7 +592,8 @@ esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *cfg, bool block)
     if (!s_wifi_started) return ESP_ERR_WIFI_NOT_STARTED;
     if (s_mode == WIFI_MODE_AP) return ESP_ERR_WIFI_MODE;
     vTaskDelay(pdMS_TO_TICKS(block ? 1500 : 10));
-    s_scan_n = link_up() ? 1 : 0;
+    s_scan_n = 0;
+    for (int i = 0; link_up() && i < vf_panel.aps; i++) s_scan_n += ap_heard(i);
     esp_event_post(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, NULL, 0, portMAX_DELAY);
     return ESP_OK;
 }
@@ -573,24 +606,26 @@ esp_err_t esp_wifi_scan_get_ap_num(uint16_t *number)
     return ESP_OK;
 }
 
-static void ap_record(wifi_ap_record_t *r)
+static void ap_record_of(wifi_ap_record_t *r, int ap)
 {
     memset(r, 0, sizeof(*r));
-    memcpy(r->bssid, k_bssid, 6);
+    memcpy(r->bssid, k_bssids[ap], 6);
     snprintf((char *)r->ssid, sizeof(r->ssid), "%s", AP_SSID);
     r->primary = AP_CHANNEL;
-    r->rssi = rssi_now();
+    r->rssi = ap == vf_panel.ap_boot ? rssi_now() : (int8_t)(rssi_now() - 16);   /* the far one */
     r->authmode = WIFI_AUTH_WPA2_PSK;
     r->pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
     r->group_cipher = WIFI_CIPHER_TYPE_CCMP;
     r->phy_11b = r->phy_11g = r->phy_11n = 1;
     snprintf(r->country.cc, sizeof(r->country.cc), "US");
 }
+static void ap_record(wifi_ap_record_t *r) { ap_record_of(r, vf_panel.ap); }
 
 esp_err_t esp_wifi_scan_get_ap_records(uint16_t *number, wifi_ap_record_t *recs)
 {
-    uint16_t n = *number < s_scan_n ? *number : s_scan_n;
-    for (uint16_t i = 0; i < n; i++) ap_record(&recs[i]);
+    uint16_t n = 0;
+    for (int i = 0; i < vf_panel.aps && n < *number && n < s_scan_n; i++)
+        if (ap_heard(i)) ap_record_of(&recs[n++], i);
     *number = n;
     s_scan_n = 0;                /* IDF frees the list once read */
     return ESP_OK;

@@ -212,7 +212,9 @@ typedef enum {
 } wifi_auth_mode_t;
 typedef enum { WIFI_PS_NONE, WIFI_PS_MIN_MODEM, WIFI_PS_MAX_MODEM } wifi_ps_type_t;
 typedef enum { WIFI_SECOND_CHAN_NONE = 0, WIFI_SECOND_CHAN_ABOVE, WIFI_SECOND_CHAN_BELOW } wifi_second_chan_t;
-typedef enum { WIFI_ALL_CHANNEL_SCAN = 0, WIFI_FAST_SCAN } wifi_scan_method_t;
+/* (rc16) as the driver's header has them: the fast scan is 0, its default */
+typedef enum { WIFI_FAST_SCAN = 0, WIFI_ALL_CHANNEL_SCAN } wifi_scan_method_t;
+#define WIFI_REASON_NO_AP_FOUND 201
 typedef enum { WIFI_CONNECT_AP_BY_SIGNAL = 0, WIFI_CONNECT_AP_BY_SECURITY } wifi_sort_method_t;
 typedef enum {
     WIFI_CIPHER_TYPE_NONE = 0, WIFI_CIPHER_TYPE_WEP40, WIFI_CIPHER_TYPE_WEP104,

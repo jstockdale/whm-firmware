@@ -387,12 +387,18 @@ def lan_up(names, run_dir):
 # ---------------------------------------------------------------------------
 # a panel: its namespace, its process, its USB console
 # ---------------------------------------------------------------------------
-# ANOTHER ACCESS POINT (the owner's split, 2026-12-08): the panels named in
-# $VFLEET_OTHER_AP (a comma list) join the network through a second access
-# point - the same LAN, another radio, so ANOTHER TSF (this one started 37 s
-# later). Everything else is as ever.
-OTHER_AP = set(x for x in os.environ.get("VFLEET_OTHER_AP", "").split(",") if x)
-OTHER_AP_NS = 37_000_000_000
+# ANOTHER ACCESS POINT (the owner's split, 2026-12-08: One the anchor of
+# itself, Three the anchor of Two, one fleet key). The panels named in
+# $VFLEET_OTHER_AP (a comma list) hear a second access point strongest and
+# join through it - the same LAN, another radio, so ANOTHER TSF (it started
+# 37 s later: vf.h). Those in $VFLEET_AP_DEAF hear only their own (a move to
+# the other cannot be). Read at each spawn, so a test sets them as it goes.
+def other_ap():
+    return set(x for x in os.environ.get("VFLEET_OTHER_AP", "").split(",") if x)
+
+
+def ap_deaf():
+    return set(x for x in os.environ.get("VFLEET_AP_DEAF", "").split(",") if x)
 
 
 class Panel:
@@ -502,9 +508,13 @@ class Panel:
                "GCOV_PREFIX_STRIP": "0", "LANG": "C"}
         cmd = ["nsenter", "--net=/proc/%d/ns/net" % self.holder.pid, "--", self.fleet.vpanel,
                "--dir", self.dir, "--name", self.name, "--index", str(self.i), "--mac", self.mac,
-               "--tsf-epoch-ns", str(self.fleet.tsf_epoch + (OTHER_AP_NS if self.name in OTHER_AP else 0)),
-               "--reset", reset, "--ppm", str(self.ppm),
+               "--tsf-epoch-ns", str(self.fleet.tsf_epoch), "--reset", reset, "--ppm", str(self.ppm),
                "--boots", str(self.boots), "--fw-image", FW_IMAGE, "--partitions", PARTITIONS]
+        other, deaf = other_ap(), ap_deaf()
+        if other:                              # (rc16) the network has two access points
+            cmd += ["--aps", "2", "--ap", "1" if self.name in other else "0"]
+            if self.name in deaf:
+                cmd += ["--ap-hear", "2" if self.name in other else "1"]
         err = open(self.errlog_path, "ab")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                                      env=env, preexec_fn=pdeathsig, bufsize=0)
@@ -1188,6 +1198,193 @@ FIRE_LINE = {
     "drawing": re.compile(r"fire: drawing ([\d.]+) ms a frame"),
     "answered": re.compile(r"fire: source \S+ - polling: .*last answer ([\d.]+) s ago"),
 }
+
+
+def _sync_status(p):
+    """a panel's 'sync status', as lines"""
+    m = p.mark()
+    p.send("sync status")
+    time.sleep(1.3)
+    return [t for t in p.since(m)]
+
+
+def _ap_of(lines):
+    for t in lines:
+        r = re.search(r"^ap:\s+(\.\.:[0-9a-f]{2}:[0-9a-f]{2}) .*?(\d+) moves?, (\d+) refused", t)
+        if r:
+            return r.group(1), int(r.group(2)), int(r.group(3)), "pinned" in t
+    return None, 0, 0, False
+
+
+def cmd_split(a):
+    """(0.76.0-rc16) ONE NETWORK, TWO ACCESS POINTS - the owner's split,
+    2026-12-08: One the anchor of itself, Three the anchor of Two, one key,
+    two clocks. Each case powers the fleet up with some panels hearing the
+    second access point strongest (another TSF), and the fleet is WHOLE when
+    One is the only anchor, every brief names it, every panel holds the key
+    and every panel is on One's access point with none elsewhere:
+      1 One alone on the second - Two and Three move to it
+      2 the fleet whole on the first, then Two and Three power-cycle and
+        come back on the second (the owner's) - they move back to One's
+      3 Three on the second and hearing nothing else - it stays and says
+        so, once (the back-off holds); One and Two are a fleet
+      4 after 1: Two loses the second for good (not heard; its link drops)
+        - three failed pinned joins, then the strongest; the second heard
+        again, it moves back after the back-off"""
+    vp = build(quiet=True)
+    enter_lan()
+    if not os.path.exists(provisioned_path()):
+        die("provision the fleet first: vfleet.py provision", 1)
+    fleet = Fleet(PANELS, vp, new_run_dir("split"))
+
+    def on_term(sig, frame):
+        fleet.stop()
+        sys.exit(130)
+    signal.signal(signal.SIGTERM, on_term)
+    lan_up(fleet.names, fleet.run_dir)
+    for p in fleet.panels:
+        p.netns()
+    bad = 0
+
+    def line(ok, what, detail=""):
+        nonlocal bad
+        bad += 0 if ok else 1
+        say("%s  %s%s" % ("ok  " if ok else "FAIL", what, (" - " + detail) if detail else ""))
+
+    def off_files(clear=True):
+        for p in fleet.panels:
+            for i in (0, 1):
+                try:
+                    os.unlink(os.path.join(p.dir, "ap%d.off" % i))
+                except OSError:
+                    pass
+
+    def power_up(other, deaf=""):
+        os.environ["VFLEET_OTHER_AP"] = other
+        os.environ["VFLEET_AP_DEAF"] = deaf
+        off_files()
+        marks = {p.name: p.mark() for p in fleet.panels}
+        for p in fleet.panels:
+            p.plug()
+        for p in fleet.panels:
+            p.start("POWERON")
+            time.sleep(0.15)
+        late = fleet.wait_prompt(30)
+        if late:
+            fleet.stop()
+            die("%s did not start its console (see %s)" % (late, fleet.run_dir), 1)
+        return marks
+
+    def power_down():
+        for p in fleet.panels:
+            p.power_off()
+        time.sleep(1.0)
+
+    def look():
+        bs = briefs_of(fleet)
+        st = {p.name: _sync_status(p) for p in fleet.panels}
+        aps = {n: _ap_of(l) for n, l in st.items()}
+        els = {n: [t for t in l if t.startswith("elsewhere:")] for n, l in st.items()}
+        return bs, aps, els
+
+    def whole(bs, aps, els, who=None, apart=False):
+        who = who or fleet.names
+        one = fleet.names[0]
+        return (all(bs[n] and bs[n]["anchor"] == one and bs[n]["key"] == "1" for n in who) and
+                [n for n in who if bs[n]["role"] == "anchor"] == [one] and
+                len(set(aps[n][0] for n in who)) == 1 and aps[one][0] and
+                (apart or not any(els[n] for n in who)))
+
+    def wait_whole(timeout, who=None, apart=False):
+        end, t0 = time.time() + timeout, time.time()
+        while True:
+            bs, aps, els = look()
+            if whole(bs, aps, els, who, apart):
+                return True, time.time() - t0, bs, aps, els
+            if time.time() > end:
+                return False, time.time() - t0, bs, aps, els
+            time.sleep(2)
+
+    def told(bs, aps):
+        return "; ".join("%s %s->%s on %s (%d moved, %d refused)" % (
+            n, bs[n]["role"] if bs[n] else "?", bs[n]["anchor"] if bs[n] else "?", aps[n][0], aps[n][1],
+            aps[n][2]) for n in fleet.names)
+
+    one, two, three = fleet.panels[0], fleet.panels[1], fleet.panels[2]
+    # ---- 1. One alone on the second ----
+    mk = power_up("One")
+    ok, t, bs, aps, els = wait_whole(75)
+    line(ok and aps["One"][1] == 0 and aps["Two"][1] == 1 and aps["Three"][1] == 1,
+         "1 One alone on the second access point: Two and Three move to it, One the only anchor",
+         "%.0f s; %s" % (t, told(bs, aps)))
+    said = [t_ for t_ in two.since(mk["Two"]) if "FLEET: 'One' (prio" in t_ and "moving there" in t_]
+    line(len(said) == 1, "1 Two says why it moves, once", (said[-1][-130:] if said else "no such line"))
+    # ---- 4. Two loses the second for good ----
+    if ok:
+        m = two.mark()
+        open(os.path.join(two.dir, "ap1.off"), "w").close()
+        two.link(False)
+        time.sleep(4)
+        two.link(True)
+        h = two.wait(r"does not answer - joining the strongest", m, 40)
+        h2 = two.wait(r"on access point \.\.:45:54", m, 20) if h else None
+        fails = len([t_ for t_ in two.since(m) if "STA disconnected (reason" in t_])
+        line(bool(h and h2), "4 Two's pinned access point gone: after failed joins it takes the strongest",
+             "%d disconnects said, each with its reason" % fails)
+        h3 = two.wait(r"no move to the fleet's access point \.\.:a2:02: not heard from here", m, 40)
+        line(bool(h3), "4 ... and says the fleet's is not heard from here (it stays on its own)")
+        bs, aps, els = look()
+        line(bool(els["Two"]) and bool(els["One"]),
+             "4 ... 'sync status' on both sides names the panel elsewhere",
+             (els["Two"][0][:110] if els["Two"] else "nothing on Two"))
+        os.unlink(os.path.join(two.dir, "ap1.off"))
+        ok4, t, bs, aps, els = wait_whole(130)
+        line(ok4, "4 the access point heard again: Two moves back after the back-off, the fleet whole",
+             "%.0f s; %s" % (t, told(bs, aps)))
+    power_down()
+    # ---- 2. the owner's: whole, then Two and Three come back on the second ----
+    mk = power_up("")
+    ok, t, bs, aps, els = wait_whole(60)
+    line(ok, "2 one access point: the fleet whole, nobody moved",
+         "%.0f s; %s" % (t, told(bs, aps)))
+    os.environ["VFLEET_OTHER_AP"] = "Two,Three"
+    for p in (two, three):
+        p.power_off()
+    time.sleep(1.5)
+    for p in (two, three):
+        p.plug()
+        p.start("POWERON")
+    late = fleet.wait_prompt(30)
+    if late:
+        fleet.stop()
+        die("%s did not start its console (see %s)" % (late, fleet.run_dir), 1)
+    time.sleep(6)
+    bs, aps, els = look()
+    line(aps["Two"][0] == "..:a2:02" and aps["Three"][0] == "..:a2:02" and aps["One"][0] == "..:45:54",
+         "2 Two and Three power-cycled: back on the second access point, One on the first",
+         told(bs, aps))
+    ok, t, bs, aps, els = wait_whole(75)
+    line(ok and aps["One"][1] == 0 and aps["One"][0] == "..:45:54",
+         "2 ... they move to One's, One stays and is the only anchor",
+         "%.0f s; %s" % (t, told(bs, aps)))
+    power_down()
+    # ---- 3. Three on the second, hearing nothing else ----
+    mk = power_up("Three", "Three")
+    ok, t, bs, aps, els = wait_whole(60, who=["One", "Two"], apart=True)
+    line(ok and bool(els["One"]), "3 Three on the second, deaf to the first: One and Two are a fleet, and "
+         "say Three is elsewhere",
+         "%.0f s; %s" % (t, told(bs, aps)))
+    h = three.wait(r"no move to the fleet's access point \.\.:45:54: not heard from here", mk["Three"], 45)
+    line(bool(h), "3 Three says the fleet's access point is not heard from here")
+    time.sleep(25)
+    tries = len([t_ for t_ in three.since(mk["Three"]) if "moving there (try" in t_])
+    bs, aps, els = look()
+    line(tries == 1 and aps["Three"][2] == 1 and bool(els["Three"]) and aps["Three"][0] == "..:a2:02",
+         "3 ... once in its first minute (the back-off), and stays where it is",
+         "%d tries; %s" % (tries, told(bs, aps)))
+    fleet.stop()
+    say("SPLIT: %s" % ("ALL PASS" if not bad else "%d FAILED" % bad))
+    sys.exit(1 if bad else 0)
 
 
 def _free_port():
@@ -2215,6 +2412,9 @@ def main():
     rb.add_argument("--panel", default="anchor", help="the panel to reboot (default: the anchor)")
     rb.add_argument("--watch", type=float, default=60.0, help="seconds watched after the reboot")
     rb.set_defaults(fn=cmd_reboot)
+    sp = sub.add_parser("split", help="one network, two access points: the panels come to "
+                        "the best-ranked panel's (rc16)")
+    sp.set_defaults(fn=cmd_split)
     fi = sub.add_parser("fire", help="the fire end to end: Naomi's server, a stand-in "
                         "Transmission, the fleet (0.76.0)")
     fi.set_defaults(fn=cmd_fire)

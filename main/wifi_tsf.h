@@ -36,6 +36,16 @@ int     whm_wifi_scan_print(void);          /* returns AP count, -1 on error */
 int64_t whm_wifi_tsf_now(void);
 const char *whm_wifi_ssid(void);
 int     whm_wifi_rssi(void);                 /* 127 when n/a */
+/* (0.76.0-rc16) ONE ACCESS POINT (wifi_tsf.c): the radio this station is on
+   - its address's last two bytes, 0 when on none (or not a station); a move
+   to the radio another panel names, if it is heard from here (false: not
+   started - off the network, moving already, or already there); and what
+   happened: moves made, moves that could not be, disconnects and the last
+   one's reason (the driver's), the channel, whether the join is pinned */
+uint16_t whm_wifi_ap16(void);
+bool    whm_wifi_move_to(uint16_t ap16);
+void    whm_wifi_ap_stats(uint32_t *moves, uint32_t *fails, uint32_t *disc, uint8_t *reason,
+                          uint8_t *chan, bool *pinned);
 esp_err_t whm_wifi_ip_str(char *out, size_t out_len);
 esp_err_t whm_wifi_ip4(uint32_t *ip, uint32_t *mask);   /* net order */
 int     whm_wifi_ap_stations(void);          /* -1 when not SoftAP */

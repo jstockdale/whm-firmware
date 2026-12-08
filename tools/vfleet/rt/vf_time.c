@@ -71,7 +71,8 @@ void vf_sleep_until_ns(int64_t ns)
 
 int64_t vf_tsf_us(void)
 {
-    return (vf_mono_ns() - vf_panel.tsf_epoch_ns) / 1000;
+    /* (rc16) the access point it is on: the second one's TSF began later */
+    return (vf_mono_ns() - vf_panel.tsf_epoch_ns - (vf_panel.ap == 1 ? VF_AP1_LATE_NS : 0)) / 1000;
 }
 
 /* the system clock: wall = base + uptime */

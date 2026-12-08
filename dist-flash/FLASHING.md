@@ -108,6 +108,21 @@ below the panels' 7-bit step; `media dither off` turns that off (saved).
 The type-15 layout is new: rc2 and rc3 panels refuse each other's video
 frames, so flash every panel before casting. Nothing else changes.
 
+From 0.76.0-rc15 (0.76.0-rc16): one fleet, one access point. On a
+network whose name is served by more than one radio (a mesh, an extender,
+a second access point), panels could join different radios - each has its
+own clock, so each radio's panels chose their own anchor ("One thinks it
+is the anchor, Two and Three follow each other"), and no reboot healed
+it. An rc16 panel joins the strongest radio of the name, says which one
+it is on (`sync status`: `ap:`), and moves by itself to the radio of the
+fleet's best-ranked panel (the highest `sync prio`, as the election
+ranks) within about 20 s; a panel that cannot hear that radio stays and
+says so. whmcast refuses a file's cast to panels on two clocks and says
+which. `tools/whm_split_check.sh` asks every panel and says whether the
+fleet is on one key and one clock. No new setting, no new key; the
+verified announce is the same size (an rc15 panel says no radio: flash
+every panel). A join takes about 2 s longer (it scans every channel).
+
 From 0.76.0-rc14 (0.76.0-rc15): the music's two channels. MP3s the panels
 play themselves (`mp3 play`, `mp3 fleet play`, a DJ's set) now reach the
 speaker as a mix of both channels on every panel - until rc15 the two

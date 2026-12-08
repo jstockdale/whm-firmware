@@ -255,6 +255,7 @@ RING_SLOTS = 34                   # (rc10) a panel's ring when it does not say (
 AHEAD_MS = 1500                   #   WHM_LIVE_SLOTS, WHM_LIVE_AHEAD_MS); rc10's GET
                                   #   /stream/clock says both
 CLOCK = "sender"                  # (rc9) --clock: sender (stamped here) or ingest (rc8)
+CLOCKS_APART_S = 1.0              # (rc16) panels' clocks further apart than this are two clocks
 STREAM = True                     # (rc11) --transport: stream (one upload a panel, nothing
                                   # waited for) or request (rc10: a request a frame)
 PUSH_LEN = 1 << 30                # (rc11) a stream's Content-Length; then a new stream
@@ -1263,6 +1264,7 @@ class Fleet:
         self.lk = threading.Lock()
         # (rc9) stamped by this computer
         self.stamped, self.clock, self.all = False, None, []
+        self.split = ""                   # (rc16) the panels are on two clocks: why
         self.fps, self.qmax, self.lead_ms = fps, quality, LEAD_MS or LEAD_CAP_MS
         self.slots, self.ahead_ms = RING_SLOTS, AHEAD_MS    # (rc10) the panels' least
         self.ring_said = 0                                  # how many panels said theirs
@@ -1324,8 +1326,15 @@ class Fleet:
         if CLOCK == "sender":
             addrs = [self.host] + [a for _, a in peers]
             ok, push = True, 0
+            offs = []                            # (rc16) each panel's clock against this computer's
             for a in addrs:                      # (rc10) and what each panel's ring holds
+                t0 = time.monotonic()
                 st, txt = Panel(a, timeout=3).req("GET", "/stream/clock", headers=auth(self.tok))
+                t1 = time.monotonic()
+                mt = re.match(r"tsf (\d+)", txt or "") if st == 200 else None
+                if mt:
+                    offs.append((int(mt.group(1)) / 1e6 - (t0 + t1) / 2,
+                                 self.me if a == self.host else next(n for n, x in peers if x == a)))
                 ok &= st == 200
                 push += bool(st == 200 and re.search(r"^push 1$", txt or "", re.M))   # (rc11)
                 ms = re.search(r"^slots (\d+)$", txt or "", re.M)
@@ -1334,6 +1343,22 @@ class Fleet:
                     self.slots = min(self.slots, int(ms.group(1)))
                     self.ahead_ms = min(self.ahead_ms, int(ma.group(1)))
                     self.ring_said += 1
+            # (rc16) ONE CLOCK? The panels' clock is their access point's
+            # (its TSF): panels on two radios of one network have two, and
+            # a cast stamped on one is seconds off for the others (the
+            # owner's split, 2026-12-08: 310 s). Said, not cast into: an
+            # rc16 panel moves to the best-ranked panel's access point by
+            # itself, in about 20 s
+            if len(offs) >= 2:
+                ref = offs[0][0]
+                away = [(n, o - ref) for o, n in offs[1:] if abs(o - ref) > CLOCKS_APART_S]
+                if away:
+                    self.split = "THE PANELS ARE ON TWO CLOCKS: %s from %s's - they are on different " \
+                        "access points of one network (a mesh, an extender), and a cast stamped on one " \
+                        "clock is not in step on the other. 0.76.0-rc16 panels move to one access point " \
+                        "by themselves ('sync status' says where each is); before rc16, reboot the " \
+                        "panels on the wrong one until whm_split_check.sh says ONE CLOCK" % (
+                            ", ".join("%s is %+.1f s" % (n, d) for n, d in away), offs[0][1])
             if not ok:
                 self.why_clock = "a panel before 0.76.0-rc9 (no /stream/clock): %s stamps" % self.me
                 return
@@ -1952,6 +1977,9 @@ def cast(host, frames, w, h, fps, tokens, codec="jpeg", quality=90, sound=None, 
         return 1
     p = Panel(host)
     fleet = Fleet(host, tok, direct, fps, quality)   # (rc7) every panel, directly
+    if fleet.split:                             # (rc16) two clocks: no cast is in step
+        print("whmcast: %s" % fleet.split)
+        return 1
     print("whmcast: the cast goes %s" % fleet.say())
     if fleet.stamped:                           # (rc9) whmcast keeps the clock
         return cast_stamped(p, fleet, frames, w, h, fps, tok, codec, quality, sound, host)
@@ -2547,6 +2575,8 @@ def serve(host, port, tokens, direct=True, media_dir=None):
                 # (rc9) a camera feels the lead; (rc10) at most what the
                 # panels' ring holds at the page's 30 fps
                 fleet[0].lead_ms = fleet[0].fit_lead(30, PAGE_LEAD_MS)
+                if fleet[0].split:              # (rc16) said; an rc16 fleet heals itself
+                    print("whmcast: %s" % fleet[0].split)
                 print("whmcast: the page's cast goes %s" % fleet[0].say())
             fleet[1] = now
             return fleet[0]

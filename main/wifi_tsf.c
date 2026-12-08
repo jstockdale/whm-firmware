@@ -25,6 +25,7 @@
 #include "timesync.h"
 
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -77,15 +78,171 @@ static void pin_width(wifi_interface_t ifx)
         ESP_LOGW(TAG, "the channel width was not set (%s)", esp_err_to_name(e));
 }
 
+/* (0.76.0-rc16) ONE ACCESS POINT. The fleet's clock is the TSF of the
+ * access point a panel has joined, and a network name served by two radios
+ * (a mesh, an extender, a second access point) has two of them. The owner's
+ * split (2026-12-08): One on one radio, Two and Three on another after a
+ * power cycle, their clocks 310 s apart - one fleet key, two anchors. A
+ * panel joined the first radio that answered its scan (the driver's fast
+ * scan), not the strongest: Two and Three sat beside One (-47 dBm) on a
+ * radio they heard at -65. Now:
+ *  - the join scans every channel and takes the strongest radio of the name;
+ *  - the panel knows the radio it is on (its address's last two bytes are
+ *    its word for it: whm_wifi_ap16, in the verified announce);
+ *  - whm_wifi_move_to() joins the radio another panel names (sync.c: the
+ *    fleet's best-ranked panel's), if this panel hears it: a scan of the
+ *    name, then a join pinned to that address. A pinned join that fails
+ *    three times running goes back to the strongest radio (the fleet's
+ *    may be gone).
+ * Nothing is saved: a boot joins the strongest and moves if it must. */
+#define MOVE_MIN_RSSI  (-85)           /* a radio weaker than this is not moved to */
+#define PIN_TRIES      3               /* failed pinned joins before any radio will do */
+static uint8_t s_bssid[6];             /* the radio joined (while s_have_ap) */
+static volatile bool s_have_ap;
+static volatile uint8_t s_ap_chan;
+static volatile bool s_pin;            /* the join is pinned to one radio (a move) */
+static volatile uint8_t s_pin_fails;
+static volatile bool s_moving;
+static volatile uint32_t s_moves, s_move_fails, s_disc;
+static volatile uint8_t s_disc_reason;
+
+uint16_t whm_wifi_ap16(void)
+{
+    if (s_desired != WHM_MODE_STA || !s_have_ap) return 0;
+    uint16_t v = (uint16_t)((s_bssid[4] << 8) | s_bssid[5]);
+    return v ? v : 0xFFFF;             /* 0 is 'not said' on the wire */
+}
+
+void whm_wifi_ap_stats(uint32_t *moves, uint32_t *fails, uint32_t *disc, uint8_t *reason,
+                       uint8_t *chan, bool *pinned)
+{
+    if (moves) *moves = s_moves;
+    if (fails) *fails = s_move_fails;
+    if (disc) *disc = s_disc;
+    if (reason) *reason = s_disc_reason;
+    if (chan) *chan = s_have_ap ? s_ap_chan : 0;
+    if (pinned) *pinned = s_pin;
+}
+
+static void move_task(void *arg)
+{
+    uint16_t want = (uint16_t)(uintptr_t)arg;
+    wifi_scan_config_t sc = { 0 };
+    sc.ssid = (uint8_t *)s_cur_ssid;   /* this network's radios alone */
+    wifi_ap_record_t *recs = NULL, hit;
+    memset(&hit, 0, sizeof(hit));
+    uint16_t n = 0;
+    bool found = false;
+    esp_err_t e = esp_wifi_scan_start(&sc, true);
+    if (e == ESP_OK) {
+        esp_wifi_scan_get_ap_num(&n);
+        if (n > 12) n = 12;
+        recs = calloc(n ? n : 1, sizeof(*recs));
+        if (recs && esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
+            for (int i = 0; i < n; i++) {
+                uint16_t v = (uint16_t)((recs[i].bssid[4] << 8) | recs[i].bssid[5]);
+                if (!v) v = 0xFFFF;
+                if (v != want || strncmp((const char *)recs[i].ssid, s_cur_ssid, 32) != 0)
+                    continue;
+                if (!found || recs[i].rssi > hit.rssi) hit = recs[i];
+                found = true;
+            }
+        } else {
+            esp_wifi_clear_ap_list();
+            n = 0;
+        }
+    }
+    wifi_config_t cfg;
+    if (found && hit.rssi >= MOVE_MIN_RSSI && s_desired == WHM_MODE_STA &&
+        esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK) {
+        memcpy(cfg.sta.bssid, hit.bssid, 6);
+        cfg.sta.bssid_set = 1;
+        cfg.sta.channel = hit.primary;
+        ESP_LOGW(TAG, "moving to the fleet's access point ..:%02x:%02x (channel %u, %d dBm) "
+                 "from ..:%02x:%02x", (unsigned)hit.bssid[4], (unsigned)hit.bssid[5],
+                 (unsigned)hit.primary, (int)hit.rssi, (unsigned)s_bssid[4],
+                 (unsigned)s_bssid[5]);
+        s_pin = true;
+        s_pin_fails = 0;
+        s_moves++;
+        esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        esp_wifi_disconnect();         /* the event's handler joins again: pinned */
+    } else {
+        s_move_fails++;
+        if (e != ESP_OK)
+            ESP_LOGW(TAG, "no move to the fleet's access point ..:%02x:%02x: the scan failed (%s)",
+                     (unsigned)(want >> 8), (unsigned)(want & 255), esp_err_to_name(e));
+        else if (found)
+            ESP_LOGW(TAG, "no move to the fleet's access point ..:%02x:%02x: too weak here "
+                     "(%d dBm; %d at least)", (unsigned)(want >> 8), (unsigned)(want & 255),
+                     (int)hit.rssi, MOVE_MIN_RSSI);
+        else
+            ESP_LOGW(TAG, "no move to the fleet's access point ..:%02x:%02x: not heard from "
+                     "here (%u of this network's radios heard)", (unsigned)(want >> 8),
+                     (unsigned)(want & 255), (unsigned)n);
+    }
+    free(recs);
+    s_moving = false;
+    vTaskDelete(NULL);
+}
+
+bool whm_wifi_move_to(uint16_t ap16)
+{
+    if (s_desired != WHM_MODE_STA || !s_connected || s_moving || !ap16 ||
+        ap16 == whm_wifi_ap16())
+        return false;
+    s_moving = true;
+    if (xTaskCreatePinnedToCore(move_task, "whm_apmove", 4096,
+                                (void *)(uintptr_t)ap16, 3, NULL, 0) != pdPASS) {
+        s_moving = false;
+        return false;
+    }
+    return true;
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         if (s_desired == WHM_MODE_STA) esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        /* (rc16) the radio joined */
+        wifi_event_sta_connected_t *c = (wifi_event_sta_connected_t *)data;
+        memcpy(s_bssid, c->bssid, 6);
+        s_ap_chan = c->channel;
+        s_have_ap = true;
+        s_pin_fails = 0;
+        ESP_LOGI(TAG, "on access point ..:%02x:%02x, channel %u%s", (unsigned)c->bssid[4],
+                 (unsigned)c->bssid[5], (unsigned)c->channel,
+                 s_pin ? " (the fleet's: pinned)" : "");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
         if (s_connected) whm_timesync_net_down();
+        bool was_on = s_have_ap;       /* a drop; else a join that failed */
         s_connected = false;
+        s_have_ap = false;
+        s_disc++;
+        s_disc_reason = d->reason;
         if (s_desired == WHM_MODE_STA) {
-            ESP_LOGW(TAG, "STA disconnected, retrying");
+            /* (rc16) with the driver's reason: until rc16 it went unsaid
+               (the 2 Dec probe: two drops, the cause unread) */
+            ESP_LOGW(TAG, "STA disconnected (reason %u), retrying", (unsigned)d->reason);
+            /* a pinned join that fails PIN_TRIES times running lets go:
+               the fleet's radio may be gone for good. Three, so a radio
+               that restarts (the 2 Dec probe: gone ~7 s, two joins failed)
+               is come back to, not left */
+            if (s_pin && !was_on && ++s_pin_fails >= PIN_TRIES) {
+                wifi_config_t cfg;
+                if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK) {
+                    ESP_LOGW(TAG, "the fleet's access point ..:%02x:%02x does not answer - "
+                             "joining the strongest", (unsigned)cfg.sta.bssid[4],
+                             (unsigned)cfg.sta.bssid[5]);
+                    cfg.sta.bssid_set = 0;
+                    cfg.sta.channel = 0;
+                    esp_wifi_set_config(WIFI_IF_STA, &cfg);
+                }
+                s_pin = false;
+                s_pin_fails = 0;
+            }
             vTaskDelay(pdMS_TO_TICKS(1000));
             esp_wifi_connect();
         }
@@ -118,6 +275,11 @@ static esp_err_t apply_sta(const char *ssid, const char *pass)
     wifi_config_t cfg = {0};
     strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
     strlcpy((char *)cfg.sta.password, pass ? pass : "", sizeof(cfg.sta.password));
+    /* (rc16) the strongest radio of the name, not the first to answer */
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    s_pin = false;
+    s_pin_fails = 0;
 
     s_desired = WHM_MODE_STA;
     s_connected = false;
@@ -216,6 +378,8 @@ void whm_wifi_status_print(void)
             wifi_ap_record_t ap;
             if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
                 printf("rssi:      %d dBm  channel: %d\n", ap.rssi, ap.primary);
+                printf("ap:        ..:%02x:%02x%s\n", (unsigned)ap.bssid[4],
+                       (unsigned)ap.bssid[5], s_pin ? " (the fleet's: pinned)" : "");
             }
             esp_netif_ip_info_t ip;
             if (s_netif_sta && esp_netif_get_ip_info(s_netif_sta, &ip) == ESP_OK) {

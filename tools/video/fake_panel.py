@@ -197,6 +197,8 @@ class FakePanel:
         self.name = name
         self.strip = None           # (rc8) the columns it shows: 64 x strip (None: rc7)
         self.clock = False          # (rc9) GET /stream/clock: the shared TSF (False: rc8)
+        self.tsf_off = 0            # (rc16) us: this panel's clock from the others' (another
+                                    # access point's TSF)
         self.delay = 0.0            # (rc9) seconds every frame upload takes (a slow link)
         self.ring = None            # (rc10) (slots, ahead ms) GET /stream/clock says (None: rc9)
         # (rc11) THE STREAM: says "push 1" and takes POST /stream/push - records,
@@ -298,7 +300,7 @@ class FakePanel:
                     if not self.tok_ok():
                         return self.reply(401, "token required - run 'http token' on the panel")
                     return self.reply(200, "tsf %d\n%s%s" % (
-                        fake_tsf(), "slots %d\nahead %d\n" % fp.ring if fp.ring else "",
+                        fake_tsf() + fp.tsf_off, "slots %d\nahead %d\n" % fp.ring if fp.ring else "",
                         "push 1\n" if fp.push else ""))
                 if u.path == "/stream/volume" and fp.vol is not None:   # (rc12)
                     if not self.tok_ok():

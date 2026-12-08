@@ -173,7 +173,9 @@ typedef struct __attribute__((packed)) {
    tag over both and the sender's IPv4 (see ann_tag) */
 typedef struct __attribute__((packed)) {
     uint16_t owd_p95_q;     /* my p95 one-way delay, 0.1 ms; 0 = no data */
-    uint16_t rsv;
+    uint16_t ap16;          /* (rc16) the access point I am on: its address's
+                               last two bytes; 0 = not said (rc15 and before
+                               sent 0 here: the field was reserved) */
 } whm_annx_t;
 #define ANNV_LEN ((int)(sizeof(whm_ann_t) + sizeof(whm_annx_t)))
 _Static_assert(sizeof(whm_ann_t) == 62 && ANNV_LEN == 66, "announce wire");
@@ -1038,6 +1040,152 @@ static bool ann_fresh(const char *nm, int64_t tsf, ann_why_t *w)
     return true;
 }
 
+/* (0.76.0-rc16) ONE ACCESS POINT FOR THE FLEET. The show clock is the TSF
+ * of the access point a panel is on. Panels on two radios of one network
+ * (a mesh, an extender) hold one fleet key and two clocks: until rc16 each
+ * dropped the other's verified announces as stale (ann_fresh: more than 2 s
+ * from its own clock), saw no claim, and each radio's panels elected their
+ * own anchor - the owner's split, 2026-12-08: One alone, Three the anchor
+ * of Two, 310 s apart, and no reboot healed it. Now every verified copy
+ * says the radio its panel is on (whm_annx_t.ap16), and:
+ *  - a copy from another radio is kept apart ("elsewhere"): its claim, its
+ *    wall clock and its delays are still not used - they are on a clock
+ *    that is not this panel's - whatever its TSF happens to read;
+ *  - THE BEST-RANKED PANEL STAYS, THE REST COME TO IT. Rank is the
+ *    election's (a 'sync follow' pin, then prio, then name). A panel whose
+ *    best-ranked verified panel - of itself, the panels on its own radio,
+ *    and those elsewhere - is elsewhere moves to that panel's radio
+ *    (whm_wifi_move_to: a scan, a pinned join) once that has held
+ *    ELSE_HOLD_MS over three copies. On it, the election is the one there
+ *    always was. A panel that does not hear that radio stays and says so,
+ *    and asks again after a back-off (60 s, doubling to 10 min).
+ * A copy from elsewhere cannot be checked for freshness against this
+ * panel's clock; it is checked against its own: its TSF must advance from
+ * copy to copy as this panel's timer does (2 s), so one recorded copy
+ * replayed does not make three. A recorded run replayed in step would - and
+ * move a panel to a radio of its own network that it hears, no further.
+ * The receive task alone writes this; 'sync status' reads it as it reads
+ * the peers. */
+#define ELSE_FRESH_MS    15000u
+#define ELSE_HOLD_MS     10000u
+#define ELSE_HERE_MS     30000u        /* a panel on this radio counts so long */
+#define MOVE_BACKOFF_MS  60000u
+#define MOVE_BACKOFF_MAX 600000u
+typedef struct {
+    char nm[17];
+    uint8_t prio, n;
+    uint16_t ap;
+    uint32_t first_ms, last_ms;
+    int32_t d_ms;                      /* its clock from ours, ms (clamped) */
+    int64_t base_tsf, base_us, last_tsf;
+} else_t;
+EXT_RAM_BSS_ATTR static else_t s_else[PEER_MAX];
+static uint32_t s_move_ms, s_move_try;  /* the last move asked, and how many */
+static char s_move_to[17];              /* ... toward whom */
+
+static void else_forget(const char *nm)
+{
+    for (int i = 0; i < PEER_MAX; i++)
+        if (s_else[i].nm[0] && strncmp(s_else[i].nm, nm, 16) == 0)
+            memset(&s_else[i], 0, sizeof(s_else[i]));
+}
+
+static bool else_fresh(const else_t *e, uint32_t nowm)
+{
+    return e->nm[0] && (uint32_t)(nowm - e->last_ms) <= ELSE_FRESH_MS;
+}
+
+static void else_note(const char *nm, uint8_t prio, uint16_t ap, int64_t tsf)
+{
+    uint32_t nowm = ms_now();
+    int64_t now = esp_timer_get_time();
+    int slot = -1, old = 0;
+    for (int i = 0; i < PEER_MAX; i++) {
+        if (s_else[i].nm[0] && strncmp(s_else[i].nm, nm, 16) == 0) { slot = i; break; }
+        if (!s_else[i].nm[0] ||
+            (s_else[old].nm[0] && (int32_t)(s_else[i].last_ms - s_else[old].last_ms) < 0))
+            old = i;
+    }
+    else_t *e = &s_else[slot >= 0 ? slot : old];
+    int64_t mine = whm_wifi_tsf_now();
+    int64_t d = mine > 0 ? (tsf - mine) / 1000 : 0;
+    if (d > INT32_MAX) d = INT32_MAX;
+    if (d < INT32_MIN) d = INT32_MIN;
+    bool run = slot >= 0 && e->ap == ap && else_fresh(e, nowm) && tsf > e->last_tsf;
+    if (run) {
+        int64_t skew = (tsf - e->base_tsf) - (now - e->base_us);
+        run = skew < 2000000 && skew > -2000000;
+    }
+    if (!run) {                        /* a new line of copies */
+        memset(e, 0, sizeof(*e));
+        size_t nl = strnlen(nm, 16);
+        memcpy(e->nm, nm, nl);
+        e->ap = ap;
+        e->base_tsf = tsf;
+        e->base_us = now;
+        e->first_ms = nowm;
+    }
+    if (e->n < 250) e->n++;
+    e->prio = prio;
+    e->last_ms = nowm;
+    e->last_tsf = tsf;
+    e->d_ms = (int32_t)d;
+}
+
+static bool claim_rank_gt(uint8_t ap, const char *an, uint8_t bp, const char *bn);
+
+/* the best-ranked panel this one has verified is elsewhere: go to it */
+static void else_decide(void)
+{
+    if (s_smode != SM_AUTO || !whm_wifi_is_sta() || !whm_wifi_connected()) return;
+    uint16_t here = whm_wifi_ap16();
+    if (!here) return;
+    uint32_t nowm = ms_now();
+    int64_t now = esp_timer_get_time();
+    char me[16];
+    my_name(me, sizeof(me));
+    uint8_t bp = s_prio;
+    char bn[17];
+    strlcpy(bn, me, sizeof(bn));
+    const else_t *best = NULL;
+    bool any = false;
+    for (int i = 0; i < PEER_MAX; i++) {           /* the panels on this radio */
+        if (!s_peers[i].name[0] || !s_peers[i].v_us ||
+            now - s_peers[i].v_us > (int64_t)ELSE_HERE_MS * 1000)
+            continue;
+        if (claim_rank_gt(s_peers[i].prio, s_peers[i].name, bp, bn)) {
+            bp = s_peers[i].prio;
+            strlcpy(bn, s_peers[i].name, sizeof(bn));
+        }
+    }
+    for (int i = 0; i < PEER_MAX; i++) {           /* and those elsewhere */
+        const else_t *e = &s_else[i];
+        if (!else_fresh(e, nowm)) continue;
+        any = true;
+        if (e->n < 3 || (uint32_t)(e->last_ms - e->first_ms) < ELSE_HOLD_MS) continue;
+        if (claim_rank_gt(e->prio, e->nm, bp, bn)) {
+            bp = e->prio;
+            strlcpy(bn, e->nm, sizeof(bn));
+            best = e;
+        }
+    }
+    if (!any) { s_move_try = 0; return; }           /* one radio: nothing owed */
+    if (!best) return;
+    uint32_t back = MOVE_BACKOFF_MS;
+    for (uint32_t k = 1; k < s_move_try && back < MOVE_BACKOFF_MAX; k++) back *= 2;
+    if (back > MOVE_BACKOFF_MAX) back = MOVE_BACKOFF_MAX;
+    if (s_move_try && (uint32_t)(nowm - s_move_ms) < back) return;
+    if (!whm_wifi_move_to(best->ap)) return;
+    s_move_ms = nowm;
+    s_move_try++;
+    strlcpy(s_move_to, best->nm, sizeof(s_move_to));
+    whm_ltsf("FLEET: '%s' (prio %u) is on access point ..:%02x:%02x, this panel on "
+             "..:%02x:%02x - one fleet, one access point: moving there (try %lu)\n",
+             best->nm, (unsigned)best->prio, (unsigned)(best->ap >> 8),
+             (unsigned)(best->ap & 255), (unsigned)(here >> 8), (unsigned)(here & 255),
+             (unsigned long)s_move_try);
+}
+
 static void send_fast(const uint8_t *b, int n, int bcast)
 {
     uint32_t ip[PEER_MAX];
@@ -1078,6 +1226,7 @@ static void announce_task(void *arg)
                 uint16_t md, p95, mx2; uint8_t nn;
                 owd_stats(&md, &p95, &mx2, &nn);
                 vx.owd_p95_q = nn < 8 ? 0 : p95;   /* too few to stand on */
+                vx.ap16 = whm_wifi_ap16();         /* (rc16) */
                 memcpy(vb, &p, sizeof(p));
                 memcpy(vb + sizeof(p), &vx, sizeof(vx));
                 if (ann_tag(vb, ANNV_LEN, me_ip, vb + ANNV_LEN))
@@ -3176,6 +3325,26 @@ static void recv_task(void *arg)
             char me6[16];
             my_name(me6, sizeof(me6));
             if (strncmp(vp.name, me6, sizeof(vp.name)) == 0) continue;
+            /* (rc16) from another access point: another clock. Kept apart,
+               and what else_decide moves this panel by */
+            uint16_t ap_me = whm_wifi_ap16();
+            if (vx.ap16 && ap_me && vx.ap16 != ap_me) {
+                else_note(vp.name, vp.rsv, vx.ap16, vp.tsf_us);
+                static uint32_t said_ms;
+                uint32_t nm_ = ms_now();
+                if (!said_ms || (uint32_t)(nm_ - said_ms) > 60000u) {
+                    said_ms = nm_;
+                    int64_t mt = whm_wifi_tsf_now();
+                    whm_ltsf("FLEET: '%.16s' is on another access point (..:%02x:%02x; "
+                             "this panel ..:%02x:%02x) - its clock is %+lld ms from "
+                             "ours: its announces are not used here\n", vp.name,
+                             (unsigned)(vx.ap16 >> 8), (unsigned)(vx.ap16 & 255),
+                             (unsigned)(ap_me >> 8), (unsigned)(ap_me & 255),
+                             (long long)(mt > 0 ? (vp.tsf_us - mt) / 1000 : 0));
+                }
+                else_decide();
+                continue;
+            }
             ann_why_t aw;
             if (!ann_fresh(vp.name, vp.tsf_us, &aw)) {     /* review #11 */
                 static int64_t said;
@@ -3205,6 +3374,7 @@ static void recv_task(void *arg)
                 }
                 continue;
             }
+            else_forget(vp.name);                          /* (rc16) it is here */
             upeer_note(vp.name, from.sin_addr.s_addr, true, vx.owd_p95_q);
             /* (rc9, B-4) a panel with the key takes the election's claims
                and the wall clock from verified copies alone (note_peer,
@@ -5008,6 +5178,26 @@ void whm_sync_status_print(void)
     }
     int64_t tsf = whm_wifi_tsf_now();
     if (tsf > 0) printf("tsf:       %lld us\n", (long long)tsf);
+    /* (rc16) the access point this panel is on, and the fleet's panels on
+       another: one fleet, one access point */
+    uint16_t ap16 = whm_wifi_ap16();
+    if (ap16) {
+        uint32_t mv, mf, dc; uint8_t rs, ch; bool pn;
+        whm_wifi_ap_stats(&mv, &mf, &dc, &rs, &ch, &pn);
+        printf("ap:        ..:%02x:%02x (channel %u%s); %lu move%s, %lu refused\n",
+               (unsigned)(ap16 >> 8), (unsigned)(ap16 & 255), (unsigned)ch,
+               pn ? "; the fleet's, pinned" : "", (unsigned long)mv, mv == 1 ? "" : "s",
+               (unsigned long)mf);
+        uint32_t nm0 = ms_now();
+        for (int i = 0; i < PEER_MAX; i++) {
+            if (!else_fresh(&s_else[i], nm0)) continue;
+            printf("elsewhere: %s (prio %u) on ..:%02x:%02x, its clock %+ld ms from "
+                   "ours, %u cop%s - not one fleet until one access point\n",
+                   s_else[i].nm, (unsigned)s_else[i].prio, (unsigned)(s_else[i].ap >> 8),
+                   (unsigned)(s_else[i].ap & 255), (long)s_else[i].d_ms,
+                   (unsigned)s_else[i].n, s_else[i].n == 1 ? "y" : "ies");
+        }
+    }
     if (s_role == WHM_SYNC_MEMBER) {
         if (s_last_cond_us) {
             printf("%s: heard %llds ago; wall clock %s\n", leader_word(),

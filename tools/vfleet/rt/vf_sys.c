@@ -408,6 +408,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--mac")) { if (!parse_mac(v, vf_panel.mac)) usage(); }
         else if (!strcmp(a, "--tsf-epoch-ns")) { vf_panel.tsf_epoch_ns = strtoll(v, NULL, 10); have_epoch = true; }
         else if (!strcmp(a, "--reset")) vf_panel.reset = parse_reset(v);
+        else if (!strcmp(a, "--aps")) vf_panel.aps = atoi(v);            /* (rc16) */
+        else if (!strcmp(a, "--ap")) vf_panel.ap_boot = atoi(v);
+        else if (!strcmp(a, "--ap-hear")) vf_panel.ap_hear = atoi(v);
         else if (!strcmp(a, "--ppm")) vf_panel.ppm = strtod(v, NULL);
         else if (!strcmp(a, "--rtc-us")) vf_panel.rtc_unix_us = strtoll(v, NULL, 10);
         else if (!strcmp(a, "--boots")) vf_panel.boots = (unsigned)atoi(v);
@@ -417,6 +420,11 @@ int main(int argc, char **argv)
         i++;
     }
     if (!have_dir || !have_epoch || !s_partitions[0]) usage();
+    if (vf_panel.aps < 1 || vf_panel.aps > 2) vf_panel.aps = 1;
+    if (vf_panel.ap_boot < 0 || vf_panel.ap_boot >= vf_panel.aps) vf_panel.ap_boot = 0;
+    if (!vf_panel.ap_hear) vf_panel.ap_hear = (1 << vf_panel.aps) - 1;
+    vf_panel.ap_hear |= 1 << vf_panel.ap_boot;
+    vf_panel.ap = vf_panel.ap_boot;
     mkdir(vf_panel.dir, 0755);
 
     /* the fleet powers the panel off with SIGTERM: taken here, in this
